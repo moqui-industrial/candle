@@ -56,11 +56,42 @@ const QUANT_TYPES: &[(&str, &str)] = &[
     ("iq4_xs", "DATA_A_IQ4_XS"),
 ];
 
+/// GLSL extensions a glslc may not have (Debian 13's, shaderc 2025.2, has no `GL_EXT_bfloat16`), each with a small
+/// shader that uses it. A variant that requires one this glslc cannot compile is skipped, with a warning, and
+/// the backend runs without it (`get` gives none for its name).
+const OPTIONAL_EXTENSIONS: &[(&str, &str)] = &[
+    (
+        "GL_EXT_bfloat16",
+        "#version 450
+#extension GL_EXT_bfloat16 : require
+layout(local_size_x = 1) in;
+layout(binding = 0) buffer B { float b[]; };
+void main() { bfloat16_t x = bfloat16_t(b[0]); b[0] = float(x); }
+",
+    ),
+    (
+        "GL_KHR_cooperative_matrix",
+        "#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(binding = 0) buffer B { float b[]; };
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> m = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(0.0);
+    b[0] = float(m[0]);
+}
+",
+    ),
+];
+
 struct Variant {
     name: String,
     source: &'static str,
     defines: Vec<String>,
     exts: u32,
+    /// The optional GLSL extensions it needs ([`OPTIONAL_EXTENSIONS`]).
+    requires: Vec<&'static str>,
 }
 
 impl Variant {
@@ -70,7 +101,14 @@ impl Variant {
             source,
             defines: Vec::new(),
             exts: 0,
+            requires: Vec::new(),
         }
+    }
+
+    fn requires(mut self, ext: &'static str) -> Self {
+        debug_assert!(OPTIONAL_EXTENSIONS.iter().any(|(e, _)| *e == ext));
+        self.requires.push(ext);
+        self
     }
 
     fn define(mut self, d: impl Into<String>) -> Self {
@@ -246,14 +284,17 @@ fn variants() -> Vec<Variant> {
                 .need(kind_needs(a)),
         );
         if a != "f32" {
-            v.push(
-                Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
-                    .define(format!("A_KIND={ak}"))
-                    .define(format!("D_KIND={ak}"))
-                    .define("COOPMAT")
-                    .define("NATIVE_F16")
-                    .need(kind_needs(a)),
-            );
+            let mut k = Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
+                .define(format!("A_KIND={ak}"))
+                .define(format!("D_KIND={ak}"))
+                .define("COOPMAT")
+                .define("NATIVE_F16")
+                .need(kind_needs(a))
+                .requires("GL_KHR_cooperative_matrix");
+            if a == "bf16" {
+                k = k.requires("GL_EXT_bfloat16");
+            }
+            v.push(k);
         }
     }
     // f8e4m3 casts to and from the float kinds (a KV cache's e4m3).
@@ -359,7 +400,11 @@ fn variants() -> Vec<Variant> {
         );
         v.push(quant(format!("qrows_{t}"), "ggml/get_rows_quant.comp"));
         v.push(quant(format!("qmm_{t}"), "ggml/mul_mm_q.comp"));
-        v.push(quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp").define("COOPMAT"));
+        v.push(
+            quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp")
+                .define("COOPMAT")
+                .requires("GL_KHR_cooperative_matrix"),
+        );
     }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
@@ -405,6 +450,22 @@ fn glslc() -> PathBuf {
             std::process::exit(1);
         }
     }
+}
+
+/// Whether `glslc` compiles `probe`, a shader that uses the extension `ext`.
+fn compiles(glslc: &Path, out_dir: &Path, ext: &str, probe: &str) -> bool {
+    let src = out_dir.join(format!("probe_{ext}.comp"));
+    if std::fs::write(&src, probe).is_err() {
+        return false;
+    }
+    Command::new(glslc)
+        .arg("-fshader-stage=compute")
+        .arg("--target-env=vulkan1.2")
+        .arg(&src)
+        .arg("-o")
+        .arg(out_dir.join(format!("probe_{ext}.spv")))
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<PathBuf, String> {
@@ -598,7 +659,32 @@ fn main() {
     std::fs::create_dir_all(&spv_dir).unwrap();
 
     let glslc = glslc();
-    let variants = variants();
+    // The variants this glslc can compile: those needing an optional extension it lacks are left out.
+    let missing: Vec<&str> = OPTIONAL_EXTENSIONS
+        .iter()
+        .filter(|(ext, probe)| !compiles(&glslc, &out_dir, ext, probe))
+        .map(|(ext, _)| *ext)
+        .collect();
+    let (variants, skipped): (Vec<Variant>, Vec<Variant>) = variants()
+        .into_iter()
+        .partition(|k| k.requires.iter().all(|e| !missing.contains(e)));
+    if !skipped.is_empty() {
+        let version = Command::new(&glslc)
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| v.lines().next().map(str::to_string))
+            .unwrap_or_default();
+        println!(
+            "cargo::warning=candle-vulkan-kernels: {} ({version}) has no {}: {} shader variants left out ({}); the Vulkan \
+             backend runs those products on its other kernels. A newer glslc builds them.",
+            glslc.display(),
+            missing.join(", "),
+            skipped.len(),
+            skipped.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
     let jobs = std::env::var("NUM_JOBS")
         .ok()
         .and_then(|j| j.parse::<usize>().ok())
@@ -671,6 +757,11 @@ fn main() {
             needs,
             writes
         ));
+    }
+    table.push_str("];\n");
+    table.push_str("pub(crate) static SKIPPED: &[&str] = &[\n");
+    for k in &skipped {
+        table.push_str(&format!("    {:?},\n", k.name));
     }
     table.push_str("];\n");
     std::fs::write(out_dir.join("kernels.rs"), table).unwrap();

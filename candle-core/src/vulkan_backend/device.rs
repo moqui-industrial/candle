@@ -873,6 +873,12 @@ impl DeviceInner {
                 .min(limits.max_per_stage_descriptor_storage_buffers as usize),
         };
         tracing::debug!("vulkan: {}: {caps:?}", info.name);
+        if !candle_vulkan_kernels::skipped().is_empty() {
+            tracing::debug!(
+                "vulkan: this build's glslc left out {:?}; their ops run on the other kernels",
+                candle_vulkan_kernels::skipped()
+            );
+        }
 
         // SAFETY: pd belongs to this instance.
         let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
