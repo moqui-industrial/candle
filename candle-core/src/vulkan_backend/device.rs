@@ -265,6 +265,10 @@ fn create_instance() -> std::result::Result<Instance, String> {
             .driver_name_as_c_str()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let driver_info = props12
+            .driver_info_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         devices.push((
             pd,
             VulkanDeviceInfo {
@@ -274,6 +278,8 @@ fn create_instance() -> std::result::Result<Instance, String> {
                 device_id: props.device_id,
                 device_type,
                 driver,
+                driver_version: props.driver_version,
+                driver_info,
                 api_version: (
                     vk::api_version_major(version),
                     vk::api_version_minor(version),

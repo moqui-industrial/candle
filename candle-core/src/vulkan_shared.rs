@@ -27,6 +27,12 @@ pub struct VulkanDeviceInfo {
     pub device_type: VulkanDeviceType,
     /// The driver's name (`radv`, `NVIDIA`, `llvmpipe`), where it reports one.
     pub driver: String,
+    /// The driver's version as it encodes it (`VkPhysicalDeviceProperties::driverVersion`: NVIDIA's packs
+    /// 10.8.8.6 bits, Mesa's is Vulkan's major.minor.patch): it changes when the driver is updated.
+    pub driver_version: u32,
+    /// The driver's own description of its version (`VkPhysicalDeviceDriverProperties::driverInfo`: `Mesa 26.2.4-1ubuntu1`,
+    /// NVIDIA's `595.112.07`), where it reports one.
+    pub driver_info: String,
     /// The Vulkan version the device supports, as (major, minor, patch).
     pub api_version: (u32, u32, u32),
     /// The size of its largest device-local memory heap, in bytes.

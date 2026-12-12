@@ -1029,3 +1029,16 @@ fn memory_budget_follows_allocations() -> Result<()> {
     drop(big);
     Ok(())
 }
+
+/// Each device says which driver and version it runs on, which changes when the driver is updated.
+#[test]
+fn devices_name_their_driver_version() -> Result<()> {
+    for info in vulkan::list_devices()? {
+        println!(
+            "{}: {} {} ({:#x})",
+            info.name, info.driver, info.driver_info, info.driver_version
+        );
+        assert_ne!(info.driver_version, 0, "{}", info.name);
+    }
+    Ok(())
+}
