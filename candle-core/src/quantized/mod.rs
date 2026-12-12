@@ -1042,43 +1042,66 @@ impl QTensor {
         }
     }
 
-    /// [`Self::moe_mmq_forward`] on a Vulkan GPU: each expert's rows read once for a tile of the pairs that chose it,
-    /// the pairs grouped on the host.
+    /// [`Self::moe_mmq_forward`] on a Vulkan GPU: the routing grouped once ([`Self::moe_tiles`]), then the product.
     fn moe_mm_vulkan(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        let experts = self.shape.dims3()?.0;
+        let Some(groups) = Self::moe_tiles(ids, experts)? else {
+            return Ok(None);
+        };
+        self.moe_mmq_forward_grouped(x, &groups)
+    }
+
+    /// The pairs of a routing `ids` `(T, topk)` grouped by which of `experts` they chose, for
+    /// [`Self::moe_mmq_forward_grouped`] on a Vulkan GPU: the routing is read to the host once, and the groups serve
+    /// each of a layer's products (gate, up and down). None where the ids are not on a Vulkan device.
+    pub fn moe_tiles(ids: &Tensor, experts: usize) -> Result<Option<crate::vulkan::MoeTiles>> {
+        let Device::Vulkan(device) = ids.device() else {
+            return Ok(None);
+        };
+        let (t, topk) = ids.dims2()?;
+        let ids_host = ids
+            .to_dtype(crate::DType::U32)?
+            .flatten_all()?
+            .to_vec1::<u32>()?;
+        Ok(Some(crate::vulkan::MoeTiles::new(
+            device, &ids_host, t, topk, experts,
+        )?))
+    }
+
+    /// [`Self::moe_mmq_forward`] on a Vulkan GPU with the routing grouped already ([`Self::moe_tiles`]): `x` is `(T,
+    /// k)` (each token's row) or `(T * topk, k)` (a row per choice). `(T, topk, n)` f32; None where the weights are not
+    /// on a Vulkan GPU or their dtype has no kernel.
+    pub fn moe_mmq_forward_grouped(
+        &self,
+        x: &Tensor,
+        groups: &crate::vulkan::MoeTiles,
+    ) -> Result<Option<Tensor>> {
         let QStorage::Vulkan(q) = &self.storage else {
             return Ok(None);
         };
         let (experts, n, k) = self.shape.dims3()?;
-        let (t, topk) = ids.dims2()?;
+        let (t, topk, group_experts) = groups.dims();
         let (rows, xk) = x.dims2()?;
         let per_choice = match rows {
             r if r == t * topk && topk > 1 => true,
             r if r == t => false,
             _ => crate::bail!(
-                "moe_mmq_forward: x {:?} for ids {:?}",
-                x.shape(),
-                ids.shape()
+                "moe_mmq_forward: x {:?} for a routing of {t} tokens of {topk}",
+                x.shape()
             ),
         };
-        if xk != k {
+        if xk != k || group_experts != experts {
             crate::bail!(
-                "moe_mmq_forward: x {:?} for experts {:?}",
+                "moe_mmq_forward: x {:?} and {group_experts} experts for experts {:?}",
                 x.shape(),
                 self.shape
             )
-        }
-        let ids_host = ids
-            .to_dtype(crate::DType::U32)?
-            .flatten_all()?
-            .to_vec1::<u32>()?;
-        if let Some(&e) = ids_host.iter().find(|&&e| e as usize >= experts) {
-            crate::bail!("moe_mmq_forward: expert {e} of {experts}")
         }
         let (xs, xl) = x.storage_and_layout();
         let Storage::Vulkan(xs) = &*xs else {
             crate::bail!("moe_mmq_forward: the weights are on Vulkan, x is not")
         };
-        let Some(out) = q.moe_mm_forward(&self.shape, xs, xl, &ids_host, topk, per_choice)? else {
+        let Some(out) = q.moe_mm_forward(&self.shape, xs, xl, groups, per_choice)? else {
             return Ok(None);
         };
         Ok(Some(Tensor::from_storage(

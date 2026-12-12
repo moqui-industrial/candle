@@ -259,17 +259,14 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
     for &dtype in TYPES {
         let k = if dtype.block_size() == 256 { 512 } else { 320 };
         let (cpu, gpu) = weights(dtype, &[experts, n, k], 53, &device)?;
-        // Expert 0 takes every token's first choice (45 pairs, past a tile of 32); expert 6 none.
+        // Expert 0 takes every token's first choice (45 pairs, past a tile of 32), experts 1 to 5 the others; expert 6
+        // none.
         let ids: Vec<u32> = (0..tokens * topk)
-            .map(|i| {
-                if i % topk == 0 {
-                    0
-                } else {
-                    (1 + (i * 5) % 5) as u32
-                }
-            })
+            .map(|i| if i % topk == 0 { 0 } else { (1 + i % 5) as u32 })
             .collect();
         let ids_c = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
+        // The routing grouped once, for both forms of x, as a layer's gate, up and down products share it.
+        let groups = QTensor::moe_tiles(&ids_c.to_device(&device)?, experts)?.expect("on Vulkan");
         for x_rows in [1, topk] {
             let x = pseudo_random(&[tokens, x_rows, k], 61)?;
             let want = reference_moe(&cpu, &x, &ids_c)?;
@@ -284,6 +281,13 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
             no_fallbacks(&before, &what);
             // The cooperative kernel rounds x to f16.
             close(&want, &got, 4e-3, &what)?;
+            let again = gpu
+                .moe_mmq_forward_grouped(
+                    &x.reshape((tokens * x_rows, k))?.to_device(&device)?,
+                    &groups,
+                )?
+                .expect("a kernel for every type");
+            close(&want, &again, 4e-3, &format!("{what}, grouped once"))?;
         }
     }
     Ok(())

@@ -136,6 +136,7 @@ pub use device::{
 };
 pub use fused::{AttentionShape, DeltaShape, HeadsShape};
 pub use nn::RopeKind;
+pub use quant::MoeTiles;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
 const MAX_DIMS: usize = 6;

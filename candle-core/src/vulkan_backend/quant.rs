@@ -13,6 +13,7 @@ use super::matmul::{coopmat_tile, scalar_tile, Tile};
 use super::{MaybeOwned, Push, VulkanDevice, VulkanStorage};
 use crate::quantized::GgmlDType;
 use crate::{DType, Layout, Result};
+use std::sync::Arc;
 
 /// The most rows a product takes the matrix-vector kernels for (ggml's `mul_mat_vec_max_cols`).
 pub(crate) const MAT_VEC_MAX_ROWS: usize = 8;
@@ -365,8 +366,8 @@ impl VulkanStorage {
 
     /// The experts' products of a prompt (`moe_mmq_forward`), each expert's rows read once for a tile of the pairs that
     /// chose it, on the tiled kernel (cooperative matrices where the device has them): the quantized `self` is
-    /// `experts` matrices of `n` rows of `k`, `x` rows of `k` (a token's, or with `per_choice` a pair's), `ids` the
-    /// routing `(tokens, topk)` read to the host. The result is `(tokens * topk, n)` f32. None where no kernel covers it.
+    /// `experts` matrices of `n` rows of `k`, `x` rows of `k` (a token's, or with `per_choice` a pair's), the routing
+    /// grouped by `groups`. The result is `(tokens * topk, n)` f32. None where no kernel covers it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qmoe_mm(
         &self,
@@ -374,21 +375,22 @@ impl VulkanStorage {
         (experts, n, k): (usize, usize, usize),
         x: &Self,
         x_l: &Layout,
-        ids: &[u32],
-        topk: usize,
+        groups: &MoeTiles,
         per_choice: bool,
     ) -> Result<Option<Self>> {
+        if !Arc::ptr_eq(self.inner(), x.inner()) || !Arc::ptr_eq(self.inner(), groups.tiles.inner())
+        {
+            crate::bail!(
+                "moe_mmq_forward: the weights, x and the routing are on different Vulkan devices"
+            )
+        }
         let Some(t) = type_name(dtype) else {
             return Ok(None);
         };
-        let pairs = ids.len();
-        let x_rows = if per_choice {
-            pairs
-        } else {
-            pairs / topk.max(1)
-        };
+        let pairs = groups.tokens * groups.topk;
+        let x_rows = if per_choice { pairs } else { groups.tokens };
         if k == 0
-            || topk == 0
+            || groups.experts != experts
             || !k.is_multiple_of(dtype.block_size())
             || x_l.shape().elem_count() != x_rows * k
             || u32::try_from(experts * n * k).is_err()
@@ -410,15 +412,15 @@ impl VulkanStorage {
             tile.bk = QMM_BK;
             tile
         };
-        // The small tiles: a prompt's pairs come a few tens to an expert (512 tokens' 8 choices of 256 experts, 16 on
-        // average).
+        // The small tiles, MOE_TILE_COLS wide: a prompt's pairs come a few tens to an expert (512 tokens' 8 choices of
+        // 256 experts, 16 on average).
         let cooperative = caps
             .coopmat_f16
             .and_then(|shape| {
                 let kernel = inner.kernel(&format!("qmm_id_cm_{t}"))?;
                 Some((
                     kernel,
-                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, 32, 1)),
+                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, MOE_TILE_COLS, 1)),
                 ))
             })
             .filter(|(_, tile)| usable(tile, true));
@@ -428,21 +430,17 @@ impl VulkanStorage {
                 let Some(kernel) = inner.kernel(&format!("qmm_id_{t}")) else {
                     return Ok(None);
                 };
-                let tile = with_bk(scalar_tile(inner.info.vendor_id, n, 32));
+                let tile = with_bk(scalar_tile(inner.info.vendor_id, n, MOE_TILE_COLS));
                 if !usable(&tile, false) {
                     return Ok(None);
                 }
                 (kernel, tile)
             }
         };
-        if caps.max_bindings < 5 {
+        if caps.max_bindings < 5 || tile.bn as usize != MOE_TILE_COLS {
             return Ok(None);
         }
-        let Some((tiles, rows)) = moe_tiles(ids, experts, topk, per_choice, tile.bn as usize)
-        else {
-            crate::bail!("moe_mmq_forward: an id names no expert of {experts}")
-        };
-        let ntiles = tiles.len() / 4;
+        let ntiles = groups.ntiles;
         let gx = n.div_ceil(tile.bm as usize);
         if gx > caps.max_groups_x as usize || ntiles > MAX_GROUPS_Y {
             return Ok(None);
@@ -454,13 +452,11 @@ impl VulkanStorage {
         if ntiles == 0 || n == 0 {
             return Ok(Some(out));
         }
-        let upload = |v: Vec<u32>| {
-            let count = v.len();
-            let host = crate::CpuStorage::U32(v);
-            self.device
-                .upload_new(super::cpu_bytes(&host).0, count, DType::U32)
+        let rows = if per_choice {
+            &groups.rows_choice
+        } else {
+            &groups.rows_token
         };
-        let (tiles, rows) = (upload(tiles)?, upload(rows)?);
         let specs = [
             tile.block,
             tile.bm,
@@ -487,7 +483,7 @@ impl VulkanStorage {
                 &self.buffer,
                 &xf.buffer,
                 &out.buffer,
-                &tiles.buffer,
+                &groups.tiles.buffer,
                 &rows.buffer,
             ],
             &push.0,
@@ -600,6 +596,67 @@ impl VulkanStorage {
 /// up to `cols` of an expert's pairs, `(expert, first pair, pairs, 0)`, and each pair in that order's input row and
 /// output row (the pair, `token * topk + choice`). The input row is the pair's (`per_choice`) or its token's. None where
 /// an id names no expert.
+/// The columns of a tile of the experts' grouped product: the pairs of one expert it takes at most.
+const MOE_TILE_COLS: usize = 32;
+
+/// A routing's (token, choice) pairs grouped by the expert they chose, on the device, for the grouped products of a
+/// layer's experts (`QTensor::moe_mmq_forward_grouped`): made once from the routing read to the host, and used for each
+/// of the layer's products.
+pub struct MoeTiles {
+    pub(crate) tokens: usize,
+    pub(crate) topk: usize,
+    pub(crate) experts: usize,
+    /// `(expert, first pair, pairs, 0)`, MOE_TILE_COLS pairs at most.
+    tiles: VulkanStorage,
+    ntiles: usize,
+    /// Each pair in the tiles' order, its input row and its output row: the input a token's row, or a pair's.
+    rows_token: VulkanStorage,
+    rows_choice: VulkanStorage,
+}
+
+impl MoeTiles {
+    /// The routing `ids` (`tokens` rows of `topk`, on the host) of `experts` grouped, on `device`. An error where an id
+    /// names no expert.
+    pub fn new(
+        device: &VulkanDevice,
+        ids: &[u32],
+        tokens: usize,
+        topk: usize,
+        experts: usize,
+    ) -> Result<Self> {
+        if ids.len() != tokens * topk {
+            crate::bail!("MoeTiles: {} ids for {tokens} tokens of {topk}", ids.len())
+        }
+        let group = |per_choice| moe_tiles(ids, experts, topk, per_choice, MOE_TILE_COLS);
+        let (Some((tiles, rows_token)), Some((_, rows_choice))) = (group(false), group(true))
+        else {
+            crate::bail!("MoeTiles: an id names no expert of {experts}")
+        };
+        let upload = |v: Vec<u32>| {
+            // a word for an empty list, never read
+            let v = if v.is_empty() { vec![0] } else { v };
+            let count = v.len();
+            let host = crate::CpuStorage::U32(v);
+            device.upload_new(super::cpu_bytes(&host).0, count, DType::U32)
+        };
+        let ntiles = tiles.len() / 4;
+        Ok(Self {
+            tokens,
+            topk,
+            experts,
+            tiles: upload(tiles)?,
+            ntiles,
+            rows_token: upload(rows_token)?,
+            rows_choice: upload(rows_choice)?,
+        })
+    }
+
+    /// The tokens, the choices a token and the experts of the routing.
+    pub fn dims(&self) -> (usize, usize, usize) {
+        (self.tokens, self.topk, self.experts)
+    }
+}
+
 pub(crate) fn moe_tiles(
     ids: &[u32],
     experts: usize,
