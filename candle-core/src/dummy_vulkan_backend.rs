@@ -300,3 +300,59 @@ impl VulkanDevice {
         fail!()
     }
 }
+
+/// Whether the device runs the quantized kernels of a type: never, without Vulkan.
+pub(crate) fn quant_supports(_: &VulkanDevice, _: crate::quantized::GgmlDType) -> bool {
+    false
+}
+
+impl VulkanDevice {
+    pub(crate) fn storage_from_bytes(&self, _: &[u8], _: usize, _: DType) -> Result<VulkanStorage> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+impl VulkanStorage {
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn qmatmul(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize),
+        _: &Self,
+        _: &Layout,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    pub(crate) fn qrows(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize),
+        _: Option<(&Self, usize)>,
+        _: usize,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmoe(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize, usize),
+        _: &Self,
+        _: &Layout,
+        _: (usize, usize),
+        _: &Self,
+        _: &Layout,
+        _: usize,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+}

@@ -89,6 +89,24 @@ fn test_matmul_mm() -> Result<()> {
     Ok(())
 }
 
+/// A product on a Vulkan device against the weights quantized and dequantized on the CPU, multiplied in f32 (the
+/// device's kernels multiply by the input in f32, where the CPU's quantize it to 8 bits): within f32 rounding.
+fn vulkan_agrees(res: &Tensor, lhs: &Tensor, rhs: &Tensor, dtype: GgmlDType) -> Result<()> {
+    let cpu = Device::Cpu;
+    let w = quantized::QTensor::quantize(&rhs.to_device(&cpu)?, dtype)?.dequantize(&cpu)?;
+    let want = lhs
+        .to_device(&cpu)?
+        .matmul(&w.t()?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let got = res.to_device(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
+    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (w, g) in want.iter().zip(&got) {
+        assert!((w - g).abs() <= 2e-5 * scale, "want {w}, vulkan {g}");
+    }
+    Ok(())
+}
+
 fn quantized_matmul(device: &Device) -> Result<()> {
     let (m, k, n) = (3, 64, 4);
     let lhs_s = (0..(m * k)).map(|v| v as f32).collect::<Vec<_>>();
@@ -136,8 +154,8 @@ fn quantized_matmul(device: &Device) -> Result<()> {
                 [342030.0, 994630.0, 1656248.0, 2302250.0]
             ]
         ),
-        // Vulkan's quantized products run on the CPU until it has kernels for them.
-        Device::Cpu | Device::Vulkan(_) => assert_eq!(
+        Device::Vulkan(_) => vulkan_agrees(&res, &lhs, &tensor_rhs.t()?, GgmlDType::Q4_0)?,
+        Device::Cpu => assert_eq!(
             to_vec2_round(&res, 0)?,
             &[
                 [85120.0, 214562.0, 345455.0, 474748.0],
@@ -201,8 +219,8 @@ fn quantized_matmul_neg(device: &Device) -> Result<()> {
                 [-196045.0, 63030.0, 324120.0, 587079.0]
             ]
         ),
-        // Vulkan's quantized products run on the CPU until it has kernels for them.
-        Device::Cpu | Device::Vulkan(_) => assert_eq!(
+        Device::Vulkan(_) => vulkan_agrees(&res, &lhs, &tensor_rhs.t()?, GgmlDType::Q4_0)?,
+        Device::Cpu => assert_eq!(
             to_vec2_round(&res, 0)?,
             &[
                 [243524.0, -19596.0, -285051.0, -549815.0],
@@ -245,10 +263,12 @@ fn qmm_batch(dev: &Device) -> Result<()> {
     let mm4 = rhs.forward(&lhs4)?;
     assert_eq!(mm4.shape().dims(), [12, 6]);
     let diff4 = (mm4.i(..6)? - &mm3)?.abs()?.sum_all()?.to_vec0::<f32>()?;
-    if dev.is_cuda() {
+    if dev.is_cuda() || dev.is_vulkan() {
         // We use different fused kernels (MMVQ for batch<=8, MMQ for batch>8) on CUDA which accumulate differently than dequantize-then-matmul.
-        // This can lead to small numerical differences especially for low-bit quants.
-        assert!(0. < diff4 && diff4 < 0.5)
+        // This can lead to small numerical differences especially for low-bit quants. Vulkan's matrix-vector
+        // kernel takes up to 8 rows and its tiled one more, rounding the input to f16 where it has cooperative
+        // matrices.
+        assert!(diff4 < 0.5)
     } else {
         assert_eq!(diff4, 0.0)
     };

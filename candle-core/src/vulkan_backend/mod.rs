@@ -39,6 +39,17 @@
 //! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
 //! debug level when it opens.
 //!
+//! # Quantized tensors
+//!
+//! A quantized tensor of a type with kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL and
+//! IQ4_XS) keeps its GGML blocks in device memory (`quant.rs`, with the shaders ported from
+//! ggml-vulkan). A product of up to eight rows (a decode step) runs on ggml's matrix-vector kernels,
+//! more rows (a prompt) on a tiled kernel that dequantizes the weight's tiles into shared memory as
+//! it loads them, with cooperative matrices of f16 where the device has them (the input rows are
+//! rounded to f16 there); dequantization, embedding lookups and the experts' products
+//! (`indexed_moe_forward`) run there too. Other types (Q8_1, Q8_K) keep their blocks on the host,
+//! their ops counted as fallbacks.
+//!
 //! # Errors
 //!
 //! An op's commands run after it returns, when their batch is submitted. If a submission fails (or
@@ -94,6 +105,9 @@ mod device;
 mod matmul;
 mod memory;
 mod nn;
+mod quant;
+
+pub(crate) use quant::supports as quant_supports;
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
@@ -489,7 +503,7 @@ impl VulkanStorage {
         &self.device.inner
     }
 
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.count * unit_size(self.dtype)
     }
 

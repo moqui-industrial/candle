@@ -1,0 +1,464 @@
+//! Quantized kernels: GGML blocks in device memory, multiplied, dequantized and looked up by the shaders ported from
+//! ggml-vulkan (`candle-vulkan-kernels/src/shaders/ggml`).
+//!
+//! The blocks of a quantized tensor are a `u8` storage of their bytes, as the GGUF file has them. A product of a few
+//! rows (at most [`MAT_VEC_MAX_ROWS`], a decode step) runs on ggml's matrix-vector kernels, one variant a type, with
+//! ggml's rows per workgroup and workgroup sizes per vendor; more rows (a prompt) on the tiled product, which
+//! dequantizes each tile of the weight into shared memory as it loads it, with cooperative matrices of f16 where the
+//! device has them. The input is f32 (an f16 or bf16 input is cast to f32 first, and the result back), its rows
+//! contiguous; the result is f32. Experts chosen by id (`indexed_moe_forward`) run on the matrix-vector kernels' id
+//! form, every token's choices in one dispatch.
+
+use super::matmul::{coopmat_tile, scalar_tile, Tile};
+use super::{MaybeOwned, Push, VulkanDevice, VulkanStorage};
+use crate::quantized::GgmlDType;
+use crate::{DType, Layout, Result};
+
+/// The most rows a product takes the matrix-vector kernels for (ggml's `mul_mat_vec_max_cols`).
+pub(crate) const MAT_VEC_MAX_ROWS: usize = 8;
+/// The most workgroups one dispatch has along y.
+const MAX_GROUPS_Y: usize = 65535;
+/// The tiled product's step along K (mul_mm_q.comp's BK): a block of the 32-value types.
+const QMM_BK: u32 = 32;
+
+/// The kernels' name for a GGML type with quantized kernels.
+pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
+    Some(match dtype {
+        GgmlDType::Q4_0 => "q4_0",
+        GgmlDType::Q4_1 => "q4_1",
+        GgmlDType::Q5_0 => "q5_0",
+        GgmlDType::Q5_1 => "q5_1",
+        GgmlDType::Q8_0 => "q8_0",
+        GgmlDType::Q2K => "q2_k",
+        GgmlDType::Q3K => "q3_k",
+        GgmlDType::Q4K => "q4_k",
+        GgmlDType::Q5K => "q5_k",
+        GgmlDType::Q6K => "q6_k",
+        GgmlDType::IQ4NL => "iq4_nl",
+        GgmlDType::IQ4XS => "iq4_xs",
+        _ => return None,
+    })
+}
+
+/// Whether the device runs the kernels of `dtype`: its blocks are kept on the device only then.
+pub(crate) fn supports(device: &VulkanDevice, dtype: GgmlDType) -> bool {
+    let Some(t) = type_name(dtype) else {
+        return false;
+    };
+    let inner = &device.inner;
+    // The shared-memory forms need nothing past 8- and 16-bit storage and 8- and 16-bit integers; the subgroup and
+    // cooperative forms are taken where the device has them.
+    ["qmv", "qmv_id", "qrows", "qmm"]
+        .iter()
+        .all(|k| inner.kernel(&format!("{k}_{t}")).is_some())
+}
+
+/// The matrix-vector kernels' rows per workgroup, by type and vendor (ggml's rm_stdq, rm_kq and rm_iq).
+fn mat_vec_rows(vendor_id: u32, dtype: GgmlDType) -> u32 {
+    let (rm_stdq, rm_kq) = match vendor_id {
+        // AMD: ggml's GCN numbers; its RDNA ones are NVIDIA's.
+        0x1002 => (2, 4),
+        0x8086 => (2, 2),
+        _ => (1, 2),
+    };
+    match dtype {
+        GgmlDType::Q8_0 => rm_stdq,
+        GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 => 2 * rm_stdq,
+        GgmlDType::IQ4NL | GgmlDType::IQ4XS => 2 * rm_kq,
+        _ => rm_kq,
+    }
+}
+
+/// The matrix-vector kernels' workgroup size: a subgroup, or four where the matrix has few rows of many values (ggml's
+/// DMMV_WG_SIZE_LARGE, on NVIDIA and Intel), at least 16 for the types that take 16 invocations a block.
+fn mat_vec_block(vendor_id: u32, subgroup: u32, dtype: GgmlDType, rows: usize, k: usize) -> u32 {
+    let sixteen = !matches!(
+        dtype,
+        GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0
+    );
+    let sg = if sixteen { subgroup.max(16) } else { subgroup };
+    let large = matches!(vendor_id, 0x10de | 0x8086)
+        && if dtype == GgmlDType::Q6K {
+            rows < 4096 && k >= 1024
+        } else {
+            rows <= 8192 && k >= 1024
+        };
+    if large {
+        sg * 4
+    } else {
+        sg
+    }
+}
+
+impl VulkanDevice {
+    /// A storage of `count` elements of `dtype` from their bytes (a `u8` storage of a quantized tensor's blocks).
+    pub(crate) fn storage_from_bytes(
+        &self,
+        bytes: &[u8],
+        count: usize,
+        dtype: DType,
+    ) -> Result<VulkanStorage> {
+        self.upload_new(bytes, count, dtype)
+    }
+}
+
+impl VulkanStorage {
+    /// The storage's bytes, read to the host.
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.inner().download(&self.buffer, 0, self.byte_len())
+    }
+
+    /// The storage as f32 under a contiguous layout whose start is a multiple of 4 elements (the kernels' vec4 loads):
+    /// itself, or a cast or copy. With the start offset.
+    fn as_f32_rows(&self, layout: &Layout) -> Result<Option<(MaybeOwned<'_>, usize)>> {
+        if self.dtype == DType::F32
+            && layout.is_contiguous()
+            && layout.start_offset().is_multiple_of(4)
+        {
+            return Ok(Some((MaybeOwned::Borrowed(self), layout.start_offset())));
+        }
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Ok(None);
+        }
+        use crate::backend::BackendStorage;
+        Ok(Some((
+            MaybeOwned::Owned(self.to_dtype(layout, DType::F32)?),
+            0,
+        )))
+    }
+
+    /// `x @ w.T` for the quantized `w` (`self`: blocks of `dtype`, `n` rows of `k`) and `x` (rows of `k`, contiguous):
+    /// rows of `n`, in `x`'s dtype. None where no kernel covers it.
+    pub(crate) fn qmatmul(
+        &self,
+        dtype: GgmlDType,
+        (n, k): (usize, usize),
+        x: &Self,
+        x_l: &Layout,
+    ) -> Result<Option<Self>> {
+        let Some(t) = type_name(dtype) else {
+            return Ok(None);
+        };
+        if !x_l.is_contiguous() || k == 0 || !k.is_multiple_of(dtype.block_size()) {
+            return Ok(None);
+        }
+        let m = x_l.shape().elem_count() / k;
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        if ![m * n, m * k, n * k, x_l.start_offset() + m * k]
+            .iter()
+            .all(|v| fits(*v))
+        {
+            return Ok(None);
+        }
+        let Some((xf, x_off)) = x.as_f32_rows(x_l)? else {
+            return Ok(None);
+        };
+        let out = self.device.alloc_storage(m * n, DType::F32)?;
+        if m == 0 || n == 0 {
+            return Ok(Some(out));
+        }
+        let done = if m <= MAT_VEC_MAX_ROWS {
+            self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out)?
+        } else {
+            self.qmat_mat(t, (m, n, k), &xf, x_off, &out)?
+        };
+        if !done {
+            return Ok(None);
+        }
+        if x.dtype == DType::F32 {
+            return Ok(Some(out));
+        }
+        use crate::backend::BackendStorage;
+        Ok(Some(out.to_dtype(&Layout::contiguous((m, n)), x.dtype)?))
+    }
+
+    /// ggml's mul_mat_vec: `m` rows of x (at most [`MAT_VEC_MAX_ROWS`]) against every row of the weight.
+    fn qmat_vec(
+        &self,
+        dtype: GgmlDType,
+        t: &str,
+        (m, n, k): (usize, usize, usize),
+        x: &Self,
+        x_off: usize,
+        out: &Self,
+    ) -> Result<bool> {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let block = mat_vec_block(inner.info.vendor_id, caps.subgroup_size, dtype, n, k);
+        let kernel = match inner.kernel(&format!("qmv_sg_{t}")) {
+            Some(kn) if block.is_multiple_of(caps.subgroup_size) => kn,
+            _ => match inner.kernel(&format!("qmv_{t}")) {
+                Some(kn) => kn,
+                None => return Ok(false),
+            },
+        };
+        let rows = mat_vec_rows(inner.info.vendor_id, dtype);
+        let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
+        let push = Push::default()
+            .u(k as u32) // ncols
+            .u(k as u32) // stride_a
+            .u(k as u32) // stride_b
+            .u(n as u32) // stride_d
+            .u((n * k) as u32) // batch_stride_a
+            .u(k as u32) // batch_stride_b: the next row of x
+            .u(n as u32) // batch_stride_d: the next row of the result
+            .u(x_off as u32)
+            .u(0) // base_work_group_y
+            .u(1) // ne02
+            .u(1) // ne12
+            .u(1) // broadcast2
+            .u(1); // broadcast3
+        inner.dispatch_with(
+            kernel,
+            &[block, rows, m as u32],
+            &[&self.buffer, &x.buffer, &out.buffer],
+            &push.0,
+            [gx, 1, gz],
+        )?;
+        Ok(true)
+    }
+
+    /// The tiled product of `m` rows of x by the weight's `n` rows, the weight dequantized tile by tile.
+    fn qmat_mat(
+        &self,
+        t: &str,
+        (m, n, k): (usize, usize, usize),
+        x: &Self,
+        x_off: usize,
+        out: &Self,
+    ) -> Result<bool> {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let usable = |tile: &Tile, coopmat: bool| {
+            tile.is_valid(coopmat)
+                && tile.shared_bytes(coopmat) <= caps.max_shared
+                && tile.block <= caps.max_workgroup_invocations
+                && tile.block <= caps.max_workgroup_size_x
+        };
+        let with_bk = |mut tile: Tile| {
+            tile.bk = QMM_BK;
+            tile
+        };
+        let cooperative = caps
+            .coopmat_f16
+            .and_then(|shape| {
+                let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
+                Some((
+                    kernel,
+                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1)),
+                ))
+            })
+            .filter(|(_, tile)| usable(tile, true));
+        let (kernel, tile) = match cooperative {
+            Some(c) => c,
+            None => {
+                let Some(kernel) = inner.kernel(&format!("qmm_{t}")) else {
+                    return Ok(false);
+                };
+                let tile = with_bk(scalar_tile(inner.info.vendor_id, n, m));
+                if !usable(&tile, false) {
+                    return Ok(false);
+                }
+                (kernel, tile)
+            }
+        };
+        let gx = n.div_ceil(tile.bm as usize);
+        let gy = m.div_ceil(tile.bn as usize);
+        if gx > caps.max_groups_x as usize || gy > MAX_GROUPS_Y {
+            return Ok(false);
+        }
+        let b_vec = x_off.is_multiple_of(4) && k.is_multiple_of(4);
+        let specs = [
+            tile.block,
+            tile.bm,
+            tile.bn,
+            tile.bk,
+            tile.wm,
+            tile.wn,
+            tile.wmiter,
+            tile.tm,
+            tile.tn,
+            tile.tk,
+            tile.warp,
+            b_vec as u32,
+        ];
+        let push = Push::default()
+            .u(n as u32)
+            .u(m as u32)
+            .u(k as u32)
+            .u(x_off as u32)
+            .u(k as u32);
+        inner.dispatch_with(
+            kernel,
+            &specs,
+            &[&self.buffer, &x.buffer, &out.buffer],
+            &push.0,
+            [gx as u32, gy as u32, 1],
+        )?;
+        Ok(true)
+    }
+
+    /// Rows of the quantized matrix (`self`: blocks of `dtype`, `rows_a` rows of `cols`) dequantized to f32: those
+    /// `ids` names (u32, contiguous from `ids_off`, `count` of them), or with no ids the first `count` in order. An id
+    /// of `rows_a` or more gives a row of zeros. None where no kernel covers it.
+    pub(crate) fn qrows(
+        &self,
+        dtype: GgmlDType,
+        (rows_a, cols): (usize, usize),
+        ids: Option<(&Self, usize)>,
+        count: usize,
+    ) -> Result<Option<Self>> {
+        let Some(t) = type_name(dtype) else {
+            return Ok(None);
+        };
+        let inner = self.inner();
+        let Some(kernel) = inner.kernel(&format!("qrows_{t}")) else {
+            return Ok(None);
+        };
+        if !cols.is_multiple_of(dtype.block_size())
+            || u32::try_from(rows_a * cols).is_err()
+            || u32::try_from(count * cols).is_err()
+        {
+            return Ok(None);
+        }
+        let out = self.device.alloc_storage(count * cols, DType::F32)?;
+        // Each invocation writes two values; a workgroup is 256 invocations.
+        let gx = cols.div_ceil(512);
+        if count == 0 || gx == 0 {
+            return Ok(Some(out));
+        }
+        if gx > inner.caps.max_groups_x as usize {
+            return Ok(None);
+        }
+        // With no ids, the ids binding is any buffer: it is not read.
+        let (ids_buf, ids_off) = match ids {
+            Some((s, off)) => (&s.buffer, off),
+            None => (&self.buffer, 0),
+        };
+        let mut base = 0;
+        while base < count {
+            let chunk = (count - base).min(MAX_GROUPS_Y);
+            let push = Push::default()
+                .u(cols as u32)
+                .u(rows_a as u32)
+                .u(ids_off as u32)
+                .u(ids.is_some() as u32)
+                .u(base as u32);
+            inner.dispatch_with(
+                kernel,
+                &[],
+                &[&self.buffer, ids_buf, &out.buffer],
+                &push.0,
+                [gx as u32, chunk as u32, 1],
+            )?;
+            base += chunk;
+        }
+        Ok(Some(out))
+    }
+
+    /// The experts' products (`indexed_moe_forward`): the quantized `self` is `experts` matrices of `n` rows of `k`;
+    /// `x` is `(tokens, x_rows, k)` (`x_rows` 1, or one row per choice), `ids` `(tokens, topk)` u32. The result is
+    /// `(tokens, topk, n)` in x's dtype; a choice of an expert past the last gives a row of zeros. None where no
+    /// kernel covers it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmoe(
+        &self,
+        dtype: GgmlDType,
+        (experts, n, k): (usize, usize, usize),
+        x: &Self,
+        x_l: &Layout,
+        (tokens, x_rows): (usize, usize),
+        ids: &Self,
+        ids_l: &Layout,
+        topk: usize,
+    ) -> Result<Option<Self>> {
+        let Some(t) = type_name(dtype) else {
+            return Ok(None);
+        };
+        if !x_l.is_contiguous()
+            || !ids_l.is_contiguous()
+            || ids.dtype != DType::U32
+            || !k.is_multiple_of(dtype.block_size())
+            || !(x_rows == 1 || x_rows == topk)
+        {
+            return Ok(None);
+        }
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        if ![
+            experts * n * k,
+            tokens * topk * n,
+            tokens * x_rows * k + x_l.start_offset(),
+        ]
+        .iter()
+        .all(|v| fits(*v))
+        {
+            return Ok(None);
+        }
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let block = mat_vec_block(inner.info.vendor_id, caps.subgroup_size, dtype, n, k);
+        let kernel = match inner.kernel(&format!("qmv_id_sg_{t}")) {
+            Some(kn) if block.is_multiple_of(caps.subgroup_size) => kn,
+            _ => match inner.kernel(&format!("qmv_id_{t}")) {
+                Some(kn) => kn,
+                None => return Ok(None),
+            },
+        };
+        let Some((xf, x_off)) = x.as_f32_rows(x_l)? else {
+            return Ok(None);
+        };
+        let out = self.device.alloc_storage(tokens * topk * n, DType::F32)?;
+        if tokens * topk * n == 0 {
+            return Ok(Some(out));
+        }
+        let rows = mat_vec_rows(inner.info.vendor_id, dtype);
+        let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
+        let total = tokens * topk;
+        let mut base = 0;
+        while base < total {
+            let chunk = (total - base).min(MAX_GROUPS_Y);
+            let push = Push::default()
+                .u(k as u32) // ncols
+                .u(k as u32) // stride_a
+                .u(k as u32) // stride_b: the next row of a token's x
+                .u(n as u32) // stride_d: the next choice's row of the result
+                .u((n * k) as u32) // batch_stride_a: the next expert
+                .u((x_rows * k) as u32) // batch_stride_b: the next token's x
+                .u((topk * n) as u32) // batch_stride_d: the next token's result
+                .u(x_off as u32)
+                .u(topk as u32) // nei0
+                .u(x_rows as u32) // ne11
+                .u(topk as u32) // nbi1: the next token's ids
+                .u(experts as u32)
+                .u(ids_l.start_offset() as u32)
+                .u(base as u32);
+            inner.dispatch_with(
+                kernel,
+                &[block, rows, 1],
+                &[&self.buffer, &xf.buffer, &ids.buffer, &out.buffer],
+                &push.0,
+                [gx, chunk as u32, gz],
+            )?;
+            base += chunk;
+        }
+        if x.dtype == DType::F32 {
+            return Ok(Some(out));
+        }
+        use crate::backend::BackendStorage;
+        Ok(Some(out.to_dtype(
+            &Layout::contiguous((tokens * topk, n)),
+            x.dtype,
+        )?))
+    }
+}
+
+/// The matrix-vector grid for `n` rows of the weight, `rows` to a workgroup: x, and z where x would pass the device's
+/// limit (as ggml splits it, 64 along z).
+fn mat_vec_grid(n: usize, rows: u32, max_x: usize) -> (u32, u32) {
+    let groups = n.div_ceil(rows as usize);
+    if groups <= max_x {
+        (groups as u32, 1)
+    } else {
+        (groups.div_ceil(64) as u32, 64)
+    }
+}
