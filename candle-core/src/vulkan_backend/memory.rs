@@ -3,9 +3,11 @@
 //!
 //! Small requests (up to [`SMALL_MAX`]) are carved out of blocks of [`BLOCK_SIZE`], each block one
 //! `VkBuffer` bound to one allocation, with a first-fit free list that merges neighbors. Larger
-//! requests get a block of their own, sized to a class (a quarter step of their power of two) so
-//! that a freed one can serve the next request of the class: the freed device blocks are kept, as
-//! the CUDA backend's pool keeps its memory, and given back when an allocation fails.
+//! requests get a block of their own, sized to a class (a 32nd step of their power of two, so that
+//! weights, which fill most of a card, lose at most about 3% to it) so that a freed one can serve
+//! the next request of its class or one a little smaller (an eighth at most): the freed device
+//! blocks are kept, as the CUDA backend's pool keeps its memory, and given back when an
+//! allocation fails.
 //!
 //! A range freed while a submitted command buffer may still use it is not reused until that
 //! submission's fence has signaled: the device tags it with the batch serial it waits for
@@ -149,10 +151,10 @@ pub(crate) fn rounded_size(size: u64) -> u64 {
     round_up(size.max(1), ALIGN)
 }
 
-/// The size a dedicated block for `size` bytes gets: rounded up to a quarter of its power of two.
+/// The size a dedicated block for `size` bytes gets: rounded up to a 32nd of its power of two.
 fn size_class(size: u64) -> u64 {
     let p = 63 - size.leading_zeros() as u64;
-    round_up(size, 1u64 << p.saturating_sub(2))
+    round_up(size, 1u64 << p.saturating_sub(5))
 }
 
 impl Allocator {
@@ -292,7 +294,16 @@ impl Allocator {
             .filter(|c| *c <= self.max_block)
             .unwrap_or(size);
         if kind == MemKind::Device {
-            if let Some(i) = self.cache.iter().position(|b| b.size == class) {
+            // The smallest kept block of the class or up to an eighth larger.
+            let fits = |b: &Arc<Block>| b.size >= class && b.size - class <= class / 8;
+            let best = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| fits(b))
+                .min_by_key(|(_, b)| b.size)
+                .map(|(i, _)| i);
+            if let Some(i) = best {
                 let block = self.cache.swap_remove(i);
                 return Ok(Range {
                     block,
@@ -369,9 +380,10 @@ mod tests {
 
     #[test]
     fn size_classes() {
-        assert_eq!(size_class(17 << 20), 20 << 20);
+        assert_eq!(size_class(17 << 20), 17 << 20);
+        assert_eq!(size_class((17 << 20) + 1), (17 << 20) + (1 << 19));
         assert_eq!(size_class(16 << 20), 16 << 20);
-        assert_eq!(size_class((1 << 30) + 1), (1 << 30) + (1 << 28));
+        assert_eq!(size_class((1 << 30) + 1), (1 << 30) + (1 << 25));
     }
 
     #[test]

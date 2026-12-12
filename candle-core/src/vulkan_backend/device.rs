@@ -561,6 +561,9 @@ pub(crate) struct DeviceInner {
     pub(crate) caps: Caps,
     /// Device memory is host-visible: tensors are written and read in place, without staging.
     pub(crate) uma: bool,
+    physical: vk::PhysicalDevice,
+    /// The heap tensors are allocated from, where the device reports its budget (`VK_EXT_memory_budget`).
+    budget_heap: Option<u32>,
     device: ash::Device,
     queue: vk::Queue,
     set_layouts: Vec<vk::DescriptorSetLayout>,
@@ -724,6 +727,7 @@ impl DeviceInner {
         };
         let has_coopmat = has_extension(ash::khr::cooperative_matrix::NAME);
         let has_bf16 = has_extension(BF16_EXTENSION);
+        let has_budget = has_extension(ash::ext::memory_budget::NAME);
         let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut fbf = Bf16Features::new();
         // What the device has.
@@ -930,6 +934,9 @@ impl DeviceInner {
             enabled_extensions.push(BF16_EXTENSION.as_ptr());
             e2 = e2.push_next(&mut ebf);
         }
+        if has_budget {
+            enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -1012,6 +1019,7 @@ impl DeviceInner {
             ),
         };
         let alloc = Allocator::new([device_type, staging_type], [uma, true], caps.max_buffer);
+        let budget_heap = has_budget.then(|| mem.memory_types[device_type as usize].heap_index);
 
         // Descriptor set and pipeline layouts, by the number of storage buffers.
         let mut set_layouts = Vec::new();
@@ -1077,6 +1085,8 @@ impl DeviceInner {
             info,
             caps,
             uma,
+            physical: pd,
+            budget_heap,
             device,
             queue,
             set_layouts,
@@ -1155,6 +1165,23 @@ impl DeviceInner {
                 self.lost.get().expect("just set")
             );
         }
+    }
+
+    /// The budget and use of the heap tensors are allocated from, in bytes, as `VK_EXT_memory_budget` gives them: how
+    /// much this process may allocate there (the heap less what other processes use, as the driver estimates it), and
+    /// how much it does. None where the device does not report it.
+    pub(crate) fn memory_budget(&self) -> Option<(u64, u64)> {
+        let heap = self.budget_heap? as usize;
+        let inst = instance().ok()?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the physical device belongs to this instance, which lives as long as the process, and supports
+        // VK_EXT_memory_budget (enabled on the device); the structures outlive the call.
+        unsafe {
+            inst.instance
+                .get_physical_device_memory_properties2(self.physical, &mut props)
+        };
+        Some((budget.heap_budget[heap], budget.heap_usage[heap]))
     }
 
     /// Test-only: the next submission fails as if the driver had refused it.
