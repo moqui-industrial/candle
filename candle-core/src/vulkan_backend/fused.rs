@@ -33,6 +33,11 @@ fn same_device(what: &str, all: &[&VulkanStorage]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the device runs the selects' workgroups of 256 invocations (all but the smallest devices do).
+fn select_runs(caps: &super::device::Caps) -> bool {
+    caps.max_workgroup_invocations >= 256 && caps.max_workgroup_size_x >= 256
+}
+
 /// Whether `n` elements fit the kernels' 32-bit indices.
 fn fits(n: usize) -> bool {
     u32::try_from(n).is_ok()
@@ -673,11 +678,12 @@ impl VulkanStorage {
             return Ok(None);
         };
         let n_sel = picks * block + block - 1;
-        // A bit a visible block, twice, in shared memory beside the counts.
+        // A bit a visible block, twice, in shared memory beside the counts and fused.glsl's reduction arrays.
         let words = n.div_ceil(32).max(1);
-        let shared = 8 * words + 4 * 256 + 8;
+        let shared = 8 * words + 4 * 256 + 8 + 2 * 4 * 128;
         let caps = &self.inner().caps;
         if block == 0
+            || !select_runs(caps)
             || picks == 0
             || shared > caps.max_shared as usize
             || !fits(t * n_sel)
@@ -726,7 +732,7 @@ impl VulkanStorage {
         else {
             return Ok(None);
         };
-        if chunks > inner.caps.max_groups_x as usize {
+        if chunks > inner.caps.max_groups_x as usize || !select_runs(&inner.caps) {
             return Ok(None);
         }
         let ci = self.device.alloc_storage(r * mc, DType::U32)?;

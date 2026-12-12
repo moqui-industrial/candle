@@ -430,6 +430,95 @@ fn attention_metal() -> Result<()> {
     attention(&Device::new_metal(0)?)
 }
 
+/// qk_norm_rope far into a long context (positions about 250k, angles to 2.5e5 radians, where a device's own sine and
+/// cosine have lost most of their bits) against an f64 reference of the same f32 angles.
+#[cfg(feature = "vulkan")]
+#[test]
+fn qk_norm_rope_at_250k_vulkan() -> Result<()> {
+    use candle_nn::fused::{qk_norm_rope, AttentionShape};
+    let device = candle::test_utils::vulkan_test_device()?;
+    let (t, h, hk, d, rot, pos0) = (3usize, 2usize, 1usize, 128usize, 64usize, 250_000usize);
+    let eps = 1e-6f32;
+    let values = |n: usize, seed: u64| -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.
+            })
+            .collect()
+    };
+    let (qg, k, qn, kn) = (
+        values(t * h * 2 * d, 1),
+        values(t * hk * d, 2),
+        values(d, 3),
+        values(d, 4),
+    );
+    // Qwen4's frequencies: a base of 10 million over the rotated dims.
+    let inv: Vec<f32> = (0..rot / 2)
+        .map(|i| (1.0 / 10_000_000f64.powf((2 * i) as f64 / rot as f64)) as f32)
+        .collect();
+    let on = |v: &[f32], shape: &[usize]| Tensor::from_vec(v.to_vec(), shape, &device);
+    let shape = AttentionShape {
+        heads: h,
+        kv_heads: hk,
+        head_dim: d,
+        rot,
+    };
+    let (q, kr) = qk_norm_rope(
+        &on(&qg, &[t, h * 2 * d])?,
+        &on(&k, &[t, hk * d])?,
+        &on(&qn, &[d])?,
+        &on(&kn, &[d])?,
+        &on(&inv, &[rot / 2])?,
+        shape,
+        pos0,
+        eps,
+    )?;
+    // The reference in f64: each head normed, its first rot dims rotated by the f32 angle the kernel takes.
+    let reference = |x: &[f32], w: &[f32], pos: usize| -> Vec<f64> {
+        let ms = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / d as f64;
+        let inv_rms = 1.0 / (ms + eps as f64).sqrt();
+        let mut y: Vec<f64> = x
+            .iter()
+            .zip(w)
+            .map(|(&v, &w)| v as f64 * inv_rms * w as f64)
+            .collect();
+        for (i, &f) in inv.iter().enumerate() {
+            let angle = (pos as f32 * f) as f64;
+            let (sn, cs) = angle.sin_cos();
+            let (a, b) = (y[i], y[i + rot / 2]);
+            y[i] = a * cs - b * sn;
+            y[i + rot / 2] = a * sn + b * cs;
+        }
+        y
+    };
+    let (q, kr) = (
+        q.flatten_all()?.to_vec1::<f32>()?,
+        kr.flatten_all()?.to_vec1::<f32>()?,
+    );
+    let mut worst = 0f64;
+    for ti in 0..t {
+        for hh in 0..h {
+            let at = (ti * h + hh) * 2 * d;
+            let want = reference(&qg[at..at + d], &qn, pos0 + ti);
+            let got = &q[(ti * h + hh) * d..(ti * h + hh + 1) * d];
+            for (g, w) in got.iter().zip(&want) {
+                worst = worst.max((*g as f64 - w).abs());
+            }
+        }
+        let want = reference(&k[ti * d..(ti + 1) * d], &kn, pos0 + ti);
+        for (g, w) in kr[ti * d..(ti + 1) * d].iter().zip(&want) {
+            worst = worst.max((*g as f64 - w).abs());
+        }
+    }
+    // Values of order 1: a few f32 ulps.
+    assert!(worst < 2e-6, "qk_norm_rope at {pos0}: {worst}");
+    Ok(())
+}
+
 #[cfg(feature = "vulkan")]
 #[test]
 fn attention_vulkan() -> Result<()> {

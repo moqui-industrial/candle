@@ -84,7 +84,9 @@ uint group_min_u(uint v) {
 // sin and cos of `a` radians within an ulp or two, for the angles of a long context's positions (to about 4e5), where a
 // device's own sin and cos lose most of their bits (Vulkan bounds their error only on [-pi, pi]). `a` is reduced by
 // multiples of 2 pi in three parts (Cody and Waite): k * C1 and k * C2 are exact below 2^16 multiples, as is the first
-// subtraction, and the second where k is large. Then by multiples of pi / 2 to [-pi / 4, pi / 4], and Cephes' sinf and cosf polynomials there.
+// subtraction, and the second where k is large. Then by multiples of pi / 2 to [-pi / 4, pi / 4], and Cephes' sinf and
+// cosf polynomials there. Its range: past 2^16 multiples of 2 pi (about 4.1e5 radians, a position of 4.1e5 at the
+// fastest frequency, 1) k * C1 is no longer exact and the error grows with the angle; a context of 256k is within it.
 void sincos_precise(float a, out float s, out float c) {
     const float k = floor(a * 0.15915494309189535 + 0.5);
     const float C1 = 6.28125;
