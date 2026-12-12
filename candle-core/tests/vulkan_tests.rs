@@ -272,15 +272,15 @@ fn ops_without_kernels_fall_back() -> Result<()> {
         .iter()
         .any(|(op, n)| *op == "max_pool2d" && *n > 0));
 
-    // So does conv1d, another op of the backend without a kernel yet.
-    let before = vulkan::fallback_count("conv1d");
-    let x_c = Tensor::arange(0f32, 10., &Device::Cpu)?.reshape((1, 1, 10))?;
-    let k_c = Tensor::new(&[[[1f32, -1., 0.5]]], &Device::Cpu)?;
+    // So does conv_transpose2d, another op of the backend without a kernel yet.
+    let before = vulkan::fallback_count("conv_transpose2d");
+    let x_c = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((1, 1, 3, 4))?;
+    let k_c = Tensor::new(&[[[[1f32, -1.], [0.5, 2.]]]], &Device::Cpu)?;
     let y = x_c
         .to_device(&device)?
-        .conv1d(&k_c.to_device(&device)?, 0, 1, 1, 1)?;
-    agree(&x_c.conv1d(&k_c, 0, 1, 1, 1)?, &y, 1e-6)?;
-    assert!(vulkan::fallback_count("conv1d") > before);
+        .conv_transpose2d(&k_c.to_device(&device)?, 0, 0, 1, 1)?;
+    agree(&x_c.conv_transpose2d(&k_c, 0, 0, 1, 1)?, &y, 1e-6)?;
+    assert!(vulkan::fallback_count("conv_transpose2d") > before);
 
     // An f64 copy does not need to fall back (it only moves 64-bit elements).
     let before = vulkan::fallback_count("copy_strided_src");

@@ -428,6 +428,7 @@ fn variants() -> Vec<Variant> {
                 .requires("GL_KHR_cooperative_matrix"),
         );
     }
+    v.extend(conv_variants());
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
             k.defines.push("NEED_8BIT".into());
@@ -440,6 +441,37 @@ fn variants() -> Vec<Variant> {
         }
     }
     v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
+}
+
+/// The convolutions' pieces (conv.comp): the columns of a 1-d and a 2-d convolution by element size (f16 and bf16
+/// alike), and the transposed convolution's overlap and direct form in each float kind.
+fn conv_variants() -> Vec<Variant> {
+    let mut v = Vec::new();
+    for bits in [16, 32] {
+        for (name, define) in [("im2col1d", "IM2COL1D"), ("im2col2d", "IM2COL2D")] {
+            v.push(
+                Variant::new(format!("{name}_b{bits}"), "conv.comp")
+                    .define(define)
+                    .define(format!("ELEM_BITS={bits}"))
+                    .need(bits_needs(bits)),
+            );
+        }
+    }
+    for &(a, ak) in &KINDS[..3] {
+        for (name, define) in [
+            ("col2im1d", "COL2IM1D"),
+            ("conv_transpose1d", "CONV_TRANSPOSE1D"),
+        ] {
+            v.push(
+                Variant::new(format!("{name}_{a}"), "conv.comp")
+                    .define(define)
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .need(kind_needs(a)),
+            );
+        }
+    }
     v
 }
 

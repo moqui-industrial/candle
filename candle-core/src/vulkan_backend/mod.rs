@@ -40,6 +40,13 @@
 //! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
 //! debug level when it opens.
 //!
+//! # Convolutions
+//!
+//! `conv1d` and `conv2d` lay the input's windows out as columns and multiply them by the kernel on the product
+//! kernels; `conv_transpose1d` multiplies the input by the kernel and overlaps the products into the output, or, with
+//! padding or a dilation, runs on a direct kernel (`conv.rs`). Long inputs go in blocks, so that the columns stay
+//! under 64 MiB. Groups are candle's own, a convolution per group.
+//!
 //! # Quantized tensors
 //!
 //! A quantized tensor of a type with kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL and
@@ -111,6 +118,7 @@
 //! `CANDLE_VULKAN_DEVICE=n` picks the device the tests run on, and
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
+mod conv;
 mod device;
 mod fused;
 mod matmul;
@@ -1106,6 +1114,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv1d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv1d", |a, k| a.conv1d(l, k, kernel_l, params))
     }
 
@@ -1116,6 +1127,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose1D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv_transpose1d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv_transpose1d", |a, k| {
             a.conv_transpose1d(l, k, kernel_l, params)
         })
@@ -1128,6 +1142,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv2D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv2d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv2d", |a, k| a.conv2d(l, k, kernel_l, params))
     }
 
