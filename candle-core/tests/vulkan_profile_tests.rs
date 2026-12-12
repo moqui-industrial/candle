@@ -19,6 +19,7 @@ fn profile_counts_kernels_and_waits() -> Result<()> {
     let count = |name: &str| profile.iter().find(|p| p.0 == name).map_or(0, |p| p.1);
     if profile.is_empty() {
         // A queue without timestamps profiles nothing.
+        println!("skipped: the device's queue has no timestamps");
         return Ok(());
     }
     assert_eq!(count("binary_f32"), 2, "{profile:?}");

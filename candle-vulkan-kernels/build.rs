@@ -371,6 +371,84 @@ fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<
     Ok(out)
 }
 
+/// The bindings a SPIR-V module may write, as bits: a storage buffer bound at `binding` that is not NonWritable
+/// (glslang's `readonly`, on the variable or on every member of its block). A binding with several variables (views of
+/// one buffer as different types) is written if any of them may be.
+fn written_bindings(spirv: &[u8]) -> Result<u32, String> {
+    use std::collections::{HashMap, HashSet};
+    let words: Vec<u32> = spirv
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut binding: HashMap<u32, u32> = HashMap::new();
+    let mut non_writable: HashSet<u32> = HashSet::new();
+    let mut member_nw: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut members: HashMap<u32, usize> = HashMap::new();
+    let mut pointee: HashMap<u32, u32> = HashMap::new();
+    let mut variables: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+        if count == 0 || i + count > words.len() {
+            return Err(format!("a malformed instruction at word {i}"));
+        }
+        let ops = &words[i + 1..i + count];
+        match opcode {
+            // OpDecorate target Binding n | NonWritable
+            71 if ops.len() >= 2 => match ops[1] {
+                33 if ops.len() >= 3 => {
+                    binding.insert(ops[0], ops[2]);
+                }
+                24 => {
+                    non_writable.insert(ops[0]);
+                }
+                _ => {}
+            },
+            // OpMemberDecorate struct member NonWritable
+            72 if ops.len() >= 3 && ops[2] == 24 => {
+                member_nw.entry(ops[0]).or_default().insert(ops[1]);
+            }
+            // OpTypeStruct result members...
+            30 if !ops.is_empty() => {
+                members.insert(ops[0], ops.len() - 1);
+            }
+            // OpTypePointer result storage-class type
+            32 if ops.len() >= 3 => {
+                pointee.insert(ops[0], ops[2]);
+            }
+            // OpVariable type result storage-class
+            59 if ops.len() >= 3 => variables.push((ops[0], ops[1], ops[2])),
+            _ => {}
+        }
+        i += count;
+    }
+    let mut written = 0u32;
+    for (ty, id, class) in variables {
+        // StorageBuffer, or Uniform (a BufferBlock of older SPIR-V); push constants and shared memory have no binding.
+        if class != 12 && class != 2 {
+            continue;
+        }
+        let Some(&b) = binding.get(&id) else {
+            continue;
+        };
+        let block = pointee.get(&ty).copied();
+        let all_members_nw = block.is_some_and(|st| {
+            let n = members.get(&st).copied().unwrap_or(0);
+            n > 0 && member_nw.get(&st).is_some_and(|m| m.len() >= n)
+        });
+        if !non_writable.contains(&id) && !all_members_nw {
+            if b >= 32 {
+                return Err(format!("binding {b} is past the 32 a kernel may have"));
+            }
+            written |= 1 << b;
+        }
+    }
+    Ok(written)
+}
+
 /// The capabilities a SPIR-V module declares (its `OpCapability` instructions).
 fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
     if spirv.len() < 20 || !spirv.len().is_multiple_of(4) {
@@ -506,7 +584,16 @@ fn main() {
     let mut table = String::from("pub(crate) static KERNELS: &[crate::Kernel] = &[\n");
     for (k, path) in variants.iter().zip(&paths) {
         let spirv = std::fs::read(path).unwrap();
-        let needs = match capabilities(&spirv).and_then(|caps| needs_of(&caps)) {
+        let checked = capabilities(&spirv)
+            .and_then(|caps| needs_of(&caps))
+            .and_then(|needs| {
+                let writes = written_bindings(&spirv)?;
+                if writes == 0 {
+                    return Err("it writes no binding".into());
+                }
+                Ok((needs, writes))
+            });
+        let (needs, writes) = match checked {
             Ok(n) => n,
             Err(e) => {
                 println!("cargo::error=candle-vulkan-kernels: {}: {e}", k.name);
@@ -514,10 +601,11 @@ fn main() {
             }
         };
         table.push_str(&format!(
-            "    crate::Kernel {{ name: {:?}, spirv: include_bytes!({:?}), needs: {} }},\n",
+            "    crate::Kernel {{ name: {:?}, spirv: include_bytes!({:?}), needs: {}, writes: {} }},\n",
             k.name,
             path.display().to_string(),
-            needs
+            needs,
+            writes
         ));
     }
     table.push_str("];\n");

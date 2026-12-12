@@ -49,6 +49,9 @@ pub struct Kernel {
     /// The device features it needs, as `NEEDS_*` bits, read at build time from the capabilities
     /// its SPIR-V declares.
     pub needs: u32,
+    /// The bindings it may write, as bits (binding `i` is bit `i`): the storage buffers its SPIR-V does not declare
+    /// NonWritable (`readonly`), read at build time. Every other binding it only reads.
+    pub writes: u32,
 }
 
 mod generated {
@@ -114,6 +117,14 @@ mod tests {
         let cm = super::get("matmul_cm_bf16").unwrap();
         assert_ne!(cm.needs & super::NEEDS_BF16_COOPMAT, 0);
         assert_ne!(cm.needs & super::NEEDS_COOPMAT, 0);
+        // Each kernel writes its output, the last binding of every kernel so far; the rest are read.
+        for k in super::all() {
+            assert_ne!(k.writes, 0, "{}", k.name);
+        }
+        assert_eq!(super::get("binary_f32").unwrap().writes, 1 << 2);
+        assert_eq!(super::get("qmv_id_q4_k").unwrap().writes, 1 << 3);
+        assert_eq!(super::get("rms_norm_f32").unwrap().writes, 1 << 2);
+        assert_eq!(super::get("sdpa_vec_split_f32").unwrap().writes, 1 << 3);
         let gather = super::get("gather_i8_b16").unwrap();
         assert_eq!(gather.needs, super::NEEDS_8BIT | super::NEEDS_16BIT);
         let sg = super::get("reduce_sg_f32").unwrap();

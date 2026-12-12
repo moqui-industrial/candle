@@ -361,3 +361,8 @@ impl VulkanStorage {
 pub fn take_profile() -> Vec<(&'static str, u64, f64)> {
     Vec::new()
 }
+
+/// The validation layer's errors: none, without Vulkan.
+pub fn validation_errors() -> u64 {
+    0
+}
