@@ -3,7 +3,8 @@
 //! host.
 //!
 //! Ops are recorded into one command buffer and submitted at a sync point: a read to the host,
-//! [`DeviceInner::wait_idle`] (`synchronize`), or every [`SUBMIT_EVERY`] commands. A command gets a
+//! [`DeviceInner::wait_idle`] (`synchronize`), or every [`SUBMIT_EVERY`] commands (fewer in the first
+//! batches after the device was idle, [`SUBMIT_FIRST`]). A command gets a
 //! barrier before it only where it must wait for one recorded since the last barrier: where it reads
 //! or writes a buffer such a command wrote, or writes one such a command read (a dispatch writes its
 //! last binding and reads the others, as every kernel's bindings are laid out); so independent
@@ -23,6 +24,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Commands recorded before a batch is submitted without waiting for a sync point.
 const SUBMIT_EVERY: u32 = 128;
+/// The first batch after the device was idle is submitted after this many commands, the next after twice as many,
+/// and so on up to [`SUBMIT_EVERY`], so that the GPU starts on a step's first commands while the host records the
+/// rest.
+const SUBMIT_FIRST: u32 = 16;
 /// Descriptor sets in each descriptor pool.
 const SETS_PER_POOL: u32 = 256;
 /// The most storage buffers a kernel binds.
@@ -341,6 +346,8 @@ struct Exec {
     spare_fences: Vec<vk::Fence>,
     spare_pools: Vec<vk::DescriptorPool>,
     spare_queries: Vec<vk::QueryPool>,
+    /// The batches submitted since the host last waited for the device to finish ([`SUBMIT_FIRST`]).
+    batches_since_idle: u32,
     current: Option<Batch>,
     in_flight: VecDeque<Batch>,
 }
@@ -913,6 +920,7 @@ impl DeviceInner {
                 spare_fences: Vec::new(),
                 spare_pools: Vec::new(),
                 spare_queries: Vec::new(),
+                batches_since_idle: 0,
                 current: None,
                 in_flight: VecDeque::new(),
             }),
@@ -1217,7 +1225,9 @@ impl DeviceInner {
         self.nonempty.store(true, Ordering::SeqCst);
         let batch = exec.current.as_mut().expect("a batch is recording");
         batch.commands += 1;
-        if batch.commands >= SUBMIT_EVERY {
+        let limit = (SUBMIT_FIRST << exec.batches_since_idle.min(3)).min(SUBMIT_EVERY);
+        if batch.commands >= limit {
+            exec.batches_since_idle += 1;
             self.submit(exec)?;
         }
         Ok(())
@@ -1596,6 +1606,7 @@ impl DeviceInner {
             let mut exec = lock(&self.exec);
             self.submit(&mut exec)?;
             self.retire_done(&mut exec, true)?;
+            exec.batches_since_idle = 0;
             if let Some(started) = started {
                 // The host's wait, counted beside the GPU's commands.
                 let mut all = lock(&PROFILE);
