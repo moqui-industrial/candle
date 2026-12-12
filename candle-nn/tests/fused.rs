@@ -125,18 +125,43 @@ fn fused_metal() -> Result<()> {
     run(&Device::new_metal(0)?)
 }
 
+/// That none of `ops` ran on the CPU in this process.
+#[cfg(feature = "vulkan")]
+fn none_on_cpu(ops: &[&str]) {
+    for op in ops {
+        assert_eq!(candle::vulkan::fallback_count(op), 0, "{op} ran on the CPU");
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn fused_vulkan() -> Result<()> {
+    run(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&[
+        "causal-conv1d",
+        "topk-softmax",
+        "silu-mul",
+        "silu-scaled-prefix",
+        "weighted-sum",
+        "add-gated",
+    ]);
+    Ok(())
+}
+
 /// The gated attention ops against plain tensor arithmetic: per-head RMS norms, NeoX rotary on the first `rot` dims,
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
-    // An f32 cache, and on a GPU an f16 one (its keys and values rounded: to 5e-3) and an e4m3 one (3 bits of mantissa,
-    // a relative step of 1/16: outputs within 0.04 to 0.11 of these random rows' over a few positions, to 0.2).
-    let dtypes: &[(DType, f32)] = if !device.is_cpu() {
-        &[(DType::F32, 1e-4), (DType::F16, 5e-3), (DType::F8E4M3, 0.2)]
+    // An f32 cache, and on a GPU an f16 one and an e4m3 one. The reference reads the cache as it was stored, so each
+    // cache's attention is held to f32's tolerance (the products' order of sums); the writes' rounding is checked apart
+    // (attention_of's kv_write check).
+    let dtypes: &[DType] = if !device.is_cpu() {
+        &[DType::F32, DType::F16, DType::F8E4M3]
     } else {
-        &[(DType::F32, 1e-4)]
+        &[DType::F32]
     };
-    for &(dtype, tolerance) in dtypes {
+    let tolerance = 1e-4f32;
+    for &dtype in dtypes {
         for t in [3, 1] {
             attention_of(device, t, 4, 2, 64, 16, 5, 16, dtype, tolerance)?;
             // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
@@ -196,7 +221,22 @@ fn attention_of(
         rot,
     };
     let (eps, theta) = (1e-6f32, 10_000f64);
-    let r = |s: &[usize]| Tensor::randn(0f32, 1.0, s, device);
+    // Values of unit variance from a seed of the case and a count, the same on every run and device.
+    let seed = std::cell::Cell::new((t * 1_000_003 + h * 7919 + d * 131 + pos0 * 17 + cap) as u64);
+    let r = |s: &[usize]| -> Result<Tensor> {
+        seed.set(seed.get() + 1);
+        let mut x = seed.get().wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let n: usize = s.iter().product();
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.) * 3f32.sqrt()
+            })
+            .collect();
+        Tensor::from_vec(v, s, device)
+    };
     let (qg, k, v) = (r(&[t, h * 2 * d])?, r(&[t, hk * d])?, r(&[t, hk, d])?);
     let (qn, kn) = (r(&[d])?, r(&[d])?);
     let inv: Vec<f32> = (0..rot / 2)
@@ -241,20 +281,23 @@ fn attention_of(
     let (old_k, old_v) = (r(&[pos0, hk, d])?, r(&[pos0, hk, d])?);
     kv_write(&cache, &old_k, &old_v, 0)?;
     kv_write(&cache, &kr, &v, pos0)?;
-    let all_k = Tensor::cat(&[&old_k, &kr], 0)?; // (pos0 + t, hk, d)
-    let all_v = Tensor::cat(&[&old_v, &v], 0)?;
-    // Relative to the key (at least 1): e4m3 rounds to within half its step, a sixteenth of the value.
-    let want_k = all_k.transpose(0, 1)?;
-    let written = (cache.get(0)?.narrow(1, 0, pos0 + t)?.to_dtype(DType::F32)? - &want_k)?
+    // Relative to the key (at least 1): f16 rounds to within 2^-11 of the value, e4m3 to within half its step, a
+    // sixteenth.
+    let want_k = Tensor::cat(&[&old_k, &kr], 0)?.transpose(0, 1)?;
+    // The keys and values as the cache holds them, (pos0 + t, hk, d): what the attention reads.
+    let stored = cache.to_dtype(DType::F32)?;
+    let all_k = stored.get(0)?.narrow(1, 0, pos0 + t)?.transpose(0, 1)?;
+    let all_v = stored.get(1)?.narrow(1, 0, pos0 + t)?.transpose(0, 1)?;
+    let written = (stored.get(0)?.narrow(1, 0, pos0 + t)? - &want_k)?
         .abs()?
         .div(&want_k.abs()?.maximum(1f64)?)?
         .flatten_all()?
         .max(0)?
         .to_scalar::<f32>()?;
-    let key_tolerance = if dtype == DType::F8E4M3 {
-        0.07
-    } else {
-        tolerance
+    let key_tolerance = match dtype {
+        DType::F8E4M3 => 0.07,
+        DType::F16 => 1e-3,
+        _ => 1e-6,
     };
     assert!(
         written < key_tolerance,
@@ -359,7 +402,7 @@ fn attention_of(
     // QSA's own lists: 4 best blocks of 4 by random scores, and each token's incomplete block.
     let blocks = (pos0 + t) / 4 + 1;
     if (pos0 + t) / 4 > 4 {
-        let scores = Tensor::rand(0f32, 1.0, (t, blocks), device)?;
+        let scores = r(&[t, blocks])?;
         let sel = candle_nn::fused::qsa_select(&scores, pos0, 4, 4)?;
         check(&sel, 4, "QSA's picks")?;
     }
@@ -385,6 +428,109 @@ fn attention_cuda() -> Result<()> {
 #[test]
 fn attention_metal() -> Result<()> {
     attention(&Device::new_metal(0)?)
+}
+
+/// qk_norm_rope far into a long context (positions about 250k, angles to 2.5e5 radians, where a device's own sine and
+/// cosine have lost most of their bits) against an f64 reference of the same f32 angles.
+#[cfg(feature = "vulkan")]
+#[test]
+fn qk_norm_rope_at_250k_vulkan() -> Result<()> {
+    use candle_nn::fused::{qk_norm_rope, AttentionShape};
+    let device = candle::test_utils::vulkan_test_device()?;
+    let (t, h, hk, d, rot, pos0) = (3usize, 2usize, 1usize, 128usize, 64usize, 250_000usize);
+    let eps = 1e-6f32;
+    let values = |n: usize, seed: u64| -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.
+            })
+            .collect()
+    };
+    let (qg, k, qn, kn) = (
+        values(t * h * 2 * d, 1),
+        values(t * hk * d, 2),
+        values(d, 3),
+        values(d, 4),
+    );
+    // Qwen4's frequencies: a base of 10 million over the rotated dims.
+    let inv: Vec<f32> = (0..rot / 2)
+        .map(|i| (1.0 / 10_000_000f64.powf((2 * i) as f64 / rot as f64)) as f32)
+        .collect();
+    let on = |v: &[f32], shape: &[usize]| Tensor::from_vec(v.to_vec(), shape, &device);
+    let shape = AttentionShape {
+        heads: h,
+        kv_heads: hk,
+        head_dim: d,
+        rot,
+    };
+    let (q, kr) = qk_norm_rope(
+        &on(&qg, &[t, h * 2 * d])?,
+        &on(&k, &[t, hk * d])?,
+        &on(&qn, &[d])?,
+        &on(&kn, &[d])?,
+        &on(&inv, &[rot / 2])?,
+        shape,
+        pos0,
+        eps,
+    )?;
+    // The reference in f64: each head normed, its first rot dims rotated by the f32 angle the kernel takes.
+    let reference = |x: &[f32], w: &[f32], pos: usize| -> Vec<f64> {
+        let ms = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / d as f64;
+        let inv_rms = 1.0 / (ms + eps as f64).sqrt();
+        let mut y: Vec<f64> = x
+            .iter()
+            .zip(w)
+            .map(|(&v, &w)| v as f64 * inv_rms * w as f64)
+            .collect();
+        for (i, &f) in inv.iter().enumerate() {
+            let angle = (pos as f32 * f) as f64;
+            let (sn, cs) = angle.sin_cos();
+            let (a, b) = (y[i], y[i + rot / 2]);
+            y[i] = a * cs - b * sn;
+            y[i + rot / 2] = a * sn + b * cs;
+        }
+        y
+    };
+    let (q, kr) = (
+        q.flatten_all()?.to_vec1::<f32>()?,
+        kr.flatten_all()?.to_vec1::<f32>()?,
+    );
+    let mut worst = 0f64;
+    for ti in 0..t {
+        for hh in 0..h {
+            let at = (ti * h + hh) * 2 * d;
+            let want = reference(&qg[at..at + d], &qn, pos0 + ti);
+            let got = &q[(ti * h + hh) * d..(ti * h + hh + 1) * d];
+            for (g, w) in got.iter().zip(&want) {
+                worst = worst.max((*g as f64 - w).abs());
+            }
+        }
+        let want = reference(&k[ti * d..(ti + 1) * d], &kn, pos0 + ti);
+        for (g, w) in kr[ti * d..(ti + 1) * d].iter().zip(&want) {
+            worst = worst.max((*g as f64 - w).abs());
+        }
+    }
+    // Values of order 1: a few f32 ulps.
+    assert!(worst < 2e-6, "qk_norm_rope at {pos0}: {worst}");
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn attention_vulkan() -> Result<()> {
+    attention(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&[
+        "qk-norm-rope",
+        "kv-write",
+        "attention-gated",
+        "qsa-select",
+        "to_dtype",
+    ]);
+    Ok(())
 }
 
 /// CUDA attention's time at Qwen4's shape for a prompt of `ATTN_T` tokens (512) after `ATTN_POS0` (0):
@@ -508,6 +654,22 @@ fn qsa_select_metal() -> Result<()> {
     qsa_select_on(&Device::new_metal(0)?)
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+fn qsa_select_vulkan() -> Result<()> {
+    qsa_select_on(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["qsa-select"]);
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn qsa_indexer_ops_vulkan() -> Result<()> {
+    qsa_indexer_ops(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["qsa-pool", "qsa-query", "qsa-scores"]);
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn qsa_indexer_ops_cuda() -> Result<()> {
@@ -522,7 +684,7 @@ fn qsa_indexer_ops_metal() -> Result<()> {
 
 /// QSA's fused indexer operations on a GPU against the CPU's (whose formulas Qwen4's indexer tests check): blocks
 /// pooled into the keys in place, queries normed and rotated, a few tokens' scores.
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 fn qsa_indexer_ops(gpu: &Device) -> Result<()> {
     let cpu = &Device::Cpu;
     let (dim, heads, rot, block) = (128usize, 4usize, 64usize, 4usize);
@@ -622,7 +784,7 @@ fn top_k_cpu() -> Result<()> {
 }
 
 /// The top k on a GPU, and the time a vocabulary's rows take.
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 fn top_k_gpu(device: &Device) -> Result<()> {
     top_k_on(device)?;
     for (r, k) in [(1usize, 20usize), (3, 20), (3, 300), (3, 1500)] {
@@ -654,12 +816,33 @@ fn top_k_metal() -> Result<()> {
     top_k_gpu(&Device::new_metal(0)?)
 }
 
-/// Every e4m3 code read on Metal, and values written to it (ties, subnormals, past its range), as float8 has them.
+#[cfg(feature = "vulkan")]
+#[test]
+fn top_k_vulkan() -> Result<()> {
+    top_k_gpu(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["top-k"]);
+    Ok(())
+}
+
 #[cfg(feature = "metal")]
 #[test]
 fn e4m3_casts_metal() -> Result<()> {
+    e4m3_casts(&Device::new_metal(0)?)
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn e4m3_casts_vulkan() -> Result<()> {
+    e4m3_casts(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["to_dtype"]);
+    Ok(())
+}
+
+/// Every e4m3 code read on a GPU, and values written to it (ties, subnormals, past its range), as float8 has them.
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+fn e4m3_casts(gpu: &Device) -> Result<()> {
     use float8::F8E4M3;
-    let (gpu, cpu) = (&Device::new_metal(0)?, &Device::Cpu);
+    let cpu = &Device::Cpu;
     // Not its two NaN codes: the cache's writes saturate and never make one.
     let codes: Vec<F8E4M3> = (0..=255u8)
         .filter(|b| b & 0x7f != 0x7f)

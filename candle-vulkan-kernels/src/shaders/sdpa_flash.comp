@@ -1,0 +1,181 @@
+#version 450
+// Attention of a prompt's queries (candle-nn's `sdpa_prefill`), flash attention's way (as ggml-vulkan's flash_attn.comp,
+// llama.cpp, MIT; see LICENSE-ggml): softmax(q k^T * scale) v in f32 for q (b, hq, sq, D), contiguous, and k (b, hkv,
+// skv, D) and v (b, hkv, skv, DV) with their last dim contiguous, query head h reading key head h / G, query i seeing
+// keys j <= i + diag (diag >= 0, so every query sees one). No matrix of scores is written: a workgroup takes ROWS rows
+// of queries (ROWS / G positions of the G query heads of one key head) over the keys BC at a time, with a running
+// maximum and sum a row. An invocation computes 2 x 2 scores of a tile (rows r and r + ROWS / 2, keys c and c + BC / 2)
+// and holds 4 rows by EPT dims of the output (dims e, e + DV / EPT, ...), so that each value it reads from shared
+// memory serves several products.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint ROWS = 32;
+layout(constant_id = 2) const uint BC = 16;
+layout(constant_id = 3) const uint D = 128;
+layout(constant_id = 4) const uint DV = 128;
+layout(constant_id = 5) const uint G = 4;
+// The dims of each of its 4 rows an invocation holds: ROWS * DV / (4 * the workgroup's size), exactly.
+layout(constant_id = 6) const uint EPT = 8;
+#define RPT 4
+
+layout(push_constant) uniform Params {
+    uint b;
+    uint hq;
+    uint hkv;
+    uint sq;
+    uint skv;
+    uint diag;
+    float scale;
+    uint q_off;
+    uint k_off;
+    uint ks0;
+    uint ks1;
+    uint ks2;
+    uint v_off;
+    uint vs0;
+    uint vs1;
+    uint vs2;
+} p;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 2) readonly buffer V { float v[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+
+#define LOWEST (-1e30)
+
+shared float q_s[ROWS * (D + 1)];
+shared float k_s[BC * (D + 1)];
+shared float v_s[BC * (DV + 1)];
+shared float s_s[ROWS * BC];
+shared float m_s[ROWS];
+shared float l_s[ROWS];
+shared float alpha_s[ROWS];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nt = gl_WorkGroupSize.x;
+    const uint bq = ROWS / G;
+    const uint t0 = gl_WorkGroupID.x * bq;
+    const uint kvh = gl_WorkGroupID.y;
+    const uint bi = gl_WorkGroupID.z;
+    // Row r: query head kvh * G + r % G at position t0 + r / G.
+    for (uint i = tid; i < ROWS * D; i += nt) {
+        const uint r = i / D;
+        const uint e = i % D;
+        const uint t = t0 + r / G;
+        const uint h = kvh * G + r % G;
+        q_s[r * (D + 1) + e] = t < p.sq ? q[p.q_off + ((bi * p.hq + h) * p.sq + t) * D + e] * p.scale : 0.0;
+    }
+    for (uint r = tid; r < ROWS; r += nt) {
+        m_s[r] = LOWEST;
+        l_s[r] = 0.0;
+    }
+    // This invocation's output rows (r0 .. r0 + RPT) and dims (eg, eg + DV / EPT, ...).
+    const uint egs = DV / EPT;
+    const uint r0 = (tid / egs) * RPT;
+    const uint eg = tid % egs;
+    float acc[RPT * EPT];
+    [[unroll]] for (uint i = 0; i < RPT * EPT; i++) {
+        acc[i] = 0.0;
+    }
+    // The keys the tile's last position sees.
+    const uint last = min(t0 + bq, p.sq) - 1;
+    const uint keys = min(p.skv, last + p.diag + 1);
+    const uint kb = p.k_off + bi * p.ks0 + kvh * p.ks1;
+    const uint vb = p.v_off + bi * p.vs0 + kvh * p.vs1;
+    for (uint j0 = 0; j0 < keys; j0 += BC) {
+        barrier();
+        for (uint i = tid; i < BC * D; i += nt) {
+            const uint c = i / D;
+            const uint e = i % D;
+            k_s[c * (D + 1) + e] = j0 + c < keys ? k[kb + (j0 + c) * p.ks2 + e] : 0.0;
+        }
+        for (uint i = tid; i < BC * DV; i += nt) {
+            const uint c = i / DV;
+            const uint e = i % DV;
+            v_s[c * (DV + 1) + e] = j0 + c < keys ? v[vb + (j0 + c) * p.vs2 + e] : 0.0;
+        }
+        barrier();
+        // The scores, masked where a key is past the row's position (or past the last key).
+        for (uint i = tid; i < (ROWS / 2) * (BC / 2); i += nt) {
+            const uint r = i / (BC / 2);
+            const uint c = i % (BC / 2);
+            const uint r2 = r + ROWS / 2;
+            const uint c2 = c + BC / 2;
+            vec4 s = vec4(0.0); // (r, c), (r, c2), (r2, c), (r2, c2)
+            for (uint e = 0; e < D; e++) {
+                const float qa = q_s[r * (D + 1) + e];
+                const float qb = q_s[r2 * (D + 1) + e];
+                const float ka = k_s[c * (D + 1) + e];
+                const float kb2 = k_s[c2 * (D + 1) + e];
+                s += vec4(qa * ka, qa * kb2, qb * ka, qb * kb2);
+            }
+            const uint ta = t0 + r / G;
+            const uint tb = t0 + r2 / G;
+            const bool ca = j0 + c < keys;
+            const bool cb = j0 + c2 < keys;
+            s_s[r * BC + c] = ca && j0 + c <= ta + p.diag ? s.x : LOWEST;
+            s_s[r * BC + c2] = cb && j0 + c2 <= ta + p.diag ? s.y : LOWEST;
+            s_s[r2 * BC + c] = ca && j0 + c <= tb + p.diag ? s.z : LOWEST;
+            s_s[r2 * BC + c2] = cb && j0 + c2 <= tb + p.diag ? s.w : LOWEST;
+        }
+        barrier();
+        // Each row's running maximum and sum; its scores made the weights of this tile's values.
+        for (uint r = tid; r < ROWS; r += nt) {
+            const float m_old = m_s[r];
+            float m_new = m_old;
+            for (uint c = 0; c < BC; c++) {
+                m_new = max(m_new, s_s[r * BC + c]);
+            }
+            const float alpha = exp(m_old - m_new);
+            float sum = 0.0;
+            for (uint c = 0; c < BC; c++) {
+                const float s = s_s[r * BC + c];
+                const float pr = s > LOWEST ? exp(s - m_new) : 0.0;
+                s_s[r * BC + c] = pr;
+                sum += pr;
+            }
+            l_s[r] = l_s[r] * alpha + sum;
+            m_s[r] = m_new;
+            alpha_s[r] = alpha;
+        }
+        barrier();
+        if (r0 < ROWS) {
+            [[unroll]] for (uint rr = 0; rr < RPT; rr++) {
+                const float alpha = alpha_s[r0 + rr];
+                [[unroll]] for (uint i = 0; i < EPT; i++) {
+                    acc[rr * EPT + i] *= alpha;
+                }
+            }
+            for (uint c = 0; c < BC; c++) {
+                float pr[RPT];
+                [[unroll]] for (uint rr = 0; rr < RPT; rr++) {
+                    pr[rr] = s_s[(r0 + rr) * BC + c];
+                }
+                [[unroll]] for (uint i = 0; i < EPT; i++) {
+                    const float vv = v_s[c * (DV + 1) + eg + i * egs];
+                    [[unroll]] for (uint rr = 0; rr < RPT; rr++) {
+                        acc[rr * EPT + i] = fma(pr[rr], vv, acc[rr * EPT + i]);
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    if (r0 < ROWS) {
+        [[unroll]] for (uint rr = 0; rr < RPT; rr++) {
+            const uint r = r0 + rr;
+            const uint t = t0 + r / G;
+            const uint h = kvh * G + r % G;
+            if (t < p.sq) {
+                const float inv = 1.0 / l_s[r];
+                [[unroll]] for (uint i = 0; i < EPT; i++) {
+                    o[((bi * p.hq + h) * p.sq + t) * DV + eg + i * egs] = acc[rr * EPT + i] * inv;
+                }
+            }
+        }
+    }
+}

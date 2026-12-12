@@ -1,0 +1,109 @@
+#version 450
+// candle-nn's `fused::attention_gated` and `attention_gated_selected`, ported from the fork's Metal `fused.metal`:
+// causal attention of queries q (T, H, D) over the cache (2, Hk, cap, D) of A_KIND (f32, f16 or e4m3): token t sees
+// positions 0 ..= pos0 + t, or with n_sel > 0 those of its row of sel (0xffffffff for none); query head h reads key and
+// value head h / (H / Hk). Scaled, and the output multiplied by sigmoid of the head's gate (qg's second D of each head),
+// (T, H * D) f32.
+//
+// A workgroup a (head, token), of NSLOT subgroups of L lanes (the subgroup size); each subgroup takes every NSLOT-th
+// position with an online softmax, and they are merged at the end. A lane holds DPL = D / L consecutive dims.
+
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint L = 32;
+layout(constant_id = 2) const uint NSLOT = 8;
+layout(constant_id = 3) const uint DPL = 4;
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint h;
+    uint hk;
+    uint cap;
+    uint pos0;
+    uint n_sel;
+    float scale;
+    uint q_off;
+    uint cache_off;
+    uint qg_off;
+    uint sel_off;
+} p;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer C { A_T cache[]; };
+layout(binding = 2) readonly buffer G { float qg[]; };
+layout(binding = 3) readonly buffer S { uint sel[]; };
+layout(binding = 4) writeonly buffer O { float o[]; };
+
+shared float acc_of[NSLOT * L * DPL];
+shared vec2 ml[NSLOT];
+
+void main() {
+    const uint wg = workgroup_index();
+    const uint h = wg % p.h;
+    const uint t = wg / p.h;
+    if (t >= p.t) {
+        return;
+    }
+    const uint D = L * DPL;
+    const uint slot = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint kvh = h / (p.h / p.hk);
+    const uint qb = p.q_off + (t * p.h + h) * D + lane * DPL;
+    float qv[DPL];
+    float acc[DPL];
+    [[unroll]] for (uint i = 0; i < DPL; i++) {
+        qv[i] = q[qb + i];
+        acc[i] = 0.0;
+    }
+    const uint keys = p.cache_off + kvh * p.cap * D + lane * DPL;
+    const uint values = p.cache_off + (p.hk + kvh) * p.cap * D + lane * DPL;
+    const uint n = p.n_sel > 0 ? p.n_sel : p.pos0 + t + 1;
+    float m = LOWEST;
+    float l = 0.0;
+    for (uint jj = slot; jj < n; jj += NSLOT) {
+        // the same for the whole subgroup
+        const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.n_sel + jj] : jj;
+        if (j == 0xffffffffu) {
+            continue;
+        }
+        float dot_qk = 0.0;
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            dot_qk += qv[i] * A_LOAD(cache[keys + j * D + i]);
+        }
+        const float s = subgroupAdd(dot_qk) * p.scale;
+        const float nm = max(m, s);
+        const float old = exp(m - nm);
+        const float pr = exp(s - nm);
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            acc[i] = acc[i] * old + pr * A_LOAD(cache[values + j * D + i]);
+        }
+        l = l * old + pr;
+        m = nm;
+    }
+    if (subgroupElect()) {
+        ml[slot] = vec2(m, l);
+    }
+    [[unroll]] for (uint i = 0; i < DPL; i++) {
+        acc_of[slot * D + lane * DPL + i] = acc[i];
+    }
+    barrier();
+    float big = LOWEST;
+    for (uint w = 0; w < NSLOT; w++) {
+        big = max(big, ml[w].x);
+    }
+    float by[NSLOT];
+    float total = 0.0;
+    for (uint w = 0; w < NSLOT; w++) {
+        by[w] = exp(ml[w].x - big);
+        total += ml[w].y * by[w];
+    }
+    const uint gate = p.qg_off + (t * p.h + h) * 2 * D + D;
+    for (uint d = gl_LocalInvocationID.x; d < D; d += gl_WorkGroupSize.x) {
+        float acc_d = 0.0;
+        for (uint w = 0; w < NSLOT; w++) {
+            acc_d += acc_of[w * D + d] * by[w];
+        }
+        o[(t * p.h + h) * D + d] = acc_d / total * sigmoid_f(qg[gate + d]);
+    }
+}

@@ -34,7 +34,7 @@ fn contiguous_offset(l: &Layout) -> Option<u32> {
 
 /// The workgroup size for a row of `cols`: a power of two from 32 to 1024 (or the device's most), about a quarter of
 /// the row, so that each invocation has a few elements, and at least one subgroup of `subgroup`.
-fn row_block(cols: usize, subgroup: u32, most: u32) -> u32 {
+pub(super) fn row_block(cols: usize, subgroup: u32, most: u32) -> u32 {
     let most = 1u32 << most.min(1024).ilog2();
     ((cols.next_power_of_two() / 4) as u32)
         .clamp(32, most)
@@ -375,6 +375,152 @@ impl VulkanStorage {
             &[&part.buffer, &out.buffer],
             &push.0,
             [grid[0], grid[1], 1],
+        )?;
+        Ok(Some(out))
+    }
+
+    /// candle-nn's `sdpa_prefill`: the attention of a prompt's queries, flash attention's way (no matrix of scores),
+    /// `softmax(q k^T * scale) v` in f32 for q (`self`, contiguous, (b, hq, sq, d)), k (b, hkv, skv, d) and v (b, hkv,
+    /// skv, dv), k and v views with their last dimension contiguous, hq a multiple of hkv (at most 32 query heads to a
+    /// key head, and a count of them that divides 32), query `i` seeing keys `j <= i + diag`. The output is (b, hq, sq,
+    /// dv). None where the kernel does not cover the case (heads wider than 256 or no multiple of 16, heads too wide
+    /// for a tile of 32 rows in the device's shared memory (256 in 48 KiB), another dtype, a size past 32 bits). An
+    /// error where q, k and v are not all on this device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_prefill(
+        &self,
+        q_l: &Layout,
+        k: &Self,
+        k_l: &Layout,
+        v: &Self,
+        v_l: &Layout,
+        scale: f32,
+        diag: usize,
+    ) -> Result<Option<Self>> {
+        if !Arc::ptr_eq(self.inner(), k.inner()) || !Arc::ptr_eq(self.inner(), v.inner()) {
+            crate::bail!("sdpa: q, k and v are on different Vulkan devices")
+        }
+        if self.dtype != DType::F32 || k.dtype != DType::F32 || v.dtype != DType::F32 {
+            return Ok(None);
+        }
+        let Some(q_off) = contiguous_offset(q_l) else {
+            return Ok(None);
+        };
+        let (&[b, hq, sq, d], &[kb, hkv, skv, kd], &[vb, vh, vs, dv]) =
+            (q_l.dims(), k_l.dims(), v_l.dims())
+        else {
+            return Ok(None);
+        };
+        if kb != b
+            || vb != b
+            || vh != hkv
+            || vs != skv
+            || kd != d
+            || hkv == 0
+            || !hq.is_multiple_of(hkv)
+            || sq == 0
+            || skv == 0
+        {
+            return Ok(None);
+        }
+        let g = hq / hkv;
+        let (ks, vstr) = (k_l.stride(), v_l.stride());
+        if g > 32 || d == 0 || d > 256 || dv == 0 || dv > 256 || ks[3] != 1 || vstr[3] != 1 {
+            return Ok(None);
+        }
+        let extent = |l: &Layout| {
+            l.start_offset()
+                + l.dims()
+                    .iter()
+                    .zip(l.stride())
+                    .map(|(n, s)| n.saturating_sub(1) * s)
+                    .sum::<usize>()
+        };
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        if ![
+            extent(q_l) + 1,
+            extent(k_l) + 1,
+            extent(v_l) + 1,
+            b * hq * sq * dv,
+            sq + diag,
+        ]
+        .iter()
+        .all(|v| fits(*v))
+        {
+            return Ok(None);
+        }
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let Some(kernel) = inner.kernel("sdpa_flash_f32") else {
+            return Ok(None);
+        };
+        // A workgroup of 128 invocations: rows of queries (G heads of rows / G positions), keys bc at a time; an
+        // invocation holds 4 rows by dv / (512 / rows) dims of the output. The largest tiles that fit the device's
+        // shared memory.
+        let block = 128usize;
+        if (block as u32)
+            > caps
+                .max_workgroup_invocations
+                .min(caps.max_workgroup_size_x)
+        {
+            return Ok(None);
+        }
+        let shared = |rows: usize, bc: usize| {
+            4 * (rows * (d + 1) + bc * (d + 1) + bc * (dv + 1) + rows * bc + 3 * rows)
+        };
+        // Rows of 32 queries and keys 8 at a time at least: smaller tiles lost to the products and softmax (heads of 256
+        // in NVIDIA's 48 KiB of shared memory, 16 rows by 8 keys: a layer of 16 heads over 2, 512 queries after 3584
+        // positions on the RTX 5070 Ti, 5.7 ms against 2.8), and the caller takes that path.
+        let tile = [(32usize, 16usize), (32, 8)]
+            .into_iter()
+            .find(|&(rows, bc)| {
+                let egs = 4 * block / rows;
+                rows.is_multiple_of(g)
+                    && dv.is_multiple_of(egs)
+                    && dv / egs <= 16
+                    && shared(rows, bc) <= caps.max_shared as usize
+            });
+        let Some((rows, bc)) = tile else {
+            return Ok(None);
+        };
+        let ept = dv / (4 * block / rows);
+        let tiles = sq.div_ceil(rows / g);
+        if tiles > caps.max_groups_x as usize || hkv > 65535 || b > 65535 {
+            return Ok(None);
+        }
+        let out = self.device.alloc_storage(b * hq * sq * dv, DType::F32)?;
+        let push = Push::default()
+            .u(b as u32)
+            .u(hq as u32)
+            .u(hkv as u32)
+            .u(sq as u32)
+            .u(skv as u32)
+            .u(diag as u32)
+            .f(scale)
+            .u(q_off)
+            .u(k_l.start_offset() as u32)
+            .u(ks[0] as u32)
+            .u(ks[1] as u32)
+            .u(ks[2] as u32)
+            .u(v_l.start_offset() as u32)
+            .u(vstr[0] as u32)
+            .u(vstr[1] as u32)
+            .u(vstr[2] as u32);
+        let specs = [
+            block as u32,
+            rows as u32,
+            bc as u32,
+            d as u32,
+            dv as u32,
+            g as u32,
+            ept as u32,
+        ];
+        inner.dispatch_with(
+            kernel,
+            &specs,
+            &[&self.buffer, &k.buffer, &v.buffer, &out.buffer],
+            &push.0,
+            [tiles as u32, hkv as u32, b as u32],
         )?;
         Ok(Some(out))
     }

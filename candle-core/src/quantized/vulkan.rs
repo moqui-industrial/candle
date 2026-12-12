@@ -303,6 +303,23 @@ impl QVulkanStorage {
             .map(|out| (out, out_shape.into())))
     }
 
+    /// The experts' products of a prompt (`moe_mmq_forward`): the `(experts, n, k)` tensor, x `(rows, k)` (a row per
+    /// token, or per choice), the routing grouped by `groups`. `(tokens * topk, n)` f32, or None where it has no kernel.
+    pub fn moe_mm_forward(
+        &self,
+        self_shape: &Shape,
+        x: &VulkanStorage,
+        x_l: &Layout,
+        groups: &crate::vulkan::MoeTiles,
+        per_choice: bool,
+    ) -> Result<Option<VulkanStorage>> {
+        let Data::Device(s) = &self.data else {
+            return Ok(None);
+        };
+        let (experts, n, k) = self_shape.dims3()?;
+        s.qmoe_mm(self.dtype, (experts, n, k), x, x_l, groups, per_choice)
+    }
+
     /// The experts' products of `indexed_moe_forward`: the `(experts, n, k)` tensor, x `(tokens, x_rows, k)`, ids
     /// `(tokens, topk)` u32. None where it has no kernel.
     #[allow(clippy::too_many_arguments)]

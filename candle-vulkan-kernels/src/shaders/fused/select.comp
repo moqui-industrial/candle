@@ -1,0 +1,259 @@
+#version 450
+// Selection by a key, ported from the fork's Metal `fused.metal`: a radix select over a workgroup by the bytes of the
+// floats' keys in their total order.
+// - TOP_K_CHUNKS (candle-nn's `fused::top_k`, first stage): each chunk's k largest of a row of x (R, n), as (index,
+//   value's bits) in the chunk's k slots of the row's candidates. A workgroup a (chunk, row).
+// - TOP_K (its second stage): the k largest of a row's `mc` candidates, then the m extra indices' values: out
+//   (R, 2 * (k + m)), the indices, then the values' bits. A workgroup a row.
+// - QSA_SELECT (`fused::qsa_select`): token t (at position p = pos0 + t) of scores (T, ld) sees its first
+//   (p + 1) / block blocks, and attends to the positions of its `picks` best and of its own incomplete block: its row of
+//   out, the blocks in order, of those tied with the last picked the first, 0xffffffff after them. A workgroup a token,
+//   its bitmaps WORDS words (the visible blocks' bits).
+
+#include "fused.glsl"
+#extension GL_KHR_memory_scope_semantics : require
+
+// Atomics on shared memory at the workgroup's scope (glslang's default is the device's, which a device with the Vulkan
+// memory model but not its device scope may not use).
+#define SHARED_ADD(m, v) atomicAdd(m, v, gl_ScopeWorkgroup, 0, 0)
+#define SHARED_OR(m, v) atomicOr(m, v, gl_ScopeWorkgroup, 0, 0)
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(TOP_K_CHUNKS)
+layout(push_constant) uniform Params {
+    uint r;
+    uint n;
+    uint k;
+    uint chunk;
+    uint chunks;
+    uint x_off;
+} p;
+layout(binding = 0) readonly buffer X { uint x[]; };
+layout(binding = 1) writeonly buffer CI { uint ci[]; };
+layout(binding = 2) writeonly buffer CV { uint cv[]; };
+#elif defined(TOP_K)
+layout(push_constant) uniform Params {
+    uint r;
+    uint n;
+    uint k;
+    uint mc;
+    uint m;
+    uint x_off;
+} p;
+layout(binding = 0) readonly buffer X { uint x[]; };
+layout(binding = 1) readonly buffer CI { uint ci[]; };
+layout(binding = 2) readonly buffer CV { uint cv[]; };
+layout(binding = 3) readonly buffer E { uint extra[]; };
+layout(binding = 4) writeonly buffer O { uint o[]; };
+#elif defined(QSA_SELECT)
+layout(constant_id = 1) const uint WORDS = 1;
+layout(push_constant) uniform Params {
+    uint t;
+    uint ld;
+    uint pos0;
+    uint block;
+    uint picks;
+    uint n_sel;
+    uint s_off;
+} p;
+layout(binding = 0) readonly buffer X { uint scores[]; };
+layout(binding = 1) writeonly buffer O { uint o[]; };
+shared uint above[WORDS]; // a bit a block above the last picked's score
+shared uint tied[WORDS]; // a bit a block tied with it
+#endif
+
+shared uint hist[256];
+shared uint pick[2];
+
+// The key of element i of the values being selected from.
+uint key_at(uint base, uint i) {
+#if defined(TOP_K)
+    return sort_key(cv[base + i]);
+#elif defined(QSA_SELECT)
+    return sort_key(scores[base + i]);
+#else
+    return sort_key(x[base + i]);
+#endif
+}
+
+// The k-th largest (1 <= k <= n) of the keys of the n values at `base`, and how many are above it.
+uvec2 kth_key(uint base, uint n, uint k) {
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    uint prefix = 0;
+    uint above_count = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint b = tid; b < 256; b += nt) {
+            hist[b] = 0;
+        }
+        barrier();
+        for (uint i = tid; i < n; i += nt) {
+            const uint key = key_at(base, i);
+            const bool in_prefix = shift == 24 || (key >> uint(shift + 8)) == prefix;
+            if (in_prefix) {
+                SHARED_ADD(hist[(key >> uint(shift)) & 255u], 1u);
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            uint a = above_count;
+            uint b = 255;
+            for (; b > 0; b--) {
+                const uint c = hist[b];
+                if (a + c >= k) {
+                    break;
+                }
+                a += c;
+            }
+            pick[0] = b;
+            pick[1] = a;
+        }
+        barrier();
+        prefix = (prefix << 8) | pick[0];
+        above_count = pick[1];
+        // every invocation has read pick before it is written again
+        barrier();
+    }
+    return uvec2(prefix, above_count);
+}
+
+void main() {
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+#if defined(TOP_K_CHUNKS)
+    const uint chunk = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint from = chunk * p.chunk;
+    const uint len = min(p.chunk, p.n - from);
+    const uint kk = min(p.k, len);
+    const uint base = p.x_off + row * p.n + from;
+    const uint slots = (row * p.chunks + chunk) * p.k;
+    const uvec2 kth = kth_key(base, len, kk);
+    if (tid == 0) {
+        hist[0] = 0;
+        hist[1] = 0;
+        // what a slot past a short chunk's values holds: the lowest key there is
+        for (uint s = kk; s < p.k; s++) {
+            ci[slots + s] = 0xffffffffu;
+            cv[slots + s] = 0xffffffffu;
+        }
+    }
+    barrier();
+    for (uint i = tid; i < len; i += nt) {
+        const uint v = x[base + i];
+        const uint key = sort_key(v);
+        if (key < kth.x) {
+            continue;
+        }
+        const uint s = key > kth.x ? SHARED_ADD(hist[0], 1u) : kth.y + SHARED_ADD(hist[1], 1u);
+        if (s < kk) {
+            ci[slots + s] = from + i;
+            cv[slots + s] = v;
+        }
+    }
+#elif defined(TOP_K)
+    const uint row = workgroup_index();
+    if (row >= p.r) {
+        return;
+    }
+    const uint base = row * p.mc;
+    const uint ob = row * 2 * (p.k + p.m);
+    const uvec2 kth = kth_key(base, p.mc, p.k);
+    if (tid == 0) {
+        hist[0] = 0;
+        hist[1] = 0;
+    }
+    barrier();
+    for (uint i = tid; i < p.mc; i += nt) {
+        const uint key = sort_key(cv[base + i]);
+        if (key < kth.x) {
+            continue;
+        }
+        const uint s = key > kth.x ? SHARED_ADD(hist[0], 1u) : kth.y + SHARED_ADD(hist[1], 1u);
+        if (s < p.k) {
+            o[ob + s] = ci[base + i];
+            o[ob + p.k + p.m + s] = cv[base + i];
+        }
+    }
+    for (uint j = tid; j < p.m; j += nt) {
+        const uint e = extra[j];
+        o[ob + p.k + j] = e;
+        o[ob + 2 * p.k + p.m + j] = e < p.n ? x[p.x_off + row * p.n + e] : 0xff800000u;
+    }
+#elif defined(QSA_SELECT)
+    const uint t = workgroup_index();
+    if (t >= p.t) {
+        return;
+    }
+    const uint pos = p.pos0 + t;
+    const uint visible = (pos + 1) / p.block;
+    const uint ob = t * p.n_sel;
+    if (visible <= p.picks) {
+        for (uint i = tid; i < p.n_sel; i += nt) {
+            o[ob + i] = i <= pos ? i : 0xffffffffu;
+        }
+        return;
+    }
+    const uint base = p.s_off + t * p.ld;
+    const uint words = (visible + 31) / 32;
+    for (uint w = tid; w < words; w += nt) {
+        above[w] = 0;
+        tied[w] = 0;
+    }
+    const uvec2 kth = kth_key(base, visible, p.picks);
+    for (uint i = tid; i < visible; i += nt) {
+        const uint key = sort_key(scores[base + i]);
+        if (key > kth.x) {
+            SHARED_OR(above[i / 32], 1u << (i % 32));
+        } else if (key == kth.x) {
+            SHARED_OR(tied[i / 32], 1u << (i % 32));
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        // The ties to take, the first of them; then each word's picks in `above` and where they start in `tied`.
+        uint left = p.picks - kth.y;
+        uint at = 0;
+        for (uint w = 0; w < words; w++) {
+            uint ties = tied[w];
+            const uint count = bitCount(ties);
+            if (count > left) {
+                uint kept = 0;
+                for (uint i = 0; i < left; i++) {
+                    const uint low = ties & (~ties + 1u);
+                    kept |= low;
+                    ties ^= low;
+                }
+                ties = kept;
+                left = 0;
+            } else {
+                left -= count;
+            }
+            const uint all_bits = above[w] | ties;
+            above[w] = all_bits;
+            tied[w] = at;
+            at += bitCount(all_bits);
+        }
+    }
+    barrier();
+    for (uint w = tid; w < words; w += nt) {
+        uint bits = above[w];
+        uint at = tied[w];
+        while (bits != 0u) {
+            const uint b = w * 32 + uint(findLSB(bits));
+            bits &= bits - 1u;
+            for (uint m = 0; m < p.block; m++) {
+                o[ob + at * p.block + m] = b * p.block + m;
+            }
+            at++;
+        }
+    }
+    if (tid == 0) {
+        for (uint i = 0; i + 1 < p.block; i++) {
+            const uint j = visible * p.block + i;
+            o[ob + p.picks * p.block + i] = j <= pos ? j : 0xffffffffu;
+        }
+    }
+#endif
+}

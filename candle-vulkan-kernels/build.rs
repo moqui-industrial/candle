@@ -56,11 +56,42 @@ const QUANT_TYPES: &[(&str, &str)] = &[
     ("iq4_xs", "DATA_A_IQ4_XS"),
 ];
 
+/// GLSL extensions a glslc may not have (Debian 13's, shaderc 2025.2, has no `GL_EXT_bfloat16`), each with a small
+/// shader that uses it. A variant that requires one this glslc cannot compile is skipped, with a warning, and
+/// the backend runs without it (`get` gives none for its name).
+const OPTIONAL_EXTENSIONS: &[(&str, &str)] = &[
+    (
+        "GL_EXT_bfloat16",
+        "#version 450
+#extension GL_EXT_bfloat16 : require
+layout(local_size_x = 1) in;
+layout(binding = 0) buffer B { float b[]; };
+void main() { bfloat16_t x = bfloat16_t(b[0]); b[0] = float(x); }
+",
+    ),
+    (
+        "GL_KHR_cooperative_matrix",
+        "#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(binding = 0) buffer B { float b[]; };
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> m = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(0.0);
+    b[0] = float(m[0]);
+}
+",
+    ),
+];
+
 struct Variant {
     name: String,
     source: &'static str,
     defines: Vec<String>,
     exts: u32,
+    /// The optional GLSL extensions it needs ([`OPTIONAL_EXTENSIONS`]).
+    requires: Vec<&'static str>,
 }
 
 impl Variant {
@@ -70,7 +101,14 @@ impl Variant {
             source,
             defines: Vec::new(),
             exts: 0,
+            requires: Vec::new(),
         }
+    }
+
+    fn requires(mut self, ext: &'static str) -> Self {
+        debug_assert!(OPTIONAL_EXTENSIONS.iter().any(|(e, _)| *e == ext));
+        self.requires.push(ext);
+        self
     }
 
     fn define(mut self, d: impl Into<String>) -> Self {
@@ -246,19 +284,88 @@ fn variants() -> Vec<Variant> {
                 .need(kind_needs(a)),
         );
         if a != "f32" {
-            v.push(
-                Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
-                    .define(format!("A_KIND={ak}"))
-                    .define(format!("D_KIND={ak}"))
-                    .define("COOPMAT")
-                    .define("NATIVE_F16")
-                    .need(kind_needs(a)),
-            );
+            let mut k = Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
+                .define(format!("A_KIND={ak}"))
+                .define(format!("D_KIND={ak}"))
+                .define("COOPMAT")
+                .define("NATIVE_F16")
+                .need(kind_needs(a))
+                .requires("GL_KHR_cooperative_matrix");
+            if a == "bf16" {
+                k = k.requires("GL_EXT_bfloat16");
+            }
+            v.push(k);
         }
+    }
+    // f8e4m3 casts to and from the float kinds (a KV cache's e4m3).
+    for &(f, fk) in &KINDS[..3] {
+        v.push(
+            Variant::new(format!("unary_{f}_f8e4m3"), "unary.comp")
+                .define(format!("A_KIND={fk}"))
+                .define("D_KIND=K_F8E4M3")
+                .need(kind_needs(f) | EXT_8BIT),
+        );
+        v.push(
+            Variant::new(format!("unary_f8e4m3_{f}"), "unary.comp")
+                .define("A_KIND=K_F8E4M3")
+                .define(format!("D_KIND={fk}"))
+                .need(kind_needs(f) | EXT_8BIT),
+        );
+    }
+    // The fused ops of candle-nn's `fused`, `hyper_connection` and `gated_delta_net` (src/shaders/fused), f32.
+    for (name, source, define) in [
+        ("hc_norm_f32", "fused/hc.comp", "HC_NORM"),
+        ("hc_mix_f32", "fused/hc.comp", "HC_MIX"),
+        ("hc_combine_f32", "fused/hc.comp", "HC_COMBINE"),
+        ("causal_conv1d_f32", "fused/small.comp", "CAUSAL_CONV1D"),
+        ("silu_mul_f32", "fused/small.comp", "SILU_MUL"),
+        (
+            "silu_scaled_prefix_f32",
+            "fused/small.comp",
+            "SILU_SCALED_PREFIX",
+        ),
+        ("weighted_sum_f32", "fused/small.comp", "WEIGHTED_SUM"),
+        ("add_gated_f32", "fused/small.comp", "ADD_GATED"),
+        ("qsa_scores_f32", "fused/small.comp", "QSA_SCORES"),
+        (
+            "topk_softmax_f32",
+            "fused/topk_softmax.comp",
+            "TOPK_SOFTMAX",
+        ),
+        ("qk_norm_rope_f32", "fused/norm_rope.comp", "QK_NORM_ROPE"),
+        ("qsa_query_f32", "fused/norm_rope.comp", "QSA_QUERY"),
+        ("qsa_pool_f32", "fused/norm_rope.comp", "QSA_POOL"),
+        ("top_k_chunks_f32", "fused/select.comp", "TOP_K_CHUNKS"),
+        ("top_k_f32", "fused/select.comp", "TOP_K"),
+        ("qsa_select_f32", "fused/select.comp", "QSA_SELECT"),
+        ("gdn_rule_f32", "fused/gdn.comp", "RULE"),
+        ("gdn_finish_f32", "fused/gdn.comp", "FINISH"),
+    ] {
+        v.push(Variant::new(name.into(), source).define(define));
+    }
+    // A KV cache of f32, f16 or e4m3: its writes, and attention over it.
+    for (cache, kind, exts) in [
+        ("f32", "K_F32", 0),
+        ("f16", "K_F16", EXT_16BIT),
+        ("f8e4m3", "K_F8E4M3", EXT_8BIT),
+    ] {
+        v.push(
+            Variant::new(format!("kv_write_{cache}"), "fused/kv_write.comp")
+                .define(format!("D_KIND={kind}"))
+                .need(exts),
+        );
+        v.push(
+            Variant::new(format!("attention_gated_{cache}"), "fused/attention.comp")
+                .define(format!("A_KIND={kind}"))
+                .define("NATIVE_F16")
+                .need(exts),
+        );
     }
     // Attention of a few queries over a key/value cache, in two passes.
     v.push(Variant::new("sdpa_vec_split_f32".into(), "sdpa_vec.comp").define("SPLIT"));
     v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));
+    // Attention of a prompt's queries, flash attention's way.
+    v.push(Variant::new("sdpa_flash_f32".into(), "sdpa_flash.comp"));
     // Quantized products, ported from ggml-vulkan (src/shaders/ggml): for each GGML type, the matrix-vector product of
     // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
     // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
@@ -295,7 +402,18 @@ fn variants() -> Vec<Variant> {
         );
         v.push(quant(format!("qrows_{t}"), "ggml/get_rows_quant.comp"));
         v.push(quant(format!("qmm_{t}"), "ggml/mul_mm_q.comp"));
-        v.push(quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp").define("COOPMAT"));
+        v.push(
+            quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp")
+                .define("COOPMAT")
+                .requires("GL_KHR_cooperative_matrix"),
+        );
+        v.push(quant(format!("qmm_id_{t}"), "ggml/mul_mm_q.comp").define("MUL_MAT_ID"));
+        v.push(
+            quant(format!("qmm_id_cm_{t}"), "ggml/mul_mm_q.comp")
+                .define("COOPMAT")
+                .define("MUL_MAT_ID")
+                .requires("GL_KHR_cooperative_matrix"),
+        );
     }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
@@ -341,6 +459,22 @@ fn glslc() -> PathBuf {
             std::process::exit(1);
         }
     }
+}
+
+/// Whether `glslc` compiles `probe`, a shader that uses the extension `ext`.
+fn compiles(glslc: &Path, out_dir: &Path, ext: &str, probe: &str) -> bool {
+    let src = out_dir.join(format!("probe_{ext}.comp"));
+    if std::fs::write(&src, probe).is_err() {
+        return false;
+    }
+    Command::new(glslc)
+        .arg("-fshader-stage=compute")
+        .arg("--target-env=vulkan1.2")
+        .arg(&src)
+        .arg("-o")
+        .arg(out_dir.join(format!("probe_{ext}.spv")))
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<PathBuf, String> {
@@ -534,7 +668,32 @@ fn main() {
     std::fs::create_dir_all(&spv_dir).unwrap();
 
     let glslc = glslc();
-    let variants = variants();
+    // The variants this glslc can compile: those needing an optional extension it lacks are left out.
+    let missing: Vec<&str> = OPTIONAL_EXTENSIONS
+        .iter()
+        .filter(|(ext, probe)| !compiles(&glslc, &out_dir, ext, probe))
+        .map(|(ext, _)| *ext)
+        .collect();
+    let (variants, skipped): (Vec<Variant>, Vec<Variant>) = variants()
+        .into_iter()
+        .partition(|k| k.requires.iter().all(|e| !missing.contains(e)));
+    if !skipped.is_empty() {
+        let version = Command::new(&glslc)
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| v.lines().next().map(str::to_string))
+            .unwrap_or_default();
+        println!(
+            "cargo::warning=candle-vulkan-kernels: {} ({version}) has no {}: {} shader variants left out ({}); the Vulkan \
+             backend runs those products on its other kernels. A newer glslc builds them.",
+            glslc.display(),
+            missing.join(", "),
+            skipped.len(),
+            skipped.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
     let jobs = std::env::var("NUM_JOBS")
         .ok()
         .and_then(|j| j.parse::<usize>().ok())
@@ -607,6 +766,11 @@ fn main() {
             needs,
             writes
         ));
+    }
+    table.push_str("];\n");
+    table.push_str("pub(crate) static SKIPPED: &[&str] = &[\n");
+    for k in &skipped {
+        table.push_str(&format!("    {:?},\n", k.name));
     }
     table.push_str("];\n");
     std::fs::write(out_dir.join("kernels.rs"), table).unwrap();

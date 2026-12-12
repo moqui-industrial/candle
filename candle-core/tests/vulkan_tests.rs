@@ -1002,3 +1002,43 @@ fn f64_casts_agree_with_the_cpu() -> Result<()> {
     assert_eq!(vulkan::fallback_count("to_dtype"), before);
     Ok(())
 }
+
+/// The memory budget, where the device reports one, falls by what a large tensor takes: on a discrete GPU, whose
+/// memory other processes seldom move by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
+#[test]
+fn memory_budget_follows_allocations() -> Result<()> {
+    let device = dev()?;
+    let Device::Vulkan(vk) = &device else {
+        unreachable!("a Vulkan device")
+    };
+    let Some(before) = vk.memory_available() else {
+        println!("{}: no memory budget", vk.info().name);
+        return Ok(());
+    };
+    assert!(before > 0 && before <= vk.info().memory);
+    // 64 MiB of f32, a block of its own.
+    let big = Tensor::zeros(16 << 20, DType::F32, &device)?;
+    device.synchronize()?;
+    let after = vk.memory_available().expect("a budget");
+    if !vk.shares_host_memory() {
+        assert!(
+            after + (60 << 20) <= before,
+            "{before} bytes available before a 64 MiB tensor, {after} after"
+        );
+    }
+    drop(big);
+    Ok(())
+}
+
+/// Each device says which driver and version it runs on, which changes when the driver is updated.
+#[test]
+fn devices_name_their_driver_version() -> Result<()> {
+    for info in vulkan::list_devices()? {
+        println!(
+            "{}: {} {} ({:#x})",
+            info.name, info.driver, info.driver_info, info.driver_version
+        );
+        assert_ne!(info.driver_version, 0, "{}", info.name);
+    }
+    Ok(())
+}

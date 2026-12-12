@@ -248,6 +248,51 @@ fn experts_by_id_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// A prompt's experts grouped by expert (`moe_mmq_forward`): many tokens, an expert chosen by more of them than a tile
+/// holds and one by none, a row per token and a row per choice, every type; against the products dequantized on the
+/// CPU.
+#[test]
+fn grouped_experts_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (experts, n, topk, tokens) = (7, 72, 3, 45);
+    for &dtype in TYPES {
+        let k = if dtype.block_size() == 256 { 512 } else { 320 };
+        let (cpu, gpu) = weights(dtype, &[experts, n, k], 53, &device)?;
+        // Expert 0 takes every token's first choice (45 pairs, past a tile of 32), experts 1 to 5 the others; expert 6
+        // none.
+        let ids: Vec<u32> = (0..tokens * topk)
+            .map(|i| if i % topk == 0 { 0 } else { (1 + i % 5) as u32 })
+            .collect();
+        let ids_c = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
+        // The routing grouped once, for both forms of x, as a layer's gate, up and down products share it.
+        let groups = QTensor::moe_tiles(&ids_c.to_device(&device)?, experts)?.expect("on Vulkan");
+        for x_rows in [1, topk] {
+            let x = pseudo_random(&[tokens, x_rows, k], 61)?;
+            let want = reference_moe(&cpu, &x, &ids_c)?;
+            let before = vulkan::fallback_counts();
+            let got = gpu
+                .moe_mmq_forward(
+                    &x.reshape((tokens * x_rows, k))?.to_device(&device)?,
+                    &ids_c.to_device(&device)?,
+                )?
+                .expect("a kernel for every type");
+            let what = format!("{dtype:?} grouped, {x_rows} rows a token");
+            no_fallbacks(&before, &what);
+            // The cooperative kernel rounds x to f16.
+            close(&want, &got, 4e-3, &what)?;
+            let again = gpu
+                .moe_mmq_forward_grouped(
+                    &x.reshape((tokens * x_rows, k))?.to_device(&device)?,
+                    &groups,
+                )?
+                .expect("a kernel for every type");
+            close(&want, &again, 4e-3, &format!("{what}, grouped once"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The experts' products with each expert dequantized on the CPU, in f32.
 fn reference_moe(w: &QTensor, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
     let wd = w.dequantize(&Device::Cpu)?;

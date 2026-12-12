@@ -35,6 +35,9 @@
 #define K_I64 5
 // f64, for casts to and from f32 only: its values are moved as bits (uvec2) and converted in integer arithmetic.
 #define K_F64 6
+// fp8 e4m3 (OCP's E4M3FN: no infinities, NaN at S.1111.111), for casts to and from f32, f16 and bf16 only: a byte
+// each, converted in integer arithmetic.
+#define K_F8E4M3 7
 
 // Compute classes: the type an operand is worked on in.
 #define C_FLOAT 0
@@ -113,6 +116,61 @@ uint f32_to_f16(float f) {
         r += 1u;
     }
     return r;
+}
+
+// An e4m3 byte as f32, exactly (NaN for S.1111.111), as the `float8` crate's F8E4M3::to_f32.
+float e4m3_to_f32(uint b) {
+    const uint sign = (b & 0x80u) << 24;
+    const uint e = (b >> 3) & 0xfu;
+    const uint m = b & 7u;
+    if (e == 15u && m == 7u) {
+        return uintBitsToFloat(0x7fc00000u);
+    }
+    if (e == 0u) {
+        // Zero or subnormal: m * 2^-9.
+        const float v = float(m) * 0.001953125;
+        return sign != 0u ? -v : v;
+    }
+    return uintBitsToFloat(sign | ((e + 120u) << 23) | (m << 20));
+}
+
+// f32 to e4m3 as the `float8` crate's F8E4M3::from_f32 (CUDA's __nv_cvt_double_to_fp8 with saturation to finite):
+// rounded to nearest, ties to even; past 464 in magnitude 448 (0x7e); NaN 0x7f; at most 2^-10 zero.
+uint f32_to_e4m3(float f) {
+    const uint x = floatBitsToUint(f);
+    const uint sign = (x >> 24) & 0x80u;
+    const uint ax = x & 0x7fffffffu;
+    uint r;
+    if (ax <= 0x3a800000u) {
+        // at most 2^-10: zero, ties included
+        r = 0u;
+    } else if (ax > 0x7f800000u) {
+        r = 0x7fu;
+    } else if (ax > 0x43e80000u) {
+        // past 464
+        r = 0x7eu;
+    } else if (ax >= 0x3c800000u) {
+        // 2^-6 and up: normal
+        const uint e = (ax >> 23) - 120u;
+        const uint m = (ax >> 20) & 7u;
+        r = (e << 3) | m;
+        const uint rest = ax & 0xfffffu;
+        if (rest > 0x80000u || (rest == 0x80000u && (m & 1u) != 0u)) {
+            r += 1u;
+        }
+    } else {
+        // subnormal: the significand with its leading 1, shifted by 1 - e (1 to 4)
+        const uint e = (ax >> 23) - 120u; // wraps below zero, as the crate's u8 does: shift = 1 - e
+        const uint shift = 1u - e;
+        const uint m = ((ax >> 20) & 7u) | 8u;
+        r = m >> shift;
+        const uint half_ulp = 0x80000u << shift;
+        const uint rest = (ax | 0x800000u) & ((half_ulp << 1) - 1u);
+        if (rest > half_ulp || (rest == half_ulp && (r & 1u) != 0u)) {
+            r += 1u;
+        }
+    }
+    return r | sign;
 }
 
 // Float to integer conversions saturate and send NaN to zero, as Rust's `as` does.
@@ -251,6 +309,11 @@ uvec2 f32_to_f64_bits(float f) {
 #define A_CT float
 #define A_CLASS C_FLOAT
 #define A_LOAD(v) f64_bits_to_f32(v)
+#elif A_KIND == K_F8E4M3
+#define A_T uint8_t
+#define A_CT float
+#define A_CLASS C_FLOAT
+#define A_LOAD(v) e4m3_to_f32(uint(v))
 #endif
 #endif
 
@@ -290,6 +353,11 @@ uvec2 f32_to_f64_bits(float f) {
 #define D_CT float
 #define D_CLASS C_FLOAT
 #define D_STORE(v) f32_to_f64_bits(v)
+#elif D_KIND == K_F8E4M3
+#define D_T uint8_t
+#define D_CT float
+#define D_CLASS C_FLOAT
+#define D_STORE(v) uint8_t(f32_to_e4m3(v))
 #endif
 #endif
 

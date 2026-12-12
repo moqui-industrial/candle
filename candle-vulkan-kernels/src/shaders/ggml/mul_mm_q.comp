@@ -9,6 +9,11 @@
 //
 // In ggml's terms: A has M rows of K values (candle's quantized weight, its rows contiguous blocks), B has N rows of K
 // f32 values (candle's input, its rows `b_rs` apart from `b_off`), and D is N rows of M f32 values.
+//
+// With MUL_MAT_ID, the experts' product of a prompt (candle's `moe_mmq_forward`, ggml's mul_mat_id): A is a stack of
+// experts' matrices of M rows each, and a tile along N is one of `tiles`, (expert, first pair, pairs, 0): up to BN of
+// the (token, choice) pairs that chose that expert, in an order the host grouped them in, whose B rows and D rows
+// `row_map` gives (B's row, D's row) by their place in that order.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -59,6 +64,15 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #endif
 layout(binding = 1) readonly buffer BV { vec4 bv[]; };
 layout(binding = 2) writeonly buffer D { float d[]; };
+#if defined(MUL_MAT_ID)
+layout(binding = 3) readonly buffer Tiles { uvec4 tiles[]; };
+layout(binding = 4) readonly buffer RowMap { uvec2 row_map[]; };
+#endif
+
+// The tile's expert's first row of A, and its pairs (MUL_MAT_ID); 0 and none otherwise.
+uint a_row0 = 0;
+uint pair0 = 0;
+uint pairs = 0;
 
 #if defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS)
 #define LOAD_VEC_A 8
@@ -299,7 +313,7 @@ void load_tiles(uint ir, uint ic, uint block) {
         const uint r = e / (BK / LOAD_VEC_A);
         const uint c = e % (BK / LOAD_VEC_A);
         // A row past M reads A's last row: its results are not stored.
-        load_a(r, c, min(ir * BM + r, p.M - 1), block);
+        load_a(r, c, a_row0 + min(ir * BM + r, p.M - 1), block);
     }
     // B is read 16 bytes at a time: its offset and row stride are multiples of 4 (the host makes them so; K, whole
     // blocks, always is).
@@ -310,11 +324,17 @@ void load_tiles(uint ir, uint ic, uint block) {
         }
         const uint r = e / (BK / 4);
         const uint kk = (e % (BK / 4)) * 4;
-        const uint row = ic * BN + r;
         vec4 v = vec4(0.0);
+#if defined(MUL_MAT_ID)
+        if (r < pairs) {
+            v = bv[(p.b_off + row_map[pair0 + r].x * p.b_rs + block + kk) / 4];
+        }
+#else
+        const uint row = ic * BN + r;
         if (row < p.N) {
             v = bv[(p.b_off + row * p.b_rs + block + kk) / 4];
         }
+#endif
 #if defined(COOPMAT)
         buf_b[r * SH_STRIDE + kk / 2] = SH_T2(v.xy);
         buf_b[r * SH_STRIDE + kk / 2 + 1] = SH_T2(v.zw);
@@ -334,6 +354,16 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint ir = gl_WorkGroupID.x; // the tile's place along M
     const uint ic = gl_WorkGroupID.y; // and along N
+#if defined(MUL_MAT_ID)
+    const uvec4 tile = tiles[ic];
+    a_row0 = tile.x * p.M;
+    pair0 = tile.y;
+    pairs = tile.z;
+    // the tile's columns start at its first pair, not at ic * BN
+    const uint n0 = 0;
+#else
+    const uint n0 = ic * BN;
+#endif
 
 #if defined(COOPMAT)
     const uint warp_i = gl_SubgroupID;
@@ -386,10 +416,16 @@ void main() {
             subgroupBarrier();
             for (uint e = tiw; e < TM * TN; e += WARP) {
                 const uint m = ir * BM + warp_r * WM + cm_row * TM + e % TM;
-                const uint n = ic * BN + warp_c * WN + cm_col * TN + e / TM;
+                const uint n = n0 + warp_c * WN + cm_col * TN + e / TM;
+#if defined(MUL_MAT_ID)
+                if (m < p.M && n < pairs) {
+                    d[row_map[pair0 + n].y * p.M + m] = stage[warp_i * TM * TN + e];
+                }
+#else
                 if (m < p.M && n < p.N) {
                     d[n * p.M + m] = stage[warp_i * TM * TN + e];
                 }
+#endif
             }
             subgroupBarrier();
         }
@@ -434,12 +470,18 @@ void main() {
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
             [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                const uint n = ic * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                const uint n = n0 + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                 [[unroll]] for (uint j = 0; j < TM; j++) {
                     const uint m = ir * BM + warp_r * WM + wsir * WSUBM + tiwr * TM + j;
+#if defined(MUL_MAT_ID)
+                    if (m < p.M && n < pairs) {
+                        d[row_map[pair0 + n].y * p.M + m] = sums[(wsic * TN + cc) * WMITER * TM + wsir * TM + j];
+                    }
+#else
                     if (m < p.M && n < p.N) {
                         d[n * p.M + m] = sums[(wsic * TN + cc) * WMITER * TM + wsir * TM + j];
                     }
+#endif
                 }
             }
         }

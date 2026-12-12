@@ -351,3 +351,121 @@ fn sdpa_of_a_decode_step_agrees() -> Result<()> {
     }
     Ok(())
 }
+
+/// A prompt's attention flash attention's way (sdpa_prefill) against the CPU's with a causal mask: query `i` seeing keys
+/// up to `i + diagonal` (a prompt after a cache's earlier positions), or every key; grouped-query heads, heads of 64 to
+/// 256, values wider than keys, a key cache's views, positions no multiple of a tile.
+#[test]
+fn sdpa_of_a_prompt_agrees() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    // (batch, query heads, key/value heads, queries, key width, value width, earlier positions, causal)
+    for (b, hq, hkv, sq, d, dv, pos0, causal) in [
+        (1, 32, 8, 70, 128, 128, 0, true),
+        (1, 32, 8, 41, 128, 128, 37, true),
+        (2, 8, 2, 19, 64, 64, 5, true),
+        (1, 16, 2, 33, 256, 256, 9, true),
+        (1, 8, 8, 17, 64, 128, 0, false),
+        (1, 6, 3, 1, 128, 128, 30, true),
+    ] {
+        let skv = pos0 + sq;
+        let cap = skv + 7;
+        let q = pseudo_random(&[b, hq, sq, d], 4, 1.)?;
+        let kc = pseudo_random(&[b, hkv, cap, d], 5, 1.)?;
+        let vc = pseudo_random(&[b, hkv, cap, dv], 6, 1.)?;
+        let (k, v) = (kc.narrow(2, 0, skv)?, vc.narrow(2, 0, skv)?);
+        let scale = 1. / (d as f64).sqrt();
+        // The reference: each query's keys up to its own position.
+        let groups = hq / hkv;
+        let mut rows = Vec::new();
+        for bi in 0..b {
+            for h in 0..hq {
+                for i in 0..sq {
+                    let seen = if causal { pos0 + i + 1 } else { skv };
+                    let qr = q.get(bi)?.get(h)?.narrow(0, i, 1)?;
+                    let kr = k.get(bi)?.get(h / groups)?.narrow(0, 0, seen)?;
+                    let vr = v.get(bi)?.get(h / groups)?.narrow(0, 0, seen)?;
+                    let s = (qr.matmul(&kr.t()?.contiguous()?)? * scale)?;
+                    rows.push(candle_nn::ops::softmax_last_dim(&s)?.matmul(&vr.contiguous()?)?);
+                }
+            }
+        }
+        let want = Tensor::cat(&rows, 0)?.reshape((b, hq, sq, dv))?;
+        let (kg, vg) = (
+            kc.to_device(&device)?.narrow(2, 0, skv)?,
+            vc.to_device(&device)?.narrow(2, 0, skv)?,
+        );
+        let diagonal = if causal { pos0 } else { skv };
+        let got =
+            candle_nn::ops::sdpa_prefill(&q.to_device(&device)?, &kg, &vg, scale as f32, diagonal)?;
+        let what =
+            format!("sdpa_prefill b {b} hq {hq} hkv {hkv} sq {sq} d {d} dv {dv} after {pos0}");
+        match got {
+            Some(got) => agree(&want, &got, &what)?,
+            // Heads of 256 only where the device's shared memory holds tiles of 32 rows (64 KiB: RADV, lavapipe).
+            None => assert!(d > 128, "{what}: not covered"),
+        }
+    }
+    // Not covered: three query heads to a key head (no divisor of 32), and f16.
+    let q3 = pseudo_random(&[1, 3, 5, 64], 1, 1.)?.to_device(&device)?;
+    let k1 = pseudo_random(&[1, 1, 5, 64], 2, 1.)?.to_device(&device)?;
+    assert!(candle_nn::ops::sdpa_prefill(&q3, &k1, &k1, 1.0, 0)?.is_none());
+    let q = pseudo_random(&[1, 4, 3, 64], 1, 1.)?.to_device(&device)?;
+    let k = pseudo_random(&[1, 4, 3, 64], 2, 1.)?.to_device(&device)?;
+    let (q16, k16) = (q.to_dtype(DType::F16)?, k.to_dtype(DType::F16)?);
+    assert!(candle_nn::ops::sdpa_prefill(&q16, &k16, &k16, 1.0, 0)?.is_none());
+    Ok(())
+}
+
+/// sdpa_prefill's time against the plain products and softmax, at Qwen3-4B's heads (`SDPA_HQ` 32 over `SDPA_HKV` 8, of
+/// `SDPA_D` 128), for a piece of `SDPA_T` (512) queries after `SDPA_POS0` (0) positions: `cargo test --release -p candle-nn --features vulkan --test
+/// vulkan_ops sdpa_prefill_time -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing"]
+fn sdpa_prefill_time() -> Result<()> {
+    let device = vulkan_test_device()?;
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (sq, pos0) = (env("SDPA_T", 512), env("SDPA_POS0", 0));
+    let (hq, hkv, d) = (env("SDPA_HQ", 32), env("SDPA_HKV", 8), env("SDPA_D", 128));
+    let g = hq / hkv;
+    let skv = pos0 + sq;
+    let q = pseudo_random(&[1, hq, sq, d], 1, 1.)?.to_device(&device)?;
+    let k = pseudo_random(&[1, hkv, skv, d], 2, 1.)?.to_device(&device)?;
+    let v = pseudo_random(&[1, hkv, skv, d], 3, 1.)?.to_device(&device)?;
+    let scale = 1. / (d as f64).sqrt();
+    let flash = || candle_nn::ops::sdpa_prefill(&q, &k, &v, scale as f32, pos0);
+    let plain = || -> Result<Tensor> {
+        let qg = (q.reshape((1, hkv, g * sq, d))? * scale)?;
+        let s = qg.matmul(&k.t()?)?.reshape((1, hq, sq, skv))?;
+        let p = candle_nn::ops::softmax_last_dim(&s)?.reshape((1, hkv, g * sq, skv))?;
+        p.matmul(&v)
+    };
+    for (name, run) in [
+        (
+            "flash",
+            &(|| flash().map(|_| ())) as &dyn Fn() -> Result<()>,
+        ),
+        (
+            "plain",
+            &(|| plain().map(|_| ())) as &dyn Fn() -> Result<()>,
+        ),
+    ] {
+        run()?;
+        device.synchronize()?;
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            run()?;
+        }
+        device.synchronize()?;
+        println!(
+            "{name}: {sq} queries after {pos0}: {:.2} ms",
+            started.elapsed().as_secs_f64() * 1e3 / 20.0
+        );
+    }
+    Ok(())
+}

@@ -1,5 +1,7 @@
 //! Small fused operations of decoder steps (candle-kernels' `fused.cu`), each one CUDA launch where plain tensor
-//! operations took several; the CPU runs the same loops. All f32.
+//! operations took several; the CPU runs the same loops. All f32. Metal and Vulkan run ports of the kernels
+//! (`fused.metal`; candle-vulkan-kernels' `shaders/fused`, from the Metal ones), and on Vulkan an op its kernel does not
+//! cover runs on the CPU, counted as a fallback.
 //!
 //! - [`causal_conv1d`]: a depthwise causal convolution over rows after a carried state, with dilation and an optional
 //!   SiLU (Gated DeltaNet's and Mamba's short convolutions, Qwen4's PLE convolution).
@@ -220,6 +222,32 @@ impl candle::CustomOp3 for CausalConv1d {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let CausalConv1d {
+            t,
+            c,
+            k,
+            dilation,
+            hist,
+            silu,
+        } = *self;
+        if let Some(out) = s1.causal_conv1d(l1, s2, l2, s3, l3, (t, c, k), dilation, silu)? {
+            return Ok((out, Shape::from(t * c + hist * c)));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -391,6 +419,19 @@ impl candle::CustomOp1 for TopkSoftmax {
         Ok((CpuStorage::F32(out), Shape::from(2 * rows * k)))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s: &candle::VulkanStorage,
+        l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let TopkSoftmax { rows, e, k } = *self;
+        if let Some(out) = s.topk_softmax(l, rows, e, k)? {
+            return Ok((out, Shape::from(2 * rows * k)));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s], |c| self.cpu_fwd(&c[0], l))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -520,6 +561,22 @@ impl candle::CustomOp2 for SiluMul {
         Ok((CpuStorage::F32(out), l1.shape().clone()))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(out) = s1.silu_mul(l1, s2, l2)? {
+            return Ok((out, l1.shape().clone()));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -624,6 +681,24 @@ impl candle::CustomOp1 for SiluScaledPrefix {
             );
         }
         Ok((CpuStorage::F32(out), Shape::from((rows, width))))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s: &candle::VulkanStorage,
+        l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let SiluScaledPrefix {
+            rows,
+            cols,
+            width,
+            scale,
+        } = *self;
+        if let Some(out) = s.silu_scaled_prefix(l, (rows, cols), width, scale)? {
+            return Ok((out, Shape::from((rows, width))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s], |c| self.cpu_fwd(&c[0], l))
     }
 
     #[cfg(feature = "metal")]
@@ -737,6 +812,23 @@ impl candle::CustomOp2 for WeightedSum {
             }
         }
         Ok((CpuStorage::F32(out), Shape::from((t, n))))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (t, _, n) = l1.shape().dims3()?;
+        if let Some(out) = s1.weighted_sum(l1, s2, l2)? {
+            return Ok((out, Shape::from((t, n))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
     }
 
     #[cfg(feature = "metal")]
@@ -870,6 +962,28 @@ impl candle::CustomOp3 for AddGated {
                 .for_each(|(ti, o)| row(ti, o));
         }
         Ok((CpuStorage::F32(out), l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (v_s, v_l) = self.v.storage_and_layout();
+        if let Some(v) = crate::ops::vulkan::held(&v_s) {
+            if let Some(out) = s1.add_gated(l1, s2, l2, s3, l3, v, v_l)? {
+                return Ok((out, l1.shape().clone()));
+            }
+        }
+        drop(v_s);
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+        })
     }
 
     #[cfg(feature = "metal")]
@@ -1102,6 +1216,53 @@ impl candle::CustomOp2 for QkNormRope {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim,
+            rot,
+        } = self.shape;
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (if_s, if_l) = self.inv_freq.storage_and_layout();
+        use crate::ops::vulkan::held;
+        if let (Some(qn), Some(kn), Some(inv)) = (held(&qn_s), held(&kn_s), held(&if_s)) {
+            let shape = candle::vulkan::HeadsShape {
+                t: self.t,
+                heads,
+                kv_heads,
+                head_dim,
+                rot,
+                pos0: self.pos0,
+            };
+            let out = s1.qk_norm_rope(
+                l1,
+                (s2, l2),
+                (qn, qn_l),
+                (kn, kn_l),
+                (inv, if_l),
+                shape,
+                self.eps,
+            )?;
+            if let Some(out) = out {
+                let n = self.t * (heads + kv_heads) * head_dim;
+                return Ok((out, Shape::from(n)));
+            }
+        }
+        drop((qn_s, kn_s, if_s));
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -1300,6 +1461,34 @@ impl candle::InplaceOp3 for KvWrite {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &mut candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        let KvWrite {
+            t,
+            hk,
+            d,
+            cap,
+            pos0,
+        } = *self;
+        if s1
+            .kv_write(l1, (s2, l2), (s3, l3), (t, hk, d), (cap, pos0))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        crate::ops::vulkan::in_place_on_cpu(self.name(), s1, &[s2, s3], |dst, c| {
+            self.cpu_fwd(dst, l1, &c[0], l2, &c[1], l3)
+        })
     }
 
     #[cfg(feature = "metal")]
@@ -1821,6 +2010,50 @@ impl candle::CustomOp3 for AttentionGated {
         Ok((CpuStorage::F32(out), Shape::from((t, heads * d))))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let AttentionGated {
+            t,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+            ..
+        } = *self;
+        let held_sel = self.sel.as_ref().map(|s| s.storage_and_layout());
+        let sel = match &held_sel {
+            Some((s, l)) => crate::ops::vulkan::held(s).map(|s| Some((s, *l))),
+            None => Some(None),
+        };
+        if let Some(sel) = sel {
+            let shape = candle::vulkan::AttentionShape {
+                t,
+                heads,
+                kv_heads: hk,
+                head_dim: d,
+                cap,
+                pos0,
+            };
+            if let Some(out) = s1.attention_gated(l1, (s2, l2), (s3, l3), sel, shape, scale)? {
+                return Ok((out, Shape::from((t, heads * d))));
+            }
+        }
+        drop(held_sel);
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -2227,6 +2460,25 @@ impl candle::CustomOp1 for QsaSelect {
         Ok((CpuStorage::U32(out), Shape::from((t, n_sel))))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s: &candle::VulkanStorage,
+        l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let QsaSelect {
+            t,
+            n,
+            pos0,
+            block,
+            picks,
+        } = *self;
+        if let Some(out) = s.qsa_select(l, (t, n), pos0, block, picks)? {
+            return Ok((out, Shape::from((t, picks * block + block - 1))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s], |c| self.cpu_fwd(&c[0], l))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -2446,6 +2698,38 @@ impl candle::InplaceOp2 for QsaPool {
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &mut candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (if_s, if_l) = self.inv_freq.storage_and_layout();
+        use crate::ops::vulkan::held;
+        if let (Some(kn), Some(inv)) = (held(&kn_s), held(&if_s)) {
+            let rot = 2 * if_l.shape().elem_count();
+            let done = s1.qsa_pool(
+                l1,
+                (s2, l2),
+                (kn, kn_l),
+                (inv, if_l),
+                (self.b0, self.complete, self.block),
+                (self.dim, rot),
+                self.eps,
+            )?;
+            if done.is_some() {
+                return Ok(());
+            }
+        }
+        drop((kn_s, if_s));
+        crate::ops::vulkan::in_place_on_cpu(self.name(), s1, &[s2], |dst, c| {
+            self.cpu_fwd(dst, l1, &c[0], l2)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -2601,6 +2885,35 @@ impl candle::CustomOp1 for QsaQuery {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s: &candle::VulkanStorage,
+        l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (if_s, if_l) = self.inv_freq.storage_and_layout();
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        use crate::ops::vulkan::held;
+        if let (Some(qn), Some(inv)) = (held(&qn_s), held(&if_s)) {
+            let rows = l.shape().elem_count() / self.dim.max(1);
+            let rot = 2 * if_l.shape().elem_count();
+            let out = s.qsa_query(
+                l,
+                (qn, qn_l),
+                (inv, if_l),
+                (rows, self.heads, self.dim),
+                rot,
+                self.pos0,
+                self.eps,
+            )?;
+            if let Some(out) = out {
+                return Ok((out, Shape::from(rows * self.dim)));
+            }
+        }
+        drop((if_s, qn_s));
+        crate::ops::vulkan::on_cpu(self.name(), &[s], |c| self.cpu_fwd(&c[0], l))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -2751,6 +3064,24 @@ impl candle::CustomOp2 for QsaScores {
         Ok((CpuStorage::F32(out), Shape::from((t, seen))))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (heads, dim, seen) = (self.heads, self.dim, self.seen);
+        let t = l1.shape().elem_count() / (heads * dim).max(1);
+        if let Some(out) = s1.qsa_scores(l1, (s2, l2), (t, heads, dim), seen, self.scale)? {
+            return Ok((out, Shape::from((t, seen))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -2887,6 +3218,19 @@ impl candle::CustomOp1 for TopK {
             }
         }
         Ok((CpuStorage::U32(out), Shape::from((self.r, width))))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s: &candle::VulkanStorage,
+        l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (r, n, k) = (self.r, self.n, self.k);
+        if let Some(out) = s.top_k(l, (r, n), k, &self.extra)? {
+            return Ok((out, Shape::from((r, 2 * (k + self.extra.len())))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s], |c| self.cpu_fwd(&c[0], l))
     }
 
     #[cfg(feature = "metal")]

@@ -355,6 +355,31 @@ impl VulkanStorage {
     ) -> Result<Option<Self>> {
         Err(Error::NotCompiledWithVulkanSupport)
     }
+
+    pub(crate) fn qmoe_mm(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize, usize),
+        _: &Self,
+        _: &Layout,
+        _: &MoeTiles,
+        _: bool,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+}
+
+/// A routing grouped by expert for Vulkan's grouped products: none, without Vulkan.
+pub struct MoeTiles;
+
+impl MoeTiles {
+    pub fn new(_: &VulkanDevice, _: &[u32], _: usize, _: usize, _: usize) -> Result<Self> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    pub fn dims(&self) -> (usize, usize, usize) {
+        (0, 0, 0)
+    }
 }
 
 /// The GPU time by kernel: none, without Vulkan.

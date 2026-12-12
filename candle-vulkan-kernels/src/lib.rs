@@ -3,7 +3,9 @@
 //! The GLSL sources in `src/shaders` are compiled by `glslc` when this crate is built, one SPIR-V
 //! module per variant (a source with a set of defines: the element types, the element size, a
 //! subgroup path). Nothing compiled is committed. The ops of a shader are picked by specialization
-//! constants when its pipeline is built, so a variant covers every op of its kind.
+//! constants when its pipeline is built, so a variant covers every op of its kind. A variant needing
+//! a GLSL extension the glslc lacks (`GL_EXT_bfloat16` in Debian 13's) is left out with a build
+//! warning ([`skipped`]), and the backend runs its ops on its other kernels.
 //!
 //! Some shaders are ported from llama.cpp's `ggml-vulkan` (MIT); their headers say so, and
 //! `LICENSE-ggml` carries its notice.
@@ -63,6 +65,12 @@ pub fn all() -> &'static [Kernel] {
     generated::KERNELS
 }
 
+/// The variants left out of this build because its glslc lacks an extension they need (`GL_EXT_bfloat16` in Debian
+/// 13's): the backend runs their ops on its other kernels.
+pub fn skipped() -> &'static [&'static str] {
+    generated::SKIPPED
+}
+
 /// The variant of this name.
 pub fn get(name: &str) -> Option<&'static Kernel> {
     let kernels = generated::KERNELS;
@@ -107,16 +115,23 @@ mod tests {
                 "qrows",
                 "qmm",
                 "qmm_cm",
+                "qmm_id",
+                "qmm_id_cm",
             ] {
-                assert!(super::get(&format!("{form}_{t}")).is_some(), "{form}_{t}");
+                let name = format!("{form}_{t}");
+                let skipped = super::skipped().contains(&name.as_str());
+                assert_eq!(super::get(&name).is_some(), !skipped, "{name}");
             }
         }
         let qmv = super::get("qmv_sg_q4_k").unwrap();
         assert_ne!(qmv.needs & super::NEEDS_SUBGROUP_ARITHMETIC, 0);
         assert_ne!(qmv.needs & super::NEEDS_8BIT, 0);
-        let cm = super::get("matmul_cm_bf16").unwrap();
-        assert_ne!(cm.needs & super::NEEDS_BF16_COOPMAT, 0);
-        assert_ne!(cm.needs & super::NEEDS_COOPMAT, 0);
+        if let Some(cm) = super::get("matmul_cm_bf16") {
+            assert_ne!(cm.needs & super::NEEDS_BF16_COOPMAT, 0);
+            assert_ne!(cm.needs & super::NEEDS_COOPMAT, 0);
+        } else {
+            assert!(super::skipped().contains(&"matmul_cm_bf16"));
+        }
         // Each kernel writes its output, the last binding of every kernel so far; the rest are read.
         for k in super::all() {
             assert_ne!(k.writes, 0, "{}", k.name);

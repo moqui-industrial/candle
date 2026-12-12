@@ -1,0 +1,60 @@
+#version 450
+// Routing (candle-nn's `fused::topk_softmax`), ported from the fork's Metal `fused.metal`: each row's k largest logits
+// of E (the lower index first on a tie) and their softmax among themselves, as (rows, k) ids in f32, then (rows, k)
+// weights. A workgroup a row; k at most 32. The next choice is the largest of what comes after the last one in that
+// order, so no list of those taken is kept.
+
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint e;
+    uint k;
+    uint l_off;
+} p;
+
+layout(binding = 0) readonly buffer L { float logits[]; };
+layout(binding = 1) writeonly buffer O { float o[]; };
+
+shared float chosen[32];
+shared uint chosen_i[32];
+
+void main() {
+    const uint row = workgroup_index();
+    if (row >= p.rows) {
+        return;
+    }
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = p.l_off + row * p.e;
+    float last = -LOWEST;
+    uint last_i = 0xffffffffu;
+    for (uint s = 0; s < p.k; s++) {
+        float best = LOWEST;
+        uint best_i = 0xffffffffu;
+        for (uint e = tid; e < p.e; e += nt) {
+            const float v = logits[base + e];
+            const bool after = v < last || (v == last && (last_i == 0xffffffffu || e > last_i));
+            if (after && (v > best || best_i == 0xffffffffu)) {
+                best = v;
+                best_i = e;
+            }
+        }
+        const float top = group_max(best);
+        last_i = group_min_u(best == top ? best_i : 0xffffffffu);
+        last = top;
+        if (tid == 0) {
+            chosen[s] = top;
+            chosen_i[s] = last_i;
+        }
+    }
+    barrier();
+    const float ex = tid < p.k ? exp(chosen[min(tid, 31u)] - chosen[0]) : 0.0;
+    const float sum = group_sum(ex);
+    if (tid < p.k) {
+        o[row * p.k + tid] = float(chosen_i[tid]);
+        o[(p.rows + row) * p.k + tid] = ex / sum;
+    }
+}

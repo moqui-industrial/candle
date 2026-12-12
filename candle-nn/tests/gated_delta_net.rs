@@ -190,6 +190,29 @@ fn gated_delta_net_metal() -> Result<()> {
     run::<128, 70>(&dev)
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+fn gated_delta_net_vulkan() -> Result<()> {
+    let dev = candle::test_utils::vulkan_test_device()?;
+    run::<64, 5>(&dev)?;
+    run::<128, 5>(&dev)?;
+    run::<128, 70>(&dev)?;
+    assert_eq!(
+        candle::vulkan::fallback_count("gated-delta-net"),
+        0,
+        "the rule ran on the CPU"
+    );
+    Ok(())
+}
+
+/// The Vulkan rule's time, as [`gated_delta_net_cpu_time`].
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "a timing"]
+fn gated_delta_net_vulkan_time() -> Result<()> {
+    time(&candle::test_utils::vulkan_test_device()?)
+}
+
 /// The Metal rule's time, as [`gated_delta_net_cpu_time`].
 #[cfg(feature = "metal")]
 #[test]

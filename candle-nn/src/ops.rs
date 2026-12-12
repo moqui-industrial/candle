@@ -61,6 +61,32 @@ pub(crate) mod vulkan {
             shape,
         ))
     }
+
+    /// The CPU round trip of an in-place op: `cpu` on a host copy of `dst` and of `inputs`, the result written back
+    /// over `dst`, counted as a fallback of `op`.
+    pub(crate) fn in_place_on_cpu(
+        op: &'static str,
+        dst: &mut VulkanStorage,
+        inputs: &[&VulkanStorage],
+        cpu: impl FnOnce(&mut CpuStorage, &[CpuStorage]) -> Result<()>,
+    ) -> Result<()> {
+        candle::vulkan::note_fallback(op);
+        let mut host_dst = dst.to_cpu_storage()?;
+        let host = inputs
+            .iter()
+            .map(|s| s.to_cpu_storage())
+            .collect::<Result<Vec<_>>>()?;
+        cpu(&mut host_dst, &host)?;
+        dst.overwrite_from_cpu(&host_dst)
+    }
+
+    /// The storage of a tensor an op holds, where it is on a Vulkan device (else the op runs on the CPU).
+    pub(crate) fn held(s: &candle::Storage) -> Option<&VulkanStorage> {
+        match s {
+            candle::Storage::Vulkan(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 pub fn silu(xs: &Tensor) -> Result<Tensor> {
@@ -1422,6 +1448,45 @@ pub fn sdpa_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Opt
     }
     #[cfg(not(feature = "vulkan"))]
     let _ = (q, k, v, scale);
+    Ok(None)
+}
+
+/// Attention of a prompt's queries over keys and values, flash attention's way (no matrix of scores):
+/// `softmax(q k^T * scale) v` for `q (b, qhead, seq, hidden)` (contiguous) and the views `k (b, kv_head, kv_seq,
+/// hidden)` and `v (b, kv_head, kv_seq, v_hidden)`, grouped-query heads as [`sdpa`] takes them, query `i` seeing keys
+/// `j <= i + diagonal` (`diagonal` is `kv_seq - seq` for a prompt after a cache; large for none hidden). `Ok(None)` where
+/// no kernel covers the case: a device other than Vulkan, or a case its kernel does not take (another dtype than f32,
+/// more than 32 query heads to a key/value head, heads wider than 256, a key's values not contiguous); an error only
+/// where the device failed.
+pub fn sdpa_prefill(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    diagonal: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    {
+        use candle::Storage;
+        let (qs, ql) = q.storage_and_layout();
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        if let (Storage::Vulkan(qs), Storage::Vulkan(ks), Storage::Vulkan(vs)) = (&*qs, &*ks, &*vs)
+        {
+            if let Some(out) = qs.sdpa_prefill(ql, ks, kl, vs, vl, scale, diagonal)? {
+                let (b, hq, sq, _) = ql.shape().dims4()?;
+                let dv = vl.dims()[3];
+                return Ok(Some(Tensor::from_storage(
+                    Storage::Vulkan(out),
+                    (b, hq, sq, dv),
+                    candle::op::BackpropOp::none(),
+                    false,
+                )));
+            }
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = (q, k, v, scale, diagonal);
     Ok(None)
 }
 

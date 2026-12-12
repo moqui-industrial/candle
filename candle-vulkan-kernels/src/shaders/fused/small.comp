@@ -1,0 +1,185 @@
+#version 450
+// Small fused operations of decoder steps (candle-nn's `fused`), ported from the fork's Metal `fused.metal`. Operands
+// are contiguous f32 at the offsets given; an invocation an output element unless said.
+// - CAUSAL_CONV1D: a depthwise causal convolution over the rows of x (T, C) after `hist` rows of state, taps w (C, K)
+//   spaced by `dil`, then SiLU when `silu`; and the state after it (rows T.. of the output, the last `hist` rows).
+// - SILU_MUL: out = silu(g) * u.
+// - SILU_SCALED_PREFIX: out[r][j] = silu(x[r][j] * scale) over the first `width` of each row of x (rows, stride).
+// - WEIGHTED_SUM: out[t][j] = sum_i w[t][i] * y[t][i][j], y (T, k, n) and w (T, k).
+// - ADD_GATED: out[t] = base[t] + y[t] * sigmoid(x[t] . v), a workgroup a row.
+// - QSA_SCORES: QSA's block scores, scores[t][j] = scale * sum over the heads of relu(q[t][h] . blocks[j]), q
+//   (T, heads, dim) against the first `seen` rows of blocks (n, dim): an invocation a (block, token).
+
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+uint flat_index() {
+    return workgroup_index() * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+}
+
+#if defined(CAUSAL_CONV1D)
+layout(push_constant) uniform Params {
+    uint t;
+    uint c;
+    uint k;
+    uint dil;
+    uint hist;
+    uint silu;
+    uint x_off;
+    uint state_off;
+    uint w_off;
+} p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer S { float state[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+
+// Row i of the state's rows and then x's.
+float row_at(uint i, uint ch) {
+    return i < p.hist ? state[p.state_off + i * p.c + ch] : x[p.x_off + (i - p.hist) * p.c + ch];
+}
+
+void main() {
+    const uint i = flat_index();
+    if (i >= (p.t + p.hist) * p.c) {
+        return;
+    }
+    const uint t = i / p.c;
+    const uint ch = i % p.c;
+    if (t >= p.t) {
+        // the new state: the last hist rows of the state's and x's
+        o[i] = row_at(t, ch);
+        return;
+    }
+    float acc = 0.0;
+    for (uint kk = 0; kk < p.k; kk++) {
+        acc += w[p.w_off + ch * p.k + kk] * row_at(t + p.hist - (p.k - 1 - kk) * p.dil, ch);
+    }
+    o[i] = p.silu != 0u ? silu_f(acc) : acc;
+}
+#elif defined(SILU_MUL)
+layout(push_constant) uniform Params {
+    uint n;
+    uint g_off;
+    uint u_off;
+} p;
+layout(binding = 0) readonly buffer G { float g[]; };
+layout(binding = 1) readonly buffer U { float u[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint i = flat_index();
+    if (i < p.n) {
+        o[i] = silu_f(g[p.g_off + i]) * u[p.u_off + i];
+    }
+}
+#elif defined(SILU_SCALED_PREFIX)
+layout(push_constant) uniform Params {
+    uint n; // rows * width
+    uint stride;
+    uint width;
+    uint x_off;
+    float scale;
+} p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint i = flat_index();
+    if (i < p.n) {
+        o[i] = silu_f(x[p.x_off + (i / p.width) * p.stride + i % p.width] * p.scale);
+    }
+}
+#elif defined(WEIGHTED_SUM)
+layout(push_constant) uniform Params {
+    uint total; // T * n
+    uint k;
+    uint n;
+    uint y_off;
+    uint w_off;
+} p;
+layout(binding = 0) readonly buffer Y { float y[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint i = flat_index();
+    if (i >= p.total) {
+        return;
+    }
+    const uint t = i / p.n;
+    const uint j = i % p.n;
+    float acc = 0.0;
+    for (uint s = 0; s < p.k; s++) {
+        const uint r = t * p.k + s;
+        acc += w[p.w_off + r] * y[p.y_off + r * p.n + j];
+    }
+    o[i] = acc;
+}
+#elif defined(ADD_GATED)
+layout(push_constant) uniform Params {
+    uint rows;
+    uint n;
+    uint base_off;
+    uint y_off;
+    uint x_off;
+    uint v_off;
+} p;
+layout(binding = 0) readonly buffer B { float base[]; };
+layout(binding = 1) readonly buffer Y { float y[]; };
+layout(binding = 2) readonly buffer X { float x[]; };
+layout(binding = 3) readonly buffer V { float v[]; };
+layout(binding = 4) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint t = workgroup_index();
+    if (t >= p.rows) {
+        return;
+    }
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = t * p.n;
+    float dot_xv = 0.0;
+    for (uint j = tid; j < p.n; j += nt) {
+        dot_xv += x[p.x_off + r + j] * v[p.v_off + j];
+    }
+    const float gate = sigmoid_f(group_sum(dot_xv));
+    for (uint j = tid; j < p.n; j += nt) {
+        o[r + j] = base[p.base_off + r + j] + y[p.y_off + r + j] * gate;
+    }
+}
+#elif defined(QSA_SCORES)
+layout(push_constant) uniform Params {
+    uint total; // T * seen
+    uint seen;
+    uint heads;
+    uint dim;
+    uint q_off;
+    uint b_off;
+    float scale;
+} p;
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer B { float blocks[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint i = flat_index();
+    if (i >= p.total) {
+        return;
+    }
+    const uint t = i / p.seen;
+    const uint j = i % p.seen;
+    const uint kb = p.b_off + j * p.dim;
+    float total = 0.0;
+    for (uint h = 0; h < p.heads; h++) {
+        const uint qb = p.q_off + (t * p.heads + h) * p.dim;
+        float acc = 0.0;
+        for (uint e = 0; e < p.dim; e++) {
+            acc += q[qb + e] * blocks[kb + e];
+        }
+        total += max(acc, 0.0);
+    }
+    o[i] = total * p.scale;
+}
+#endif

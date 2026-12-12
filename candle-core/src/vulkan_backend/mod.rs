@@ -25,8 +25,9 @@
 //!   on NVIDIA and RADV, 128 MiB on lavapipe. Allocating a larger one fails with an error naming
 //!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
-//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), and
-//!   cast f64 to and from f32; copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
+//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), cast
+//!   f64 to and from f32, and fp8 e4m3 to and from the float kinds (as the `float8` crate rounds and
+//!   saturates); copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
 //!
@@ -111,6 +112,7 @@
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
 mod device;
+mod fused;
 mod matmul;
 mod memory;
 mod nn;
@@ -132,7 +134,9 @@ pub use crate::vulkan_shared::{
 pub use device::{
     list_devices, save_pipeline_caches, set_pipeline_cache_path, take_profile, validation_errors,
 };
+pub use fused::{AttentionShape, DeltaShape, HeadsShape};
 pub use nn::RopeKind;
+pub use quant::MoeTiles;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
 const MAX_DIMS: usize = 6;
@@ -171,6 +175,16 @@ impl VulkanDevice {
     /// Bytes of device memory the backend holds (in use or kept for reuse).
     pub fn reserved_bytes(&self) -> u64 {
         self.inner.reserved_bytes()
+    }
+
+    /// The device memory this process may still allocate, in bytes, where the device reports its budget
+    /// (`VK_EXT_memory_budget`: NVIDIA's and Mesa's drivers among others): the budget of the heap tensors live in less
+    /// what the process uses of it. The budget is the heap less other processes' use, as the driver estimates it, so it
+    /// moves as they allocate. Memory the backend keeps for reuse ([`Self::reserved_bytes`]) counts as used. None where
+    /// the device does not report it.
+    pub fn memory_available(&self) -> Option<u64> {
+        let (budget, usage) = self.inner.memory_budget()?;
+        Some(budget.saturating_sub(usage))
     }
 
     /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`]'s, else the one
@@ -249,6 +263,8 @@ fn kind(dtype: DType) -> Option<&'static str> {
         DType::I64 => Some("i64"),
         // Casts to and from f32 only.
         DType::F64 => Some("f64"),
+        // Casts to and from f32, f16 and bf16 only.
+        DType::F8E4M3 => Some("f8e4m3"),
         _ => None,
     }
 }

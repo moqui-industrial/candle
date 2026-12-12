@@ -14,7 +14,8 @@
 //! ```
 //!
 //! On CUDA one launch covers every head and token (one block per head, each thread a column of the state in its
-//! registers); the CPU runs blocks of a head's value columns in parallel, a row of the state at a time.
+//! registers); the CPU runs blocks of a head's value columns in parallel, a row of the state at a time. Metal and
+//! Vulkan run 8 of a head's columns a simdgroup or subgroup, then the norm and gate in a second dispatch.
 
 use candle::{CpuStorage, DType, Layout, Result, Shape, Tensor};
 
@@ -500,6 +501,72 @@ impl candle::CustomOp3 for GatedDeltaNet {
         self.cpu_rule(qkv, ba, Some(state), s_all, o_all)?;
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use crate::ops::vulkan::held;
+        let GatedDeltaNetConfig {
+            k_heads,
+            v_heads,
+            head_dim,
+            eps,
+            scale,
+            gate_silu,
+        } = self.cfg;
+        let (z_s, z_l) = self.z.storage_and_layout();
+        let (b_s, b_l) = self.dt_bias.storage_and_layout();
+        let (a_s, a_l) = self.a.storage_and_layout();
+        let (n_s, n_l) = self.norm.storage_and_layout();
+        if let (Some(z), Some(dt_bias), Some(a), Some(norm)) =
+            (held(&z_s), held(&b_s), held(&a_s), held(&n_s))
+        {
+            let shape = candle::vulkan::DeltaShape {
+                t: self.t,
+                k_heads,
+                v_heads,
+                head_dim,
+                eps,
+                scale,
+                gate_silu,
+            };
+            let out = s1.gated_delta_net(
+                l1,
+                (s2, l2),
+                (z, z_l),
+                (dt_bias, b_l),
+                (a, a_l),
+                (norm, n_l),
+                (s3, l3),
+                shape,
+            )?;
+            if let Some(out) = out {
+                let n = self.t * v_heads * head_dim + v_heads * head_dim * head_dim;
+                return Ok((out, Shape::from(n)));
+            }
+        }
+        drop((z_s, b_s, a_s, n_s));
+        // The CPU's rule reads the tensors it holds on the CPU.
+        let host = |t: &Tensor| t.to_device(&candle::Device::Cpu);
+        let on_host = GatedDeltaNet {
+            cfg: self.cfg,
+            t: self.t,
+            z: host(&self.z)?,
+            dt_bias: host(&self.dt_bias)?,
+            a: host(&self.a)?,
+            norm: host(&self.norm)?,
+        };
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            on_host.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+        })
     }
 
     #[cfg(feature = "metal")]

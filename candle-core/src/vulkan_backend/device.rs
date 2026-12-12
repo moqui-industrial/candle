@@ -31,7 +31,7 @@ const SUBMIT_FIRST: u32 = 16;
 /// Descriptor sets in each descriptor pool.
 const SETS_PER_POOL: u32 = 256;
 /// The most storage buffers a kernel binds.
-const MAX_BINDINGS: usize = 4;
+const MAX_BINDINGS: usize = 8;
 /// The push constant block every pipeline layout declares, in bytes (the least any device offers).
 pub(crate) const PUSH_BYTES: usize = 128;
 /// The most specialization constants a pipeline sets (ids 0 up).
@@ -265,6 +265,10 @@ fn create_instance() -> std::result::Result<Instance, String> {
             .driver_name_as_c_str()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let driver_info = props12
+            .driver_info_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         devices.push((
             pd,
             VulkanDeviceInfo {
@@ -274,6 +278,8 @@ fn create_instance() -> std::result::Result<Instance, String> {
                 device_id: props.device_id,
                 device_type,
                 driver,
+                driver_version: props.driver_version,
+                driver_info,
                 api_version: (
                     vk::api_version_major(version),
                     vk::api_version_minor(version),
@@ -355,6 +361,9 @@ pub(crate) struct Caps {
     /// The most invocations a workgroup of a subgroup kernel may have: the required subgroup size times
     /// maxComputeWorkgroupSubgroups, where the size is required; else no further limit.
     pub(crate) max_subgroup_workgroup: u32,
+    /// The most storage buffers a kernel may bind here: MAX_BINDINGS, or the device's
+    /// maxPerStageDescriptorStorageBuffers where that is less (4 at the least).
+    pub(crate) max_bindings: usize,
 }
 
 impl Caps {
@@ -558,6 +567,9 @@ pub(crate) struct DeviceInner {
     pub(crate) caps: Caps,
     /// Device memory is host-visible: tensors are written and read in place, without staging.
     pub(crate) uma: bool,
+    physical: vk::PhysicalDevice,
+    /// The heap tensors are allocated from, where the device reports its budget (`VK_EXT_memory_budget`).
+    budget_heap: Option<u32>,
     device: ash::Device,
     queue: vk::Queue,
     set_layouts: Vec<vk::DescriptorSetLayout>,
@@ -721,6 +733,7 @@ impl DeviceInner {
         };
         let has_coopmat = has_extension(ash::khr::cooperative_matrix::NAME);
         let has_bf16 = has_extension(BF16_EXTENSION);
+        let has_budget = has_extension(ash::ext::memory_budget::NAME);
         let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut fbf = Bf16Features::new();
         // What the device has.
@@ -866,8 +879,16 @@ impl DeviceInner {
             max_subgroup_workgroup: required_subgroup_size.map_or(u32::MAX, |size| {
                 size.saturating_mul(p13.max_compute_workgroup_subgroups)
             }),
+            max_bindings: MAX_BINDINGS
+                .min(limits.max_per_stage_descriptor_storage_buffers as usize),
         };
         tracing::debug!("vulkan: {}: {caps:?}", info.name);
+        if !candle_vulkan_kernels::skipped().is_empty() {
+            tracing::debug!(
+                "vulkan: this build's glslc left out {:?}; their ops run on the other kernels",
+                candle_vulkan_kernels::skipped()
+            );
+        }
 
         // SAFETY: pd belongs to this instance.
         let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
@@ -918,6 +939,9 @@ impl DeviceInner {
         if caps.bf16_type {
             enabled_extensions.push(BF16_EXTENSION.as_ptr());
             e2 = e2.push_next(&mut ebf);
+        }
+        if has_budget {
+            enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
@@ -1001,11 +1025,12 @@ impl DeviceInner {
             ),
         };
         let alloc = Allocator::new([device_type, staging_type], [uma, true], caps.max_buffer);
+        let budget_heap = has_budget.then(|| mem.memory_types[device_type as usize].heap_index);
 
         // Descriptor set and pipeline layouts, by the number of storage buffers.
         let mut set_layouts = Vec::new();
         let mut pipeline_layouts = Vec::new();
-        for n in 0..=MAX_BINDINGS {
+        for n in 0..=caps.max_bindings {
             let bindings: Vec<_> = (0..n as u32)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -1066,6 +1091,8 @@ impl DeviceInner {
             info,
             caps,
             uma,
+            physical: pd,
+            budget_heap,
             device,
             queue,
             set_layouts,
@@ -1144,6 +1171,23 @@ impl DeviceInner {
                 self.lost.get().expect("just set")
             );
         }
+    }
+
+    /// The budget and use of the heap tensors are allocated from, in bytes, as `VK_EXT_memory_budget` gives them: how
+    /// much this process may allocate there (the heap less what other processes use, as the driver estimates it), and
+    /// how much it does. None where the device does not report it.
+    pub(crate) fn memory_budget(&self) -> Option<(u64, u64)> {
+        let heap = self.budget_heap? as usize;
+        let inst = instance().ok()?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the physical device belongs to this instance, which lives as long as the process, and supports
+        // VK_EXT_memory_budget (enabled on the device); the structures outlive the call.
+        unsafe {
+            inst.instance
+                .get_physical_device_memory_properties2(self.physical, &mut props)
+        };
+        Some((budget.heap_budget[heap], budget.heap_usage[heap]))
     }
 
     /// Test-only: the next submission fails as if the driver had refused it.
@@ -1460,6 +1504,12 @@ impl DeviceInner {
         debug_assert!(push.len() * 4 <= PUSH_BYTES);
         self.check_lost()?;
         let n = buffers.len();
+        if n > self.caps.max_bindings {
+            return Err(Error::Vulkan(format!(
+                "{}: {} binds {n} storage buffers, past the {} a kernel may bind here",
+                self.info.name, kernel.name, self.caps.max_bindings
+            )));
+        }
         let pipeline = self.pipeline(kernel, specs, n)?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
