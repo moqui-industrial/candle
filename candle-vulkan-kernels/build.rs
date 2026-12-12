@@ -364,6 +364,8 @@ fn variants() -> Vec<Variant> {
     // Attention of a few queries over a key/value cache, in two passes.
     v.push(Variant::new("sdpa_vec_split_f32".into(), "sdpa_vec.comp").define("SPLIT"));
     v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));
+    // Attention of a prompt's queries, flash attention's way.
+    v.push(Variant::new("sdpa_flash_f32".into(), "sdpa_flash.comp"));
     // Quantized products, ported from ggml-vulkan (src/shaders/ggml): for each GGML type, the matrix-vector product of
     // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
     // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
