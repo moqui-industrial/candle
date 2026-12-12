@@ -239,6 +239,19 @@ fn variants() -> Vec<Variant> {
             .define("A_KIND=K_F32")
             .define("D_KIND=K_F64"),
     );
+    // f64 to and from i64 (a script's f64 scalar made an index), in 64-bit integers, exactly as Rust's `as`.
+    v.push(
+        Variant::new("unary_f64_i64".into(), "unary.comp")
+            .define("A_KIND=K_F64")
+            .define("D_KIND=K_I64")
+            .need(EXT_INT64),
+    );
+    v.push(
+        Variant::new("unary_i64_f64".into(), "unary.comp")
+            .define("A_KIND=K_I64")
+            .define("D_KIND=K_F64")
+            .need(EXT_INT64),
+    );
     // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
     // one in f16 and bf16.
     for &(a, ak) in &KINDS[..3] {

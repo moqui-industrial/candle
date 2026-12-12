@@ -26,7 +26,7 @@
 //!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
 //! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), cast
-//!   f64 to and from f32, and fp8 e4m3 to and from the float kinds (as the `float8` crate rounds and
+//!   f64 to and from f32 and i64, and fp8 e4m3 to and from the float kinds (as the `float8` crate rounds and
 //!   saturates); copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.

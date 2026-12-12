@@ -243,6 +243,57 @@ float f64_bits_to_f32(uvec2 v) {
 }
 #endif
 
+// f64 bits (the low word first) to i64 as Rust's `as` casts: toward zero, saturating, NaN to zero.
+#if defined(NEED_INT64)
+int64_t f64_bits_to_i64_sat(uvec2 v) {
+    const bool neg = (v.y & 0x80000000u) != 0u;
+    const uint e = (v.y >> 20) & 0x7ffu;
+    if (e == 0x7ffu && ((v.y & 0xfffffu) | v.x) != 0u) {
+        return int64_t(0);
+    }
+    if (e < 1023u) {
+        // |x| < 1, subnormals and zero included
+        return int64_t(0);
+    }
+    if (e >= 1023u + 63u) {
+        // |x| >= 2^63 (infinities included): -2^63 is exact, the rest saturate
+        return neg ? int64_t(0x8000000000000000l) : int64_t(0x7fffffffffffffffl);
+    }
+    const uint64_t sig = ((uint64_t(v.y) & 0xfffffUL) << 32) | uint64_t(v.x) | (1UL << 52);
+    const uint64_t mag = e >= 1075u ? sig << (e - 1075u) : sig >> (1075u - e);
+    return neg ? -int64_t(mag) : int64_t(mag);
+}
+
+// An i64 as f64 bits (the low word first), rounded to nearest, ties to even, as Rust's `as f64`.
+uvec2 i64_to_f64_bits(int64_t x) {
+    if (x == int64_t(0)) {
+        return uvec2(0u);
+    }
+    const uint sign = x < int64_t(0) ? 0x80000000u : 0u;
+    // |x| as u64: -2^63's is 2^63, which u64 holds
+    uint64_t m = x < int64_t(0) ? uint64_t(0) - uint64_t(x) : uint64_t(x);
+    const uint hi = uint(m >> 32);
+    uint top = hi != 0u ? 32u + uint(findMSB(hi)) : uint(findMSB(uint(m)));
+    if (top > 52u) {
+        const uint shift = top - 52u;
+        const uint64_t rem = m & ((1UL << shift) - 1UL);
+        const uint64_t half_ulp = 1UL << (shift - 1u);
+        m >>= shift;
+        if (rem > half_ulp || (rem == half_ulp && (m & 1UL) != 0UL)) {
+            m += 1UL;
+            if (m == (1UL << 53)) {
+                m >>= 1;
+                top += 1u;
+            }
+        }
+    } else {
+        m <<= 52u - top;
+    }
+    const uint64_t bits = (uint64_t(top + 1023u) << 52) | (m & 0xfffffffffffffUL);
+    return uvec2(uint(bits), sign | uint(bits >> 32));
+}
+#endif
+
 // An f32 as f64 bits (the low word first), exactly.
 uvec2 f32_to_f64_bits(float f) {
     const uint x = floatBitsToUint(f);

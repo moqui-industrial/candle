@@ -1003,6 +1003,64 @@ fn f64_casts_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// f64 to i64 and back, exactly as the CPU casts them: toward zero and saturating, and rounded to nearest.
+#[test]
+fn f64_and_i64_casts_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let values = [
+        0.,
+        -0.,
+        0.75,
+        -0.75,
+        1.,
+        -2.5,
+        1e10,
+        -1e10,
+        9007199254740993., // 2^53 + 1: past f32's integers, and f64's own
+        4.5e18,
+        9.3e18, // past i64's max: saturates
+        -9223372036854775808.,
+        -1e19,
+        1e-310,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let c = Tensor::new(&values, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    let before = vulkan::fallback_count("to_dtype");
+    let got = g.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+    assert_eq!(got, c.to_dtype(DType::I64)?.to_vec1::<i64>()?);
+    let ints: [i64; 10] = [
+        0,
+        1,
+        -1,
+        (1 << 53) + 1, // a tie: to the even 2^53
+        (1 << 53) + 3, // a tie: to the even 2^53 + 4
+        (1 << 54) + 5,
+        i64::MAX,
+        i64::MIN,
+        -123_456_789_012_345,
+        0x7fff_ffff_ffff_fc00, // a carry into the next power of two
+    ];
+    let c = Tensor::new(&ints, &Device::Cpu)?;
+    let got = c
+        .to_device(&device)?
+        .to_dtype(DType::F64)?
+        .to_vec1::<f64>()?;
+    let want = c.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+    for (i, (w, v)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(
+            w.to_bits(),
+            v.to_bits(),
+            "{} as f64: cpu {w:e}, vulkan {v:e}",
+            ints[i]
+        );
+    }
+    assert_eq!(vulkan::fallback_count("to_dtype"), before);
+    Ok(())
+}
+
 /// The memory budget, where the device reports one, falls by what a large tensor takes: on a discrete GPU, whose
 /// memory other processes seldom move by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
 #[test]
