@@ -40,6 +40,22 @@ const KINDS: &[(&str, &str)] = &[
 
 const ELEM_BITS: &[u32] = &[8, 16, 32, 64];
 
+/// The GGML block types with quantized kernels: (name, the ggml shaders' DATA_A_ define).
+const QUANT_TYPES: &[(&str, &str)] = &[
+    ("q4_0", "DATA_A_Q4_0"),
+    ("q4_1", "DATA_A_Q4_1"),
+    ("q5_0", "DATA_A_Q5_0"),
+    ("q5_1", "DATA_A_Q5_1"),
+    ("q8_0", "DATA_A_Q8_0"),
+    ("q2_k", "DATA_A_Q2_K"),
+    ("q3_k", "DATA_A_Q3_K"),
+    ("q4_k", "DATA_A_Q4_K"),
+    ("q5_k", "DATA_A_Q5_K"),
+    ("q6_k", "DATA_A_Q6_K"),
+    ("iq4_nl", "DATA_A_IQ4_NL"),
+    ("iq4_xs", "DATA_A_IQ4_XS"),
+];
+
 struct Variant {
     name: String,
     source: &'static str,
@@ -212,6 +228,15 @@ fn variants() -> Vec<Variant> {
                     .define("NATIVE_F16")
                     .need(kind_needs(a)),
             );
+            v.push(
+                Variant::new(format!("{name}_sg_{a}"), "rows.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define(define)
+                    .define("NATIVE_F16")
+                    .define("SUBGROUP")
+                    .need(kind_needs(a)),
+            );
         }
         v.push(
             Variant::new(format!("rope_{a}"), "rope.comp")
@@ -230,6 +255,47 @@ fn variants() -> Vec<Variant> {
                     .need(kind_needs(a)),
             );
         }
+    }
+    // Attention of a few queries over a key/value cache, in two passes.
+    v.push(Variant::new("sdpa_vec_split_f32".into(), "sdpa_vec.comp").define("SPLIT"));
+    v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));
+    // Quantized products, ported from ggml-vulkan (src/shaders/ggml): for each GGML type, the matrix-vector product of
+    // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
+    // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
+    for &(t, define) in QUANT_TYPES {
+        let mv = if t.ends_with("_k") || t == "iq4_xs" {
+            match t {
+                "q2_k" => "ggml/mul_mat_vec_q2_k.comp",
+                "q3_k" => "ggml/mul_mat_vec_q3_k.comp",
+                "q4_k" => "ggml/mul_mat_vec_q4_k.comp",
+                "q5_k" => "ggml/mul_mat_vec_q5_k.comp",
+                "q6_k" => "ggml/mul_mat_vec_q6_k.comp",
+                _ => "ggml/mul_mat_vec_iq4_xs.comp",
+            }
+        } else {
+            "ggml/mul_mat_vec.comp"
+        };
+        let quant = |name: String, source: &'static str| {
+            Variant::new(name, source)
+                .define(format!("{define}=1"))
+                .define("FLOAT_TYPE=float")
+                .define("FLOAT_TYPEV2=vec2")
+                .define("B_TYPE=float")
+                .define("B_TYPEV2=vec2")
+                .define("B_TYPEV4=vec4")
+                .define("D_TYPE=float")
+        };
+        v.push(quant(format!("qmv_{t}"), mv));
+        v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
+        v.push(quant(format!("qmv_id_{t}"), mv).define("MUL_MAT_ID=1"));
+        v.push(
+            quant(format!("qmv_id_sg_{t}"), mv)
+                .define("MUL_MAT_ID=1")
+                .define("USE_SUBGROUP_ADD=1"),
+        );
+        v.push(quant(format!("qrows_{t}"), "ggml/get_rows_quant.comp"));
+        v.push(quant(format!("qmm_{t}"), "ggml/mul_mm_q.comp"));
+        v.push(quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp").define("COOPMAT"));
     }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
@@ -303,6 +369,84 @@ fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<
         ));
     }
     Ok(out)
+}
+
+/// The bindings a SPIR-V module may write, as bits: a storage buffer bound at `binding` that is not NonWritable
+/// (glslang's `readonly`, on the variable or on every member of its block). A binding with several variables (views of
+/// one buffer as different types) is written if any of them may be.
+fn written_bindings(spirv: &[u8]) -> Result<u32, String> {
+    use std::collections::{HashMap, HashSet};
+    let words: Vec<u32> = spirv
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut binding: HashMap<u32, u32> = HashMap::new();
+    let mut non_writable: HashSet<u32> = HashSet::new();
+    let mut member_nw: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut members: HashMap<u32, usize> = HashMap::new();
+    let mut pointee: HashMap<u32, u32> = HashMap::new();
+    let mut variables: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+        if count == 0 || i + count > words.len() {
+            return Err(format!("a malformed instruction at word {i}"));
+        }
+        let ops = &words[i + 1..i + count];
+        match opcode {
+            // OpDecorate target Binding n | NonWritable
+            71 if ops.len() >= 2 => match ops[1] {
+                33 if ops.len() >= 3 => {
+                    binding.insert(ops[0], ops[2]);
+                }
+                24 => {
+                    non_writable.insert(ops[0]);
+                }
+                _ => {}
+            },
+            // OpMemberDecorate struct member NonWritable
+            72 if ops.len() >= 3 && ops[2] == 24 => {
+                member_nw.entry(ops[0]).or_default().insert(ops[1]);
+            }
+            // OpTypeStruct result members...
+            30 if !ops.is_empty() => {
+                members.insert(ops[0], ops.len() - 1);
+            }
+            // OpTypePointer result storage-class type
+            32 if ops.len() >= 3 => {
+                pointee.insert(ops[0], ops[2]);
+            }
+            // OpVariable type result storage-class
+            59 if ops.len() >= 3 => variables.push((ops[0], ops[1], ops[2])),
+            _ => {}
+        }
+        i += count;
+    }
+    let mut written = 0u32;
+    for (ty, id, class) in variables {
+        // StorageBuffer, or Uniform (a BufferBlock of older SPIR-V); push constants and shared memory have no binding.
+        if class != 12 && class != 2 {
+            continue;
+        }
+        let Some(&b) = binding.get(&id) else {
+            continue;
+        };
+        let block = pointee.get(&ty).copied();
+        let all_members_nw = block.is_some_and(|st| {
+            let n = members.get(&st).copied().unwrap_or(0);
+            n > 0 && member_nw.get(&st).is_some_and(|m| m.len() >= n)
+        });
+        if !non_writable.contains(&id) && !all_members_nw {
+            if b >= 32 {
+                return Err(format!("binding {b} is past the 32 a kernel may have"));
+            }
+            written |= 1 << b;
+        }
+    }
+    Ok(written)
 }
 
 /// The capabilities a SPIR-V module declares (its `OpCapability` instructions).
@@ -440,7 +584,16 @@ fn main() {
     let mut table = String::from("pub(crate) static KERNELS: &[crate::Kernel] = &[\n");
     for (k, path) in variants.iter().zip(&paths) {
         let spirv = std::fs::read(path).unwrap();
-        let needs = match capabilities(&spirv).and_then(|caps| needs_of(&caps)) {
+        let checked = capabilities(&spirv)
+            .and_then(|caps| needs_of(&caps))
+            .and_then(|needs| {
+                let writes = written_bindings(&spirv)?;
+                if writes == 0 {
+                    return Err("it writes no binding".into());
+                }
+                Ok((needs, writes))
+            });
+        let (needs, writes) = match checked {
             Ok(n) => n,
             Err(e) => {
                 println!("cargo::error=candle-vulkan-kernels: {}: {e}", k.name);
@@ -448,10 +601,11 @@ fn main() {
             }
         };
         table.push_str(&format!(
-            "    crate::Kernel {{ name: {:?}, spirv: include_bytes!({:?}), needs: {} }},\n",
+            "    crate::Kernel {{ name: {:?}, spirv: include_bytes!({:?}), needs: {}, writes: {} }},\n",
             k.name,
             path.display().to_string(),
-            needs
+            needs,
+            writes
         ));
     }
     table.push_str("];\n");

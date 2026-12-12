@@ -4,8 +4,14 @@
 // layer_norm takes the variance as mean(x^2) - mean^2). Each invocation sums or takes the maximum of a stride of the
 // row, then the workgroup reduces in shared memory, the shape of ggml-vulkan's soft_max.comp, rms_norm.comp and
 // norm.comp (llama.cpp, MIT; see LICENSE-ggml). Elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind.
+// With SUBGROUP defined, each subgroup reduces with subgroup operations first, and shared memory takes one value a
+// subgroup.
 
 #include "common.glsl"
+#if defined(SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -34,6 +40,36 @@ layout(binding = 3) writeonly buffer D { D_T d[]; };
 #endif
 
 shared float red[BLOCK];
+
+#if defined(SUBGROUP)
+float reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) {
+        red[gl_SubgroupID] = v;
+    }
+    barrier();
+    float r = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) {
+        r += red[i];
+    }
+    barrier();
+    return r;
+}
+
+float reduce_max(float v) {
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0) {
+        red[gl_SubgroupID] = v;
+    }
+    barrier();
+    float r = red[0];
+    for (uint i = 1; i < gl_NumSubgroups; i++) {
+        r = max(r, red[i]);
+    }
+    barrier();
+    return r;
+}
+#else
 
 float reduce_sum(float v) {
     const uint tid = gl_LocalInvocationID.x;
@@ -64,6 +100,8 @@ float reduce_max(float v) {
     barrier();
     return r;
 }
+
+#endif
 
 void main() {
     // The row is the same for the whole workgroup, so the return and the barriers are uniform.

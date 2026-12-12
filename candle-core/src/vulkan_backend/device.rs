@@ -2,9 +2,15 @@
 //! recording and submission, the pipelines and their on-disk cache, and the copies to and from the
 //! host.
 //!
-//! Ops are recorded into one command buffer, with a barrier before each, and submitted at a sync
-//! point: a read to the host, [`DeviceInner::wait_idle`] (`synchronize`), or every [`SUBMIT_EVERY`]
-//! commands. Each submission is a batch with a serial; a buffer dropped while a batch that may use
+//! Ops are recorded into one command buffer and submitted at a sync point: a read to the host,
+//! [`DeviceInner::wait_idle`] (`synchronize`), or every [`SUBMIT_EVERY`] commands (fewer in the first
+//! batches after the device was idle, [`SUBMIT_FIRST`]). A command gets a
+//! barrier before it only where it must wait for one recorded since the last barrier: where it reads
+//! or writes a buffer such a command wrote, or writes one such a command read (a dispatch writes its
+//! last binding and reads the others, as every kernel's bindings are laid out); so independent
+//! dispatches (the three projections of one input) run side by side. The first command of a batch
+//! always gets one, which orders it after the batches submitted before, and copies and fills get one
+//! before and after them. Each submission is a batch with a serial; a buffer dropped while a batch that may use
 //! it is pending goes back to the allocator only once that batch's fence has signaled.
 
 use super::memory::{Allocator, MemKind, Range};
@@ -18,6 +24,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Commands recorded before a batch is submitted without waiting for a sync point.
 const SUBMIT_EVERY: u32 = 128;
+/// The first batch after the device was idle is submitted after this many commands, the next after twice as many,
+/// and so on up to [`SUBMIT_EVERY`], so that the GPU starts on a step's first commands while the host records the
+/// rest.
+const SUBMIT_FIRST: u32 = 16;
 /// Descriptor sets in each descriptor pool.
 const SETS_PER_POOL: u32 = 256;
 /// The most storage buffers a kernel binds.
@@ -32,6 +42,27 @@ const STAGING_CHUNK: u64 = 16 << 20;
 const PIPELINE_CACHE_ENV: &str = "CANDLE_VULKAN_PIPELINE_CACHE";
 /// The least time between two writes of the pipeline cache at sync points.
 const DEFAULT_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The environment variable that turns on the GPU timestamps of [`take_profile`].
+const PROFILE_ENV: &str = "CANDLE_VULKAN_PROFILE";
+/// The timestamps a batch has room for: one before its first command and one after each.
+const PROFILE_QUERIES: u32 = SUBMIT_EVERY + 1;
+
+/// GPU time by command, summed over every device since the last [`take_profile`]: (count, nanoseconds).
+static PROFILE: Mutex<BTreeMap<&'static str, (u64, f64)>> = Mutex::new(BTreeMap::new());
+
+/// The GPU time of each kernel (and of copies and fills) since the last call, where `CANDLE_VULKAN_PROFILE=1` was set
+/// when the device opened and its queue has timestamps: (name, commands, milliseconds), the most time first. A
+/// timestamp is written after each command, so a command's time is from the end of the one before (its barrier
+/// included) to its own end. The entry `(host waits for the GPU)` is the host's time at sync points instead (the reads
+/// to the host and `synchronize`), the count of them and the time waited. Nothing is counted while it is not set.
+pub fn take_profile() -> Vec<(&'static str, u64, f64)> {
+    let mut all: Vec<_> = std::mem::take(&mut *lock(&PROFILE))
+        .into_iter()
+        .map(|(name, (count, ns))| (name, count, ns / 1e6))
+        .collect();
+    all.sort_by(|a, b| b.2.total_cmp(&a.2));
+    all
+}
 
 pub(crate) fn vk_error(what: &str, e: vk::Result) -> Error {
     Error::Vulkan(format!("{what}: {e}"))
@@ -47,6 +78,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Instance {
     _entry: ash::Entry,
     instance: ash::Instance,
+    /// The validation layer's messenger, kept for the instance's life.
+    _messenger: Option<vk::DebugUtilsMessengerEXT>,
     /// The usable physical devices in ordinal order.
     devices: Vec<(vk::PhysicalDevice, VulkanDeviceInfo)>,
 }
@@ -63,6 +96,53 @@ fn type_rank(t: VulkanDeviceType) -> u32 {
     }
 }
 
+/// The errors the validation layer has reported (`CANDLE_VULKAN_VALIDATION`).
+static VALIDATION_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// The errors the validation layer has reported since the process started, where `CANDLE_VULKAN_VALIDATION` turned it
+/// on. Each is also printed to standard error as a warning is; with `CANDLE_VULKAN_VALIDATION=fatal` (as the test runs
+/// set it) the first stops the process (an abort), so that the run fails.
+pub fn validation_errors() -> u64 {
+    VALIDATION_ERRORS.load(Ordering::SeqCst)
+}
+
+/// The validation layer's messages: errors counted and printed, and with `CANDLE_VULKAN_VALIDATION=fatal` fatal;
+/// warnings printed.
+unsafe extern "system" fn validation_message(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    // SAFETY: the layer passes a valid callback data structure, or null, for the call's length.
+    let message = unsafe { data.as_ref() }
+        .and_then(|d| {
+            // SAFETY: p_message, where set, is a NUL-terminated string the layer owns for the call's length.
+            (!d.p_message.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(d.p_message) })
+        })
+        .map(|m| m.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Written to standard error directly, past a test harness's capture of eprintln (an abort would lose it).
+    let say = |what: &str| {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "vulkan validation {what}: {message}"
+        );
+    };
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, Ordering::SeqCst);
+        say("error");
+        if std::env::var_os("CANDLE_VULKAN_VALIDATION").is_some_and(|v| v == "fatal") {
+            // Unwinding out of this callback is not allowed; an abort stops the run where the error is.
+            std::process::abort();
+        }
+    } else {
+        say("warning");
+    }
+    vk::FALSE
+}
+
 fn create_instance() -> std::result::Result<Instance, String> {
     // SAFETY: opens the Vulkan loader library; its initialization has no other preconditions.
     let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("loading Vulkan: {e}"))?;
@@ -71,6 +151,7 @@ fn create_instance() -> std::result::Result<Instance, String> {
         .engine_name(c"candle")
         .api_version(vk::API_VERSION_1_3);
     let mut layers = Vec::new();
+    let mut extensions = Vec::new();
     if std::env::var_os("CANDLE_VULKAN_VALIDATION").is_some_and(|v| v != "0") {
         let validation = c"VK_LAYER_KHRONOS_validation";
         // SAFETY: a plain query of the loader.
@@ -80,6 +161,7 @@ fn create_instance() -> std::result::Result<Instance, String> {
             .any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == validation))
         {
             layers.push(validation.as_ptr());
+            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
         } else {
             tracing::warn!(
                 "vulkan: CANDLE_VULKAN_VALIDATION is set but VK_LAYER_KHRONOS_validation is not \
@@ -89,10 +171,39 @@ fn create_instance() -> std::result::Result<Instance, String> {
     }
     let info = vk::InstanceCreateInfo::default()
         .application_info(&app)
-        .enabled_layer_names(&layers);
-    // SAFETY: the create info and the strings it points to outlive the call.
+        .enabled_layer_names(&layers)
+        .enabled_extension_names(&extensions);
+    // SAFETY: the create info and the strings it points to outlive the call; the debug utils extension is named
+    // only with the validation layer, which provides it.
     let instance = unsafe { entry.create_instance(&info, None) }
         .map_err(|e| format!("creating a Vulkan instance: {e}"))?;
+    let messenger = if extensions.is_empty() {
+        None
+    } else {
+        let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+        let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            )
+            .message_type(
+                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            )
+            .pfn_user_callback(Some(validation_message));
+        // SAFETY: the instance has the debug utils extension (above); the callback is a plain function that lives
+        // as long as the program.
+        match unsafe { loader.create_debug_utils_messenger(&info, None) } {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!(
+                    "vulkan: the validation layer is on but its messages cannot be caught ({e}): they are not \
+                     counted, and CANDLE_VULKAN_VALIDATION=fatal does not stop on them"
+                );
+                None
+            }
+        }
+    };
     // SAFETY: the instance is valid.
     let physical = unsafe { instance.enumerate_physical_devices() }
         .map_err(|e| format!("listing the Vulkan devices: {e}"))?;
@@ -180,6 +291,7 @@ fn create_instance() -> std::result::Result<Instance, String> {
     Ok(Instance {
         _entry: entry,
         instance,
+        _messenger: messenger,
         devices,
     })
 }
@@ -240,6 +352,9 @@ pub(crate) struct Caps {
     /// The most invocations in a workgroup, and in its x dimension.
     pub(crate) max_workgroup_invocations: u32,
     pub(crate) max_workgroup_size_x: u32,
+    /// The most invocations a workgroup of a subgroup kernel may have: the required subgroup size times
+    /// maxComputeWorkgroupSubgroups, where the size is required; else no further limit.
+    pub(crate) max_subgroup_workgroup: u32,
 }
 
 impl Caps {
@@ -289,6 +404,90 @@ struct Batch {
     commands: u32,
     /// Buffers the batch's commands use that nothing else holds (staging), freed when it completes.
     keep: Vec<Buffer>,
+    /// With profiling: the batch's timestamps, and the name of each command after the first timestamp.
+    queries: vk::QueryPool,
+    names: Vec<&'static str>,
+    /// What the commands since the last barrier touched.
+    hazards: Hazards,
+}
+
+/// A buffer's range in its block (its vk::Buffer, from, to), as the hazard checks compare them.
+type Span = (vk::Buffer, u64, u64);
+
+fn span(b: &Buffer) -> Span {
+    (b.vk_buffer(), b.offset(), b.offset() + b.size())
+}
+
+fn overlaps(spans: &[Span], s: Span) -> bool {
+    spans
+        .iter()
+        .any(|&(b, lo, hi)| b == s.0 && lo < s.2 && s.1 < hi)
+}
+
+/// The buffer ranges read and written by the commands recorded since the last barrier, and whether a barrier is owed
+/// before the next command regardless (a new batch, or after a transfer).
+#[derive(Debug)]
+pub(crate) struct Hazards {
+    read: Vec<Span>,
+    written: Vec<Span>,
+    unordered: bool,
+}
+
+impl Hazards {
+    pub(crate) fn new() -> Self {
+        Self {
+            read: Vec::new(),
+            written: Vec::new(),
+            unordered: true,
+        }
+    }
+
+    /// Notes a command that reads `reads` and writes `writes`, and says whether it needs a barrier before it: where
+    /// one is owed, where it reads or writes a range a command since the last barrier wrote, or writes one such a
+    /// command read. A range both read and written by the command itself is no hazard to it.
+    pub(crate) fn order(&mut self, reads: &[Span], writes: &[Span]) -> bool {
+        let hazard = self.unordered
+            || writes
+                .iter()
+                .any(|&w| overlaps(&self.written, w) || overlaps(&self.read, w))
+            || reads.iter().any(|&r| overlaps(&self.written, r));
+        if hazard {
+            self.unordered = false;
+            self.read.clear();
+            self.written.clear();
+        }
+        self.read.extend_from_slice(reads);
+        self.written.extend_from_slice(writes);
+        hazard
+    }
+
+    /// Owes a barrier before the next command.
+    pub(crate) fn owe(&mut self) {
+        self.unordered = true;
+        self.read.clear();
+        self.written.clear();
+    }
+}
+
+/// What a copy is for, which `CANDLE_VULKAN_TRACK_COPIES` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    /// Staging to a tensor.
+    Upload,
+    /// A tensor to staging.
+    Download,
+    /// A tensor to another (`try_clone`).
+    Clone,
+}
+
+impl CopyKind {
+    fn name(self) -> &'static str {
+        match self {
+            CopyKind::Upload => "upload",
+            CopyKind::Download => "download",
+            CopyKind::Clone => "clone",
+        }
+    }
 }
 
 struct Exec {
@@ -296,6 +495,9 @@ struct Exec {
     spare_cmds: Vec<vk::CommandBuffer>,
     spare_fences: Vec<vk::Fence>,
     spare_pools: Vec<vk::DescriptorPool>,
+    spare_queries: Vec<vk::QueryPool>,
+    /// The batches submitted since the host last waited for the device to finish ([`SUBMIT_FIRST`]).
+    batches_since_idle: u32,
     current: Option<Batch>,
     in_flight: VecDeque<Batch>,
 }
@@ -381,6 +583,12 @@ pub(crate) struct DeviceInner {
     /// work was pending, so the results of ops already returned are not there. Like CUDA's sticky
     /// errors, every later op fails with it.
     lost: OnceLock<String>,
+    /// With profiling (`CANDLE_VULKAN_PROFILE`, on a queue with timestamps): nanoseconds a timestamp tick.
+    profile_period: Option<f64>,
+    /// The copies ordered by their hazards rather than by barriers either side (`CANDLE_VULKAN_TRACK_COPIES`).
+    track_copies: Vec<CopyKind>,
+    /// The barriers recorded, for the tests.
+    barriers: AtomicU64,
     /// Test-only: the next submission fails as if the driver had refused it.
     #[cfg(test)]
     fail_next_submit: AtomicBool,
@@ -655,6 +863,9 @@ impl DeviceInner {
             max_shared: limits.max_compute_shared_memory_size,
             max_workgroup_invocations: limits.max_compute_work_group_invocations,
             max_workgroup_size_x: limits.max_compute_work_group_size[0],
+            max_subgroup_workgroup: required_subgroup_size.map_or(u32::MAX, |size| {
+                size.saturating_mul(p13.max_compute_workgroup_subgroups)
+            }),
         };
         tracing::debug!("vulkan: {}: {caps:?}", info.name);
 
@@ -665,6 +876,11 @@ impl DeviceInner {
             .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
             .ok_or_else(|| Error::Vulkan(format!("{}: no compute queue", info.name)))?
             as u32;
+        let profile_period = (std::env::var_os(PROFILE_ENV)
+            .is_some_and(|v| !v.is_empty() && v != "0")
+            && families[family as usize].timestamp_valid_bits > 0
+            && limits.timestamp_period > 0.0)
+            .then_some(limits.timestamp_period as f64);
 
         // What we turn on: every feature a kernel's capabilities can need, where the device has it.
         let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -860,6 +1076,8 @@ impl DeviceInner {
                 spare_cmds: Vec::new(),
                 spare_fences: Vec::new(),
                 spare_pools: Vec::new(),
+                spare_queries: Vec::new(),
+                batches_since_idle: 0,
                 current: None,
                 in_flight: VecDeque::new(),
             }),
@@ -881,6 +1099,19 @@ impl DeviceInner {
             cache_header,
             rng: Mutex::new((seed, rand::rngs::StdRng::seed_from_u64(seed))),
             lost: OnceLock::new(),
+            profile_period,
+            track_copies: std::env::var("CANDLE_VULKAN_TRACK_COPIES")
+                .unwrap_or_default()
+                .split(',')
+                .flat_map(|k| match k.trim() {
+                    "upload" => vec![CopyKind::Upload],
+                    "download" => vec![CopyKind::Download],
+                    "clone" => vec![CopyKind::Clone],
+                    "all" => vec![CopyKind::Upload, CopyKind::Download, CopyKind::Clone],
+                    _ => vec![],
+                })
+                .collect(),
+            barriers: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_submit: AtomicBool::new(false),
         })
@@ -1007,6 +1238,32 @@ impl DeviceInner {
         // retired).
         unsafe { self.device.begin_command_buffer(cmd, &begin) }
             .map_err(|e| vk_error("beginning a command buffer", e))?;
+        let mut queries = vk::QueryPool::null();
+        if self.profile_period.is_some() {
+            queries = match exec.spare_queries.pop() {
+                Some(q) => q,
+                None => {
+                    let info = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(PROFILE_QUERIES);
+                    // SAFETY: a valid device and create info.
+                    unsafe { self.device.create_query_pool(&info, None) }
+                        .map_err(|e| vk_error("creating a query pool", e))?
+                }
+            };
+            // SAFETY: cmd is recording under the exec lock; the pool has PROFILE_QUERIES queries and no pending
+            // command uses it (it is new, or its batch was retired).
+            unsafe {
+                self.device
+                    .cmd_reset_query_pool(cmd, queries, 0, PROFILE_QUERIES);
+                self.device.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    0,
+                );
+            }
+        }
         exec.current = Some(Batch {
             serial: self.recording.load(Ordering::SeqCst),
             cmd,
@@ -1015,12 +1272,99 @@ impl DeviceInner {
             sets_left: 0,
             commands: 0,
             keep: Vec::new(),
+            queries,
+            names: Vec::new(),
+            hazards: Hazards::new(),
         });
         Ok(())
     }
 
+    /// Records a barrier before a command that reads `reads` and writes `writes` where it must wait for a command
+    /// recorded since the last one (see the module's docs).
+    fn order(&self, exec: &mut Exec, reads: &[Span], writes: &[Span]) {
+        let batch = exec.current.as_mut().expect("a batch is recording");
+        if batch.hazards.order(reads, writes) {
+            self.barrier(batch.cmd);
+        }
+    }
+
+    /// Orders a copy or fill after every command before it, and every command after it after it: transfers are
+    /// not run beside other commands. (With copies run beside each other and beside dispatches, products came out
+    /// wrong under the validation layer's synchronization checks with several threads recording, though it reported
+    /// no hazard; transfers are few, so they are kept in order. `CANDLE_VULKAN_TRACK_COPIES`, a list of `upload`,
+    /// `download` and `clone` or `all`, orders those copies by their hazards instead, to look into it.)
+    fn order_transfer(&self, exec: &mut Exec) {
+        let batch = exec.current.as_mut().expect("a batch is recording");
+        self.barrier(batch.cmd);
+        batch.hazards.owe();
+    }
+
+    /// The barriers recorded so far.
+    #[cfg(test)]
+    pub(crate) fn barrier_count(&self) -> u64 {
+        self.barriers.load(Ordering::Relaxed)
+    }
+
+    /// Whether copies of this kind are ordered by their hazards (`CANDLE_VULKAN_TRACK_COPIES`).
+    fn tracks(&self, kind: CopyKind) -> bool {
+        self.track_copies.contains(&kind)
+    }
+
+    /// With profiling, the timestamp after a command just recorded, named.
+    fn stamp(&self, exec: &mut Exec, name: &'static str) {
+        if self.profile_period.is_none() {
+            return;
+        }
+        let batch = exec.current.as_mut().expect("a batch is recording");
+        let query = batch.names.len() as u32 + 1;
+        if query >= PROFILE_QUERIES {
+            return;
+        }
+        // SAFETY: cmd is recording under the exec lock, and the query is in the pool and was reset at its start.
+        unsafe {
+            self.device.cmd_write_timestamp(
+                batch.cmd,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                batch.queries,
+                query,
+            )
+        };
+        batch.names.push(name);
+    }
+
+    /// With profiling, the times of a completed batch's commands added to [`PROFILE`].
+    fn collect_profile(&self, batch: &Batch) {
+        let Some(period) = self.profile_period else {
+            return;
+        };
+        let n = batch.names.len();
+        if n == 0 {
+            return;
+        }
+        let mut stamps = vec![0u64; n + 1];
+        // SAFETY: the batch has completed, so its n + 1 timestamps are written; the pool is not in use.
+        let read = unsafe {
+            self.device.get_query_pool_results(
+                batch.queries,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let mut all = lock(&PROFILE);
+        for (i, name) in batch.names.iter().enumerate() {
+            let e = all.entry(name).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += stamps[i + 1].saturating_sub(stamps[i]) as f64 * period;
+        }
+    }
+
     /// Orders the next command after every earlier one (in this batch and in earlier submissions).
     fn barrier(&self, cmd: vk::CommandBuffer) {
+        self.barriers.fetch_add(1, Ordering::Relaxed);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(
@@ -1049,7 +1393,9 @@ impl DeviceInner {
         self.nonempty.store(true, Ordering::SeqCst);
         let batch = exec.current.as_mut().expect("a batch is recording");
         batch.commands += 1;
-        if batch.commands >= SUBMIT_EVERY {
+        let limit = (SUBMIT_FIRST << exec.batches_since_idle.min(3)).min(SUBMIT_EVERY);
+        if batch.commands >= limit {
+            exec.batches_since_idle += 1;
             self.submit(exec)?;
         }
         Ok(())
@@ -1143,6 +1489,16 @@ impl DeviceInner {
         for (i, v) in push.iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
+        // What the kernel writes and reads, from the NonWritable decorations of its bindings.
+        let (mut reads, mut written) = (Vec::with_capacity(n), Vec::with_capacity(1));
+        for (i, b) in buffers.iter().enumerate() {
+            if kernel.writes & (1 << i) != 0 {
+                written.push(span(b));
+            } else {
+                reads.push(span(b));
+            }
+        }
+        self.order(&mut exec, &reads, &written);
         let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
         let layout = self.pipeline_layouts[n];
         // SAFETY: the set is fresh and not yet bound; the buffers are live and stay so until the
@@ -1150,7 +1506,6 @@ impl DeviceInner {
         // push block fits the layout's range.
         unsafe {
             self.device.update_descriptor_sets(&writes, &[]);
-            self.barrier(cmd);
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -1171,12 +1526,14 @@ impl DeviceInner {
             self.device
                 .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
         }
+        self.stamp(&mut exec, kernel.name);
         self.recorded(&mut exec)
     }
 
     /// Records a copy of `size` bytes between buffers.
     pub(crate) fn copy(
         &self,
+        kind: CopyKind,
         src: &Buffer,
         src_offset: u64,
         dst: &Buffer,
@@ -1189,6 +1546,12 @@ impl DeviceInner {
         self.check_lost()?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
+        let tracked = self.tracks(kind);
+        if tracked {
+            self.order(&mut exec, &[span(src)], &[span(dst)]);
+        } else {
+            self.order_transfer(&mut exec);
+        }
         let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
         let region = vk::BufferCopy {
             src_offset: src.offset() + src_offset,
@@ -1198,10 +1561,10 @@ impl DeviceInner {
         // SAFETY: both ranges lie in their buffers, which outlive the batch; cmd is recording under
         // the exec lock.
         unsafe {
-            self.barrier(cmd);
             self.device
                 .cmd_copy_buffer(cmd, src.vk_buffer(), dst.vk_buffer(), &[region]);
         }
+        self.stamp(&mut exec, kind.name());
         self.recorded(&mut exec)
     }
 
@@ -1210,14 +1573,15 @@ impl DeviceInner {
         self.check_lost()?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
+        self.order_transfer(&mut exec);
         let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
         // SAFETY: ranges are 256-byte aligned and sized, as vkCmdFillBuffer needs; cmd is recording
         // under the lock.
         unsafe {
-            self.barrier(cmd);
             self.device
                 .cmd_fill_buffer(cmd, dst.vk_buffer(), dst.offset(), dst.size(), 0);
         }
+        self.stamp(&mut exec, "zero");
         self.recorded(&mut exec)
     }
 
@@ -1342,6 +1706,9 @@ impl DeviceInner {
             Ok(()) => {
                 exec.spare_cmds.push(batch.cmd);
                 exec.spare_pools.extend(batch.pools);
+                if batch.queries != vk::QueryPool::null() {
+                    exec.spare_queries.push(batch.queries);
+                }
             }
             Err(e) => tracing::warn!("vulkan: resetting a batch that failed to submit: {e}"),
         }
@@ -1381,6 +1748,10 @@ impl DeviceInner {
                 }
             }
             let batch = exec.in_flight.pop_front().expect("checked above");
+            self.collect_profile(&batch);
+            if batch.queries != vk::QueryPool::null() {
+                exec.spare_queries.push(batch.queries);
+            }
             // SAFETY: the batch has completed: its command buffer, fence and descriptor pools are
             // idle.
             unsafe {
@@ -1413,9 +1784,18 @@ impl DeviceInner {
     pub(crate) fn wait_idle(&self) -> Result<()> {
         self.check_lost()?;
         {
+            let started = self.profile_period.map(|_| std::time::Instant::now());
             let mut exec = lock(&self.exec);
             self.submit(&mut exec)?;
             self.retire_done(&mut exec, true)?;
+            exec.batches_since_idle = 0;
+            if let Some(started) = started {
+                // The host's wait, counted beside the GPU's commands.
+                let mut all = lock(&PROFILE);
+                let e = all.entry("(host waits for the GPU)").or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += started.elapsed().as_nanos() as f64;
+            }
         }
         self.save_pipeline_cache_if_due();
         Ok(())
@@ -1453,7 +1833,7 @@ impl DeviceInner {
             // SAFETY: the staging buffer is fresh, mapped and owned here.
             unsafe { staging.range().mapped_slice_mut(0, len as usize) }
                 .copy_from_slice(&data[done as usize..(done + len) as usize]);
-            self.copy(&staging, 0, dst, offset + done, len)?;
+            self.copy(CopyKind::Upload, &staging, 0, dst, offset + done, len)?;
             {
                 let mut exec = lock(&self.exec);
                 if exec.current.is_some() {
@@ -1495,7 +1875,14 @@ impl DeviceInner {
         while done < len {
             let n = (len - done).min(STAGING_CHUNK as usize);
             let staging = self.alloc(MemKind::Staging, n as u64)?;
-            self.copy(src, offset + done as u64, &staging, 0, n as u64)?;
+            self.copy(
+                CopyKind::Download,
+                src,
+                offset + done as u64,
+                &staging,
+                0,
+                n as u64,
+            )?;
             self.wait_idle()?;
             // SAFETY: the copy has completed and its writes are visible to the host.
             out[done..done + n].copy_from_slice(unsafe { staging.range().mapped_slice(0, n) });

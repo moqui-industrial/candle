@@ -95,7 +95,7 @@ impl Device {
             }
             Device::Vulkan(device) => Ok(QStorage::Vulkan(vulkan::QVulkanStorage::zeros(
                 device, elem_count, dtype,
-            ))),
+            )?)),
         }
     }
 }
@@ -150,10 +150,9 @@ impl QStorage {
                 GgmlDType::IQ4XS => cuda::load_quantized(d, as_t_slice::<BlockIQ4xs>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
-            Device::Vulkan(d) => Ok(Self::Vulkan(vulkan::QVulkanStorage::new(
-                d,
-                dtype.from_data(Cow::Borrowed(data)),
-            ))),
+            Device::Vulkan(d) => Ok(Self::Vulkan(vulkan::QVulkanStorage::from_data(
+                d, dtype, data,
+            )?)),
         }
     }
 
@@ -267,12 +266,13 @@ impl QStorage {
         Ok(())
     }
 
-    fn dequantize(&self, elem_count: usize) -> Result<Storage> {
+    /// The values as f32; `cols` is the last dim (the rows a Vulkan kernel walks).
+    fn dequantize(&self, elem_count: usize, cols: usize) -> Result<Storage> {
         match self {
             QStorage::Cpu(storage) => Ok(Storage::Cpu(storage.dequantize(elem_count)?)),
             QStorage::Metal(storage) => Ok(Storage::Metal(storage.dequantize(elem_count)?)),
             QStorage::Cuda(storage) => Ok(Storage::Cuda(storage.dequantize(elem_count)?)),
-            QStorage::Vulkan(storage) => Ok(Storage::Vulkan(storage.dequantize(elem_count)?)),
+            QStorage::Vulkan(storage) => Ok(Storage::Vulkan(storage.dequantize(elem_count, cols)?)),
         }
     }
 
@@ -286,7 +286,7 @@ impl QStorage {
             }
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
-            QStorage::Vulkan(storage) => Ok(Cow::from(storage.data())),
+            QStorage::Vulkan(storage) => storage.data(),
         }
     }
 
@@ -876,7 +876,8 @@ impl QTensor {
     }
 
     pub fn dequantize(&self, device: &Device) -> Result<Tensor> {
-        let storage = self.storage.dequantize(self.shape.elem_count())?;
+        let cols = self.shape.dims().last().copied().unwrap_or(1);
+        let storage = self.storage.dequantize(self.shape.elem_count(), cols)?;
         let none = crate::op::BackpropOp::none();
         crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
     }
@@ -931,10 +932,12 @@ impl QTensor {
                 }
                 _ => unreachable!("ids were moved to the QTensor device"),
             },
-            QStorage::Vulkan(storage) => {
-                let ids = ids.to_vec1::<u32>()?;
-                Storage::Vulkan(storage.embedding(&ids, rows, hidden)?)
-            }
+            QStorage::Vulkan(storage) => match &*ids.storage() {
+                Storage::Vulkan(ids_storage) => {
+                    Storage::Vulkan(storage.embedding(ids_storage, ids.layout(), rows, hidden)?)
+                }
+                _ => unreachable!("ids were moved to the QTensor device"),
+            },
         };
         let none = crate::op::BackpropOp::none();
         Ok(crate::tensor::from_storage(storage, out_shape, none, false))
@@ -1245,6 +1248,28 @@ impl QTensor {
             }
         };
         let (x, ids) = (&own(x)?, &own(ids)?);
+        if let QStorage::Vulkan(s) = &self.storage {
+            let ids_u32 = ids.to_dtype(crate::DType::U32)?.contiguous()?;
+            let (x_guard, ids_guard) = (x.storage(), ids_u32.storage());
+            if let (Storage::Vulkan(x_storage), Storage::Vulkan(ids_storage)) =
+                (&*x_guard, &*ids_guard)
+            {
+                if let Some((storage, out_shape)) = s.indexed_moe_forward(
+                    self.shape(),
+                    x_storage,
+                    x.layout(),
+                    ids_storage,
+                    ids_u32.layout(),
+                )? {
+                    return Ok(crate::tensor::from_storage(
+                        Storage::Vulkan(storage),
+                        out_shape,
+                        crate::op::BackpropOp::none(),
+                        false,
+                    ));
+                }
+            }
+        }
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {
                 (Storage::Cuda(x_storage), Storage::Cuda(ids_storage)) => {
@@ -1265,11 +1290,13 @@ impl QTensor {
                 _ => crate::bail!("indexed_moe_forward: CUDA weights need CUDA inputs"),
             },
             QStorage::Cpu(_) | QStorage::Vulkan(_) => {
+                let host;
                 let s = match &self.storage {
                     QStorage::Cpu(s) => s.as_ref(),
                     QStorage::Vulkan(s) => {
                         crate::vulkan_shared::note_fallback("indexed_moe_forward");
-                        s.host()
+                        host = s.host()?;
+                        &*host
                     }
                     _ => unreachable!("matched above"),
                 };
@@ -1727,10 +1754,14 @@ impl crate::CustomOp1 for QTensor {
         }
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
-        // On a Vulkan device the blocks are still on the host (the Vulkan fallback runs this).
+        // On a Vulkan device, the Vulkan fallback runs this on the blocks read to the host.
+        let host;
         let self_storage: &dyn QuantizedType = match &self.storage {
             QStorage::Cpu(storage) => storage.as_ref(),
-            QStorage::Vulkan(storage) => storage.host(),
+            QStorage::Vulkan(storage) => {
+                host = storage.host()?;
+                &*host
+            }
             QStorage::Metal(_) | QStorage::Cuda(_) => crate::bail!("Invalid storage"),
         };
         match storage.dtype() {
@@ -1815,6 +1846,23 @@ impl crate::CustomOp1 for QTensor {
             _ => unreachable!("Cannot call cuda matmul on non cuda QTensor"),
         };
         self_storage.fwd(&self.shape, storage, layout)
+    }
+
+    fn vulkan_fwd(
+        &self,
+        storage: &crate::VulkanStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::VulkanStorage, Shape)> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        if let QStorage::Vulkan(q) = &self.storage {
+            if let Some(done) = q.fwd(&self.shape, storage, layout)? {
+                return Ok(done);
+            }
+        }
+        crate::vulkan_shared::note_fallback(self.name());
+        let cpu = storage.to_cpu_storage()?;
+        let (out, shape) = self.cpu_fwd(&cpu, layout)?;
+        Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 }
 

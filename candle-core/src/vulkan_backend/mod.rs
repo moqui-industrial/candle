@@ -39,6 +39,17 @@
 //! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
 //! debug level when it opens.
 //!
+//! # Quantized tensors
+//!
+//! A quantized tensor of a type with kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL and
+//! IQ4_XS) keeps its GGML blocks in device memory (`quant.rs`, with the shaders ported from
+//! ggml-vulkan). A product of up to eight rows (a decode step) runs on ggml's matrix-vector kernels,
+//! more rows (a prompt) on a tiled kernel that dequantizes the weight's tiles into shared memory as
+//! it loads them, with cooperative matrices of f16 where the device has them (the input rows are
+//! rounded to f16 there); dequantization, embedding lookups and the experts' products
+//! (`indexed_moe_forward`) run there too. Other types (Q8_1, Q8_K) keep their blocks on the host,
+//! their ops counted as fallbacks.
+//!
 //! # Errors
 //!
 //! An op's commands run after it returns, when their batch is submitted. If a submission fails (or
@@ -75,17 +86,26 @@
 //! # Validation
 //!
 //! `CANDLE_VULKAN_VALIDATION=1` turns on the Khronos validation layer where it is installed; its
-//! reports go to standard output. Without root, unpack it from the distribution's package:
+//! messages go to standard error (written past a test harness's capture), and its errors are
+//! counted ([`validation_errors`]). With `CANDLE_VULKAN_VALIDATION=fatal`, as test runs should set
+//! it, the first error stops the process (an abort), so that the run fails. Without root, unpack
+//! the layer from the distribution's package:
 //!
 //! ```text
 //! apt-get download vulkan-validationlayers && dpkg -x vulkan-validationlayers_*.deb vvl
 //! export VK_LAYER_PATH=$PWD/vvl/usr/share/vulkan/explicit_layer.d
 //! export LD_LIBRARY_PATH=$PWD/vvl/usr/lib/x86_64-linux-gnu
-//! CANDLE_VULKAN_VALIDATION=1 VK_LAYER_VALIDATE_SYNC=1 cargo test -p candle-core --features vulkan --tests
+//! CANDLE_VULKAN_VALIDATION=fatal VK_LAYER_VALIDATE_SYNC=1 cargo test -p candle-core -p candle-nn --features vulkan --tests
 //! ```
 //!
 //! (`VK_LAYER_VALIDATE_SYNC=1` adds the synchronization checks.) The suite reports nothing on the
 //! RTX 5070 Ti, the RADV iGPU of a Ryzen 9900X, or lavapipe.
+//!
+//! # Profiling
+//!
+//! With `CANDLE_VULKAN_PROFILE=1` set when a device opens, a GPU timestamp is written after each
+//! command, and [`take_profile`] gives the GPU time by kernel since its last call, and the host's
+//! waits for the GPU at sync points. The timestamps cost a little time of their own.
 //!
 //! `CANDLE_VULKAN_DEVICE=n` picks the device the tests run on, and
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
@@ -94,6 +114,9 @@ mod device;
 mod matmul;
 mod memory;
 mod nn;
+mod quant;
+
+pub(crate) use quant::supports as quant_supports;
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
@@ -106,7 +129,9 @@ pub use crate::vulkan_shared::{
     fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
     VulkanDeviceType,
 };
-pub use device::{list_devices, save_pipeline_caches, set_pipeline_cache_path};
+pub use device::{
+    list_devices, save_pipeline_caches, set_pipeline_cache_path, take_profile, validation_errors,
+};
 pub use nn::RopeKind;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
@@ -489,7 +514,7 @@ impl VulkanStorage {
         &self.device.inner
     }
 
-    fn byte_len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.count * unit_size(self.dtype)
     }
 
@@ -776,7 +801,9 @@ impl VulkanStorage {
                     _ => 2,
                 };
                 let sg = format!("reduce_sg_{a}");
-                if !per_thread && self.inner().kernel(&sg).is_some() {
+                // The subgroup form's workgroup of 256 within the device's subgroup workgroup limit.
+                let fits = self.inner().caps.max_subgroup_workgroup >= WG_SIZE as u32;
+                if !per_thread && fits && self.inner().kernel(&sg).is_some() {
                     (sg, code)
                 } else {
                     (format!("reduce_{a}"), code)
@@ -944,8 +971,14 @@ impl BackendStorage for VulkanStorage {
 
     fn try_clone(&self, _: &Layout) -> Result<Self> {
         let out = self.device.alloc_storage(self.count, self.dtype)?;
-        self.inner()
-            .copy(&self.buffer, 0, &out.buffer, 0, self.byte_len() as u64)?;
+        self.inner().copy(
+            device::CopyKind::Clone,
+            &self.buffer,
+            0,
+            &out.buffer,
+            0,
+            self.byte_len() as u64,
+        )?;
         Ok(out)
     }
 
@@ -1437,6 +1470,76 @@ mod tests {
         assert!(Tensor::zeros(4, DType::F32, &device).is_err());
         assert!(Tensor::new(&[1f32, 2.], &device).is_err());
         assert!(device.synchronize().is_err());
+        Ok(())
+    }
+
+    /// The hazard rules: a barrier before a command that reads what one since the last barrier wrote (RAW), writes
+    /// what one read (WAR) or wrote (WAW), including a part of one range overlapping another of the same block; none
+    /// between commands of disjoint ranges, or for a range a command both reads and writes itself.
+    #[test]
+    fn hazards_order_what_must_wait() {
+        use ash::vk::Handle;
+        let block = ash::vk::Buffer::from_raw(1);
+        let other = ash::vk::Buffer::from_raw(2);
+        let (a, b, c, d) = (
+            (block, 0, 256),
+            (block, 256, 512),
+            (block, 512, 768),
+            (other, 0, 256),
+        );
+        let mut h = device::Hazards::new();
+        // The first command of a batch always waits.
+        assert!(h.order(&[a], &[b]));
+        // Independent: reads a (read before), writes c (untouched).
+        assert!(!h.order(&[a], &[c]));
+        // Read after write.
+        assert!(h.order(&[b], &[d]));
+        // Write after read: b was read since the barrier.
+        assert!(h.order(&[d], &[b]));
+        // Write after write.
+        assert!(h.order(&[], &[b]));
+        // A range overlapping b in part, in the same block; then one in another block at the same offsets.
+        assert!(h.order(&[], &[(block, 300, 400)]));
+        assert!(!h.order(&[], &[(other, 300, 400)]));
+        // A buffer bound twice, read and written by one command: no hazard against itself.
+        assert!(!h.order(
+            &[(block, 1024, 1280), (block, 1024, 1280)],
+            &[(block, 1024, 1280)]
+        ));
+        // Owed after a transfer: the next command waits whatever it touches.
+        h.owe();
+        assert!(h.order(&[(block, 4096, 4352)], &[(block, 8192, 8448)]));
+    }
+
+    /// The barriers recorded on a device: none between dispatches of one input to separate outputs, one before a
+    /// dispatch that reads what another wrote.
+    #[test]
+    fn independent_dispatches_share_a_barrier() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+        });
+        let x = Tensor::arange(0f32, 64., &device)?;
+        device.synchronize()?;
+        let start = inner.barrier_count();
+        // Three reads of x to three outputs: one barrier, the batch's first.
+        let (p, q, r) = (x.exp()?, x.sin()?, x.cos()?);
+        assert_eq!(inner.barrier_count() - start, 1);
+        // A read of p's output waits for it.
+        let s = (&p + &q)?;
+        assert_eq!(inner.barrier_count() - start, 2);
+        // An in-place write of r, which nothing read since the barrier: no wait. Of p, which s read: a wait.
+        r.const_set(1f32.into())?;
+        assert_eq!(inner.barrier_count() - start, 2);
+        p.const_set(2f32.into())?;
+        assert_eq!(inner.barrier_count() - start, 3);
+        // The device's exp and sin, within a few ulps of the CPU's.
+        assert!((s.to_vec1::<f32>()?[1] - (1f32.exp() + 1f32.sin())).abs() < 1e-5);
+        assert_eq!(r.to_vec1::<f32>()?[0], 1.0);
         Ok(())
     }
 }

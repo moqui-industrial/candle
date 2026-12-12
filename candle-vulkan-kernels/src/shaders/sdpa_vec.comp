@@ -1,0 +1,165 @@
+#version 450
+// Attention of a few queries over a key/value cache (a decode step): softmax(q k^T * scale) v, in f32, every query
+// seeing every key, with grouped-query heads. Split along the keys, as flash decoding is (and ggml-vulkan's
+// flash_attn split_k, llama.cpp, MIT; see LICENSE-ggml): with SPLIT (pass one), a workgroup takes one chunk of CH keys
+// for one key/value head and all G query rows of its group, and writes their partial output, maximum and sum; with
+// REDUCE (pass two), a workgroup combines a key/value head's chunks.
+//
+// q is contiguous (b, hkv, G, D); k and v are views (b, hkv, skv, D or DV), their last dim contiguous; the output is
+// contiguous (b, hkv, G, DV). Every width, offset and stride is a multiple of 4: the values move as vec4. The partials
+// are, for each (b, kv head, chunk), G rows of DV values, then G maxima and G sums. The shared memory is sized by the
+// specialization constants, which the host keeps within the device's limit.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define WG 128
+
+layout(constant_id = 0) const uint CH = 32; // keys to a chunk
+layout(constant_id = 1) const uint G = 4; // query rows to a key/value head
+layout(constant_id = 2) const uint D4 = 32; // the key width in vec4s
+layout(constant_id = 3) const uint DV4 = 32; // the value width in vec4s
+layout(constant_id = 4) const uint SKV = 32 * 33; // vec4s of a chunk: CH * (max(D4, DV4) + 1)
+
+layout(push_constant) uniform Params {
+    uint D;
+    uint DV;
+    uint skv;
+    uint hkv;
+    uint chunks;
+    float scale;
+    uint q_off;
+    uint k_off;
+    uint k_bs0;
+    uint k_bs1;
+    uint k_ts;
+    uint v_off;
+    uint v_bs0;
+    uint v_bs1;
+    uint v_ts;
+    uint heads; // b * hkv, for the reduction's grid
+} p;
+
+#if defined(SPLIT)
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { vec4 k[]; };
+layout(binding = 2) readonly buffer V { vec4 v[]; };
+layout(binding = 3) writeonly buffer P { float part[]; };
+
+shared vec4 sq_[G * D4];
+// A chunk of keys (each row padded by one vec4, so that the invocations of one row's keys read different banks), then
+// of values.
+shared vec4 skv_[SKV];
+shared float ss[G * CH];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint chunk = gl_WorkGroupID.x;
+    const uint kv = gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint head = b * p.hkv + kv;
+    const uint t0 = chunk * CH;
+    const uint n = min(CH, p.skv - t0);
+    const uint d4 = D4;
+    const uint dv4 = DV4;
+
+    [[unroll]] for (uint i = 0; i < (G * D4 + WG - 1) / WG; i++) {
+        const uint e = i * WG + tid;
+        if (e < G * d4) {
+            sq_[e] = q[(p.q_off + head * G * p.D) / 4 + e] * p.scale;
+        }
+    }
+    const uint kb = (p.k_off + b * p.k_bs0 + kv * p.k_bs1) / 4;
+    [[unroll]] for (uint i = 0; i < (SKV + WG - 1) / WG; i++) {
+        const uint e = i * WG + tid;
+        if (e < n * d4) {
+            const uint t = e / d4;
+            const uint c = e - t * d4;
+            skv_[t * (d4 + 1) + c] = k[kb + (t0 + t) * (p.k_ts / 4) + c];
+        }
+    }
+    barrier();
+    // The scores, one (row, key) pair to an invocation at a time.
+    for (uint e = tid; e < G * CH; e += WG) {
+        const uint g = e / CH;
+        const uint t = e - g * CH;
+        float s = uintBitsToFloat(0xff800000u);
+        if (t < n) {
+            vec4 acc = vec4(0.0);
+            for (uint c = 0; c < d4; c++) {
+                acc = fma(sq_[g * d4 + c], skv_[t * (d4 + 1) + c], acc);
+            }
+            s = acc.x + acc.y + acc.z + acc.w;
+        }
+        ss[e] = s;
+    }
+    barrier();
+    // Each row's maximum and the exponentials, a row to an invocation, while the others load the values.
+    const uint pb = (head * p.chunks + chunk) * G * (p.DV + 2);
+    if (tid < G) {
+        float m = uintBitsToFloat(0xff800000u);
+        for (uint t = 0; t < n; t++) {
+            m = max(m, ss[tid * CH + t]);
+        }
+        float l = 0.0;
+        for (uint t = 0; t < n; t++) {
+            const float e = exp(ss[tid * CH + t] - m);
+            ss[tid * CH + t] = e;
+            l += e;
+        }
+        part[pb + G * p.DV + tid] = m;
+        part[pb + G * p.DV + G + tid] = l;
+    }
+    const uint vb = (p.v_off + b * p.v_bs0 + kv * p.v_bs1) / 4;
+    [[unroll]] for (uint i = 0; i < (SKV + WG - 1) / WG; i++) {
+        const uint e = i * WG + tid;
+        if (e < n * dv4) {
+            const uint t = e / dv4;
+            skv_[e] = v[vb + (t0 + t) * (p.v_ts / 4) + e - t * dv4];
+        }
+    }
+    barrier();
+    for (uint e = tid; e < G * dv4; e += WG) {
+        const uint g = e / dv4;
+        const uint j = e - g * dv4;
+        vec4 o = vec4(0.0);
+        for (uint t = 0; t < n; t++) {
+            o = fma(vec4(ss[g * CH + t]), skv_[t * dv4 + j], o);
+        }
+        part[pb + 4 * e] = o.x;
+        part[pb + 4 * e + 1] = o.y;
+        part[pb + 4 * e + 2] = o.z;
+        part[pb + 4 * e + 3] = o.w;
+    }
+}
+#else
+layout(binding = 0) readonly buffer P { float part[]; };
+layout(binding = 1) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    // The grid is rounded up to whole rows of workgroups.
+    if (head >= p.heads) {
+        return;
+    }
+    const uint stride = G * (p.DV + 2);
+    const uint base = head * p.chunks * stride;
+    for (uint e = tid; e < G * p.DV; e += WG) {
+        const uint g = e / p.DV;
+        float m = uintBitsToFloat(0xff800000u);
+        for (uint c = 0; c < p.chunks; c++) {
+            m = max(m, part[base + c * stride + G * p.DV + g]);
+        }
+        float l = 0.0;
+        float acc = 0.0;
+        for (uint c = 0; c < p.chunks; c++) {
+            const float f = exp(part[base + c * stride + G * p.DV + g] - m);
+            l = fma(part[base + c * stride + G * p.DV + G + g], f, l);
+            acc = fma(part[base + c * stride + e], f, acc);
+        }
+        o[head * G * p.DV + e] = acc / l;
+    }
+}
+#endif

@@ -49,6 +49,9 @@ pub struct Kernel {
     /// The device features it needs, as `NEEDS_*` bits, read at build time from the capabilities
     /// its SPIR-V declares.
     pub needs: u32,
+    /// The bindings it may write, as bits (binding `i` is bit `i`): the storage buffers its SPIR-V does not declare
+    /// NonWritable (`readonly`), read at build time. Every other binding it only reads.
+    pub writes: u32,
 }
 
 mod generated {
@@ -79,19 +82,49 @@ mod tests {
             let magic = u32::from_le_bytes(k.spirv[..4].try_into().unwrap());
             assert_eq!(magic, 0x0723_0203, "{}", k.name);
         }
-        // No kernel computes in 8- or 16-bit integers or in f64: 8- and 16-bit values are only
-        // stored, which the storage features cover, and f64 runs on the CPU. Only the cooperative
-        // matrix kernels compute in f16 (the f16 one's matrices are f16; glslang declares Float16
-        // for the bf16 one as well).
+        // No kernel computes in f64, which runs on the CPU. Only the quantized kernels (ggml's,
+        // which unpack blocks in 8- and 16-bit integers) compute in 8- or 16-bit integers; the rest
+        // only store such values, which the storage features cover. Only the cooperative matrix
+        // kernels compute in f16 (the f16 one's matrices are f16; glslang declares Float16 for the
+        // bf16 one as well).
         let narrow = super::NEEDS_INT8 | super::NEEDS_INT16;
         for k in super::all() {
-            assert_eq!(k.needs & (narrow | super::NEEDS_FLOAT64), 0, "{}", k.name);
-            let f16 = k.name.starts_with("matmul_cm_");
+            assert_eq!(k.needs & super::NEEDS_FLOAT64, 0, "{}", k.name);
+            let quantized = k.name.starts_with('q');
+            if !quantized {
+                assert_eq!(k.needs & narrow, 0, "{}", k.name);
+            }
+            let f16 = k.name.starts_with("matmul_cm_") || k.name.starts_with("qmm_cm_");
             assert_eq!(k.needs & super::NEEDS_FLOAT16 != 0, f16, "{}", k.name);
         }
+        // Every quantized type has each of its forms.
+        for t in ["q4_0", "q8_0", "q4_k", "q6_k", "iq4_nl", "iq4_xs"] {
+            for form in [
+                "qmv",
+                "qmv_sg",
+                "qmv_id",
+                "qmv_id_sg",
+                "qrows",
+                "qmm",
+                "qmm_cm",
+            ] {
+                assert!(super::get(&format!("{form}_{t}")).is_some(), "{form}_{t}");
+            }
+        }
+        let qmv = super::get("qmv_sg_q4_k").unwrap();
+        assert_ne!(qmv.needs & super::NEEDS_SUBGROUP_ARITHMETIC, 0);
+        assert_ne!(qmv.needs & super::NEEDS_8BIT, 0);
         let cm = super::get("matmul_cm_bf16").unwrap();
         assert_ne!(cm.needs & super::NEEDS_BF16_COOPMAT, 0);
         assert_ne!(cm.needs & super::NEEDS_COOPMAT, 0);
+        // Each kernel writes its output, the last binding of every kernel so far; the rest are read.
+        for k in super::all() {
+            assert_ne!(k.writes, 0, "{}", k.name);
+        }
+        assert_eq!(super::get("binary_f32").unwrap().writes, 1 << 2);
+        assert_eq!(super::get("qmv_id_q4_k").unwrap().writes, 1 << 3);
+        assert_eq!(super::get("rms_norm_f32").unwrap().writes, 1 << 2);
+        assert_eq!(super::get("sdpa_vec_split_f32").unwrap().writes, 1 << 3);
         let gather = super::get("gather_i8_b16").unwrap();
         assert_eq!(gather.needs, super::NEEDS_8BIT | super::NEEDS_16BIT);
         let sg = super::get("reduce_sg_f32").unwrap();

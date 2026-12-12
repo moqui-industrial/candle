@@ -1,0 +1,398 @@
+//! Quantized tensors on a Vulkan device against the CPU: products of one, a few and many rows (the matrix-vector and
+//! tiled kernels) of every type with kernels, at K and N that are no multiple of a tile, with inputs at an offset and
+//! in f16 and bf16; dequantization, embedding lookups and the experts' products; a type without kernels on the host.
+//! They run on the device `CANDLE_VULKAN_DEVICE` names, else the first.
+#![cfg(feature = "vulkan")]
+
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+use candle_core::{test_utils::vulkan_test_device, vulkan, DType, Device, Module, Result, Tensor};
+
+/// The types with Vulkan kernels.
+const TYPES: &[GgmlDType] = &[
+    GgmlDType::Q4_0,
+    GgmlDType::Q4_1,
+    GgmlDType::Q5_0,
+    GgmlDType::Q5_1,
+    GgmlDType::Q8_0,
+    GgmlDType::Q2K,
+    GgmlDType::Q3K,
+    GgmlDType::Q4K,
+    GgmlDType::Q5K,
+    GgmlDType::Q6K,
+    GgmlDType::IQ4NL,
+    GgmlDType::IQ4XS,
+];
+
+/// Values in [-1, 1) from a seed, the same on every run.
+fn pseudo_random(shape: &[usize], seed: u64) -> Result<Tensor> {
+    let n: usize = shape.iter().product();
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let v: Vec<f32> = (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.
+        })
+        .collect();
+    Tensor::from_vec(v, shape, &Device::Cpu)
+}
+
+/// A weight of `dtype` on the CPU and the same blocks on the device.
+fn weights(
+    dtype: GgmlDType,
+    dims: &[usize],
+    seed: u64,
+    device: &Device,
+) -> Result<(QTensor, QTensor)> {
+    let w = pseudo_random(dims, seed)?;
+    let cpu = QTensor::quantize(&w, dtype)?;
+    let data = cpu.data()?;
+    let gpu =
+        candle_core::quantized::ggml_file::qtensor_from_ggml(dtype, &data, dims.to_vec(), device)?;
+    Ok((cpu, gpu))
+}
+
+/// `got` against `want`, both f32 on the CPU: within `tol` of the largest magnitude of `want`.
+fn close(want: &Tensor, got: &Tensor, tol: f32, what: &str) -> Result<()> {
+    assert_eq!(want.dims(), got.dims(), "{what}");
+    let w = want.flatten_all()?.to_vec1::<f32>()?;
+    let g = got
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let scale = w.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    for (i, (a, b)) in w.iter().zip(&g).enumerate() {
+        assert!(
+            (a - b).abs() <= tol * scale,
+            "{what}: element {i}: want {a}, vulkan {b} (scale {scale})"
+        );
+    }
+    Ok(())
+}
+
+/// The product with the weight dequantized on the CPU, in f32: what the kernels compute but for their order of sums
+/// (and, for the tiled cooperative one, the input rounded to f16).
+fn reference(w: &QTensor, x: &Tensor) -> Result<Tensor> {
+    let wd = w.dequantize(&Device::Cpu)?;
+    x.to_dtype(DType::F32)?.matmul(&wd.t()?)
+}
+
+/// Held by each test: the fallback counters are the process's, so a test that counts none must not run beside one
+/// that falls back.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn no_fallbacks(before: &[(&'static str, u64)], what: &str) {
+    let after = vulkan::fallback_counts();
+    assert_eq!(
+        before,
+        after.as_slice(),
+        "{what}: an op fell back to the CPU"
+    );
+}
+
+/// Every type, one row (decode), a few (the matrix-vector kernel's columns) and many (the tiled kernel, with partial
+/// tiles), K of several blocks, N that is no multiple of a workgroup's rows.
+#[test]
+fn products_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for &dtype in TYPES {
+        let k = if dtype.block_size() == 256 { 768 } else { 352 };
+        for n in [7, 129] {
+            let (cpu, gpu) = weights(dtype, &[n, k], n as u64, &device)?;
+            let mm = QMatMul::from_qtensor(gpu)?;
+            for m in [1, 3, 8, 9, 70] {
+                let x = pseudo_random(&[m, k], 100 + m as u64)?;
+                let want = reference(&cpu, &x)?;
+                let before = vulkan::fallback_counts();
+                let got = mm.forward(&x.to_device(&device)?)?;
+                no_fallbacks(&before, &format!("{dtype:?} {m}x{k} by {n}"));
+                // f32 sums in another order; the tiled product with cooperative matrices rounds x to f16.
+                close(&want, &got, 4e-3, &format!("{dtype:?} {m}x{k} by {n}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inputs at an offset (a multiple of four elements and not), batched in three dims, and in f16 and bf16, whose
+/// results come back in the input's dtype.
+#[test]
+fn product_inputs_of_every_layout_and_dtype() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (n, k) = (96, 512);
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q8_0, GgmlDType::Q6K] {
+        let (cpu, gpu) = weights(dtype, &[n, k], 5, &device)?;
+        let mm = QMatMul::from_qtensor(gpu)?;
+        for m in [1, 2, 40] {
+            let flat = pseudo_random(&[m * k + 3], 9)?;
+            for start in [0, 1, 3] {
+                let x = flat.narrow(0, start, m * k)?.reshape((m, k))?;
+                let xg = flat
+                    .to_device(&device)?
+                    .narrow(0, start, m * k)?
+                    .reshape((m, k))?;
+                let what = format!("{dtype:?} {m} rows from {start}");
+                let before = vulkan::fallback_counts();
+                let got = mm.forward(&xg)?;
+                no_fallbacks(&before, &what);
+                close(&reference(&cpu, &x)?, &got, 4e-3, &what)?;
+            }
+            let x3 = pseudo_random(&[2, m, k], 11)?;
+            let got = mm.forward(&x3.to_device(&device)?)?;
+            assert_eq!(got.dims(), &[2, m, n]);
+            close(
+                &reference(&cpu, &x3.reshape((2 * m, k))?)?.reshape((2, m, n))?,
+                &got,
+                4e-3,
+                &format!("{dtype:?} batched"),
+            )?;
+            for half in [DType::F16, DType::BF16] {
+                let xh = pseudo_random(&[m, k], 13)?.to_dtype(half)?;
+                let got = mm.forward(&xh.to_device(&device)?)?;
+                assert_eq!(got.dtype(), half);
+                let tol = if half == DType::F16 { 5e-3 } else { 2e-2 };
+                close(
+                    &reference(&cpu, &xh)?,
+                    &got,
+                    tol,
+                    &format!("{dtype:?} {half:?}"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dequantization and embedding lookups give the CPU's values; the F32, F16 and BF16 types are dense on the device.
+#[test]
+fn dequantize_and_embedding_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let types = TYPES
+        .iter()
+        .copied()
+        .chain([GgmlDType::F32, GgmlDType::F16, GgmlDType::BF16]);
+    for dtype in types {
+        let (rows, hidden) = (37, 512);
+        let (cpu, gpu) = weights(dtype, &[rows, hidden], 21, &device)?;
+        let before = vulkan::fallback_counts();
+        let d = gpu.dequantize(&device)?;
+        close(
+            &cpu.dequantize(&Device::Cpu)?,
+            &d,
+            1e-6,
+            &format!("{dtype:?} dequantize"),
+        )?;
+        let ids_c = Tensor::new(&[3u32, 0, 36, 3, 17], &Device::Cpu)?;
+        let e = gpu.embedding(&ids_c.to_device(&device)?)?;
+        no_fallbacks(&before, &format!("{dtype:?} dequantize and embedding"));
+        close(
+            &cpu.embedding(&ids_c)?,
+            &e,
+            1e-6,
+            &format!("{dtype:?} embedding"),
+        )?;
+        // ids of another dtype and shape.
+        let ids2 = Tensor::new(&[[1i64, 2], [36, 0]], &Device::Cpu)?;
+        let e2 = gpu.embedding(&ids2.to_device(&device)?)?;
+        assert_eq!(e2.dims(), &[2, 2, hidden]);
+        close(
+            &cpu.embedding(&ids2)?,
+            &e2,
+            1e-6,
+            &format!("{dtype:?} embedding of i64"),
+        )?;
+        // the blocks read back are the file's.
+        assert_eq!(cpu.data()?.as_ref(), gpu.data()?.as_ref(), "{dtype:?} data");
+    }
+    Ok(())
+}
+
+/// Experts chosen by id: one row per token for all its choices, and one per choice; one token and several.
+#[test]
+fn experts_by_id_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (experts, n, topk) = (6, 40, 3);
+    for &dtype in TYPES {
+        // An even count of blocks, as the CPU's Q4_1 product needs.
+        let k = 512;
+        let (cpu, gpu) = weights(dtype, &[experts, n, k], 31, &device)?;
+        for tokens in [1, 5] {
+            let ids: Vec<u32> = (0..tokens * topk)
+                .map(|i| ((i * 7 + 2) % experts) as u32)
+                .collect();
+            let ids_c = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
+            for x_rows in [1, topk] {
+                let x = pseudo_random(&[tokens, x_rows, k], 41)?;
+                let want = cpu.indexed_moe_forward(&x, &ids_c)?;
+                let before = vulkan::fallback_counts();
+                let got =
+                    gpu.indexed_moe_forward(&x.to_device(&device)?, &ids_c.to_device(&device)?)?;
+                let what = format!("{dtype:?} {tokens} tokens, {x_rows} rows each");
+                no_fallbacks(&before, &what);
+                // The CPU multiplies by x quantized to 8 bits; the device by x in f32.
+                close(&want, &got, 2e-2, &what)?;
+                close(&reference_moe(&cpu, &x, &ids_c)?, &got, 4e-3, &what)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The experts' products with each expert dequantized on the CPU, in f32.
+fn reference_moe(w: &QTensor, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    let wd = w.dequantize(&Device::Cpu)?;
+    let (tokens, x_rows, _) = x.dims3()?;
+    let ids = ids.to_vec2::<u32>()?;
+    let mut rows = Vec::new();
+    for (t, choices) in ids.iter().enumerate() {
+        for (j, &e) in choices.iter().enumerate() {
+            let xr = x
+                .get(t)?
+                .get(if x_rows == 1 { 0 } else { j })?
+                .unsqueeze(0)?;
+            rows.push(xr.matmul(&wd.get(e as usize)?.t()?)?.squeeze(0)?);
+        }
+    }
+    Tensor::stack(&rows, 0)?.reshape((tokens, ids[0].len(), ()))
+}
+
+/// A type without kernels keeps its blocks on the host, and its products run on the CPU, counted.
+#[test]
+fn a_type_without_kernels_falls_back() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let w = pseudo_random(&[16, 256], 3)?;
+    let cpu = QTensor::quantize(&w, GgmlDType::Q8K)?;
+    let gpu = QTensor::quantize(&w.to_device(&device)?, GgmlDType::Q8K)?;
+    assert!(gpu.device().same_device(&device));
+    let x = pseudo_random(&[2, 256], 4)?;
+    let before = vulkan::fallback_count("qmatmul");
+    let got = QMatMul::from_qtensor(gpu)?.forward(&x.to_device(&device)?)?;
+    assert!(vulkan::fallback_count("qmatmul") > before);
+    close(&QMatMul::from_qtensor(cpu)?.forward(&x)?, &got, 1e-5, "Q8K")?;
+    Ok(())
+}
+
+/// Products with K of 1024 and more (where the matrix-vector kernels take four subgroups to a workgroup on NVIDIA and
+/// Intel) and many rows, of every type.
+#[test]
+fn products_of_long_rows_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for &dtype in TYPES {
+        let (n, k) = (300, 2560);
+        let (cpu, gpu) = weights(dtype, &[n, k], 7, &device)?;
+        let mm = QMatMul::from_qtensor(gpu)?;
+        for m in [1, 5, 40] {
+            let x = pseudo_random(&[m, k], 8)?;
+            let before = vulkan::fallback_counts();
+            let got = mm.forward(&x.to_device(&device)?)?;
+            let what = format!("{dtype:?} {m}x{k} by {n}");
+            no_fallbacks(&before, &what);
+            close(&reference(&cpu, &x)?, &got, 4e-3, &what)?;
+        }
+    }
+    Ok(())
+}
+
+/// A strided input (a transposed one) is made contiguous on the device, not run on the CPU.
+#[test]
+fn a_strided_input_runs_on_the_device() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (n, k) = (64, 256);
+    let (cpu, gpu) = weights(GgmlDType::Q4K, &[n, k], 9, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    for m in [2, 30] {
+        let xt = pseudo_random(&[k, m], 10)?;
+        let x = xt.t()?;
+        let before = vulkan::fallback_counts();
+        let got = mm.forward(&xt.to_device(&device)?.t()?)?;
+        no_fallbacks(&before, "a transposed input");
+        close(
+            &reference(&cpu, &x.contiguous()?)?,
+            &got,
+            4e-3,
+            "a transposed input",
+        )?;
+    }
+    Ok(())
+}
+
+/// Ids past the last row or expert give rows of zeros (where the CPU refuses them), the other rows the CPU's.
+#[test]
+fn out_of_range_ids_give_zero_rows() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (cpu, gpu) = weights(GgmlDType::Q4K, &[10, 256], 11, &device)?;
+    let ids = Tensor::new(&[2u32, 10, 4, 4000], &device)?;
+    let e = gpu.embedding(&ids)?.to_device(&Device::Cpu)?;
+    let want = cpu.embedding(&Tensor::new(&[2u32, 4], &Device::Cpu)?)?;
+    close(&want.get(0)?, &e.get(0)?, 1e-6, "row 2")?;
+    close(&want.get(1)?, &e.get(2)?, 1e-6, "row 4")?;
+    for i in [1, 3] {
+        assert!(
+            e.get(i)?.to_vec1::<f32>()?.iter().all(|v| *v == 0.0),
+            "row {i}"
+        );
+    }
+    let (experts, n, k) = (4, 16, 256);
+    let (cpu, gpu) = weights(GgmlDType::Q8_0, &[experts, n, k], 12, &device)?;
+    let x = pseudo_random(&[2, 1, k], 13)?;
+    let ids = Tensor::new(&[[1u32, 4], [9, 3]], &Device::Cpu)?;
+    let got = gpu
+        .indexed_moe_forward(&x.to_device(&device)?, &ids.to_device(&device)?)?
+        .to_device(&Device::Cpu)?;
+    let valid = Tensor::new(&[[1u32, 1], [3, 3]], &Device::Cpu)?;
+    let want = reference_moe(&cpu, &x, &valid)?;
+    close(
+        &want.get(0)?.get(0)?,
+        &got.get(0)?.get(0)?,
+        4e-3,
+        "expert 1",
+    )?;
+    close(
+        &want.get(1)?.get(1)?,
+        &got.get(1)?.get(1)?,
+        4e-3,
+        "expert 3",
+    )?;
+    for (t, j) in [(0, 1), (1, 0)] {
+        let row = got.get(t)?.get(j)?.to_vec1::<f32>()?;
+        assert!(row.iter().all(|v| *v == 0.0), "token {t} choice {j}");
+    }
+    Ok(())
+}
+
+/// More rows than one dispatch takes (65535): a dequantization and an embedding lookup are split.
+#[test]
+fn many_rows_are_split_across_dispatches() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (rows, cols) = (70_000, 32);
+    let (cpu, gpu) = weights(GgmlDType::Q8_0, &[rows, cols], 14, &device)?;
+    let before = vulkan::fallback_counts();
+    let d = gpu.dequantize(&device)?;
+    close(
+        &cpu.dequantize(&Device::Cpu)?,
+        &d,
+        1e-6,
+        "70000 rows dequantized",
+    )?;
+    let ids: Vec<u32> = (0..rows as u32).rev().collect();
+    let ids_c = Tensor::from_vec(ids, rows, &Device::Cpu)?;
+    let e = gpu.embedding(&ids_c.to_device(&device)?)?;
+    no_fallbacks(&before, "70000 rows");
+    close(&cpu.embedding(&ids_c)?, &e, 1e-6, "70000 rows looked up")?;
+    Ok(())
+}

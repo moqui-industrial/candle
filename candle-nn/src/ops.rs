@@ -1117,6 +1117,30 @@ impl candle::CustomOp3 for Sdpa {
         candle::bail!("SDPA has no cpu impl")
     }
 
+    /// A few queries over a key/value cache with no mask (a decode step), on candle's Vulkan kernel; nothing else
+    /// on Vulkan yet.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        q: &candle::VulkanStorage,
+        q_l: &Layout,
+        k: &candle::VulkanStorage,
+        k_l: &Layout,
+        v: &candle::VulkanStorage,
+        v_l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if self.mask.is_none() && !self.do_causal && self.softcapping == 1.0 {
+            if let Some(out) = q.sdpa_vector(q_l, k, k_l, v, v_l, self.scale)? {
+                let (b, hq, sq, _) = q_l.shape().dims4()?;
+                let dv = v_l.dims()[3];
+                return Ok((out, Shape::from((b, hq, sq, dv))));
+            }
+        }
+        candle::bail!(
+            "sdpa on Vulkan takes f32 queries (at most 16 a key/value head) with no mask, causal masking or softcapping"
+        )
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -1363,6 +1387,42 @@ impl candle::CustomOp3 for Sdpa {
         let newstorage = candle::MetalStorage::new(output, device.clone(), elem_count, q.dtype());
         Ok((newstorage, out_shape))
     }
+}
+
+/// Attention of a few queries over a key/value cache, every query seeing every key with no mask (a decode step):
+/// `softmax(q k^T * scale) v` for `q (b, qhead, seq, hidden)` (contiguous) and the views `k (b, kv_head, kv_seq,
+/// hidden)` and `v (b, kv_head, kv_seq, v_hidden)`, grouped-query heads as [`sdpa`] takes them. `Ok(None)` where no
+/// kernel covers the case: a device other than Vulkan, or a case its kernel does not take (another dtype than f32,
+/// more than 16 query rows to a key/value head, heads wider than 256 or no multiple of 4, a key's values not
+/// contiguous); an error only where the device failed.
+pub fn sdpa_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    {
+        use candle::Storage;
+        let (qs, ql) = q.storage_and_layout();
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        if let (Storage::Vulkan(qs), Storage::Vulkan(ks), Storage::Vulkan(vs)) = (&*qs, &*ks, &*vs)
+        {
+            use candle::backend::{BackendDevice, BackendStorage};
+            if !qs.device().same_device(ks.device()) || !qs.device().same_device(vs.device()) {
+                candle::bail!("sdpa_decode: q, k and v are on different devices")
+            }
+            if let Some(out) = qs.sdpa_vector(ql, ks, kl, vs, vl, scale)? {
+                let (b, hq, sq, _) = ql.shape().dims4()?;
+                let dv = vl.dims()[3];
+                return Ok(Some(Tensor::from_storage(
+                    Storage::Vulkan(out),
+                    (b, hq, sq, dv),
+                    candle::op::BackpropOp::none(),
+                    false,
+                )));
+            }
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = (q, k, v, scale);
+    Ok(None)
 }
 
 /// Scaled dot product attention with a fused kernel.

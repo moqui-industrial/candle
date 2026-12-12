@@ -23,21 +23,24 @@ use crate::{DType, Layout, Result};
 const MAX_GROUPS_YZ: usize = 65535;
 /// The fewest large tiles a product takes the large tile for.
 const LARGE_TILES_MIN: usize = 64;
+/// The most rows of the lhs the matrix-vector kernel takes at once (ggml's `mul_mat_vec_max_cols`): a decode step's
+/// grouped query heads, which a tile would mostly waste.
+const GEMV_MAX_ROWS: usize = 8;
 
 /// A tile shape: matmul.comp's specialization constants 0 to 10.
 #[derive(Debug, Clone, Copy)]
-struct Tile {
-    block: u32,
-    bm: u32,
-    bn: u32,
-    bk: u32,
-    wm: u32,
-    wn: u32,
-    wmiter: u32,
-    tm: u32,
-    tn: u32,
-    tk: u32,
-    warp: u32,
+pub(super) struct Tile {
+    pub(super) block: u32,
+    pub(super) bm: u32,
+    pub(super) bn: u32,
+    pub(super) bk: u32,
+    pub(super) wm: u32,
+    pub(super) wn: u32,
+    pub(super) wmiter: u32,
+    pub(super) tm: u32,
+    pub(super) tn: u32,
+    pub(super) tk: u32,
+    pub(super) warp: u32,
 }
 
 impl Tile {
@@ -62,7 +65,7 @@ impl Tile {
     }
 
     /// Whether the shape is one the kernel's index arithmetic covers exactly.
-    fn is_valid(&self, coopmat: bool) -> bool {
+    pub(super) fn is_valid(&self, coopmat: bool) -> bool {
         let warps = self.block / self.warp;
         let tiles = self.block.is_multiple_of(self.warp)
             && self.bm.is_multiple_of(self.wm)
@@ -89,7 +92,7 @@ impl Tile {
     }
 
     /// The shared memory the kernel takes, in bytes.
-    fn shared_bytes(&self, coopmat: bool) -> u32 {
+    pub(super) fn shared_bytes(&self, coopmat: bool) -> u32 {
         if coopmat {
             (self.bm + self.bn) * (self.bk + 8) * 2
                 + self.tm * self.tn * (self.block / self.warp) * 4
@@ -100,7 +103,7 @@ impl Tile {
 }
 
 /// The tile for a product of `rows_a` by `rows_b` (ggml's M and N), on the scalar kernel.
-fn scalar_tile(vendor_id: u32, rows_a: usize, rows_b: usize) -> Tile {
+pub(super) fn scalar_tile(vendor_id: u32, rows_a: usize, rows_b: usize) -> Tile {
     // ggml's mm_warp_8 for the scalar shaders: the subgroup size, which is 64 on AMD's GCN and the
     // wave64 default of RADV, 32 elsewhere. The scalar kernel uses no subgroup operations, so it is
     // only the grouping of invocations, and any value of the two is correct.
@@ -140,7 +143,13 @@ fn scalar_tile(vendor_id: u32, rows_a: usize, rows_b: usize) -> Tile {
 
 /// The tile for a product of `rows_a` by `rows_b` (in `batches`) with cooperative matrices of
 /// `shape`, in subgroups of `warp`.
-fn coopmat_tile(shape: [u32; 3], warp: u32, rows_a: usize, rows_b: usize, batches: usize) -> Tile {
+pub(super) fn coopmat_tile(
+    shape: [u32; 3],
+    warp: u32,
+    rows_a: usize,
+    rows_b: usize,
+    batches: usize,
+) -> Tile {
     let [tm, tn, tk] = shape;
     let bk = if 16 % tk == 0 { 16 } else { tk };
     // A warp holds at most 4 x 4 accumulators (ggml's large tile with 16 x 16 matrices): with
@@ -270,7 +279,7 @@ impl VulkanStorage {
             }
         }
         let ls = &ls[..];
-        let done = if m == 1 || n == 1 {
+        let done = if m == 1 || n == 1 || m <= GEMV_MAX_ROWS {
             self.gemv(rhs, &out, (m, n, k), lhs_l, rhs_l, ls, rs, outer, inner, b)?
         } else {
             self.gemm(rhs, &out, (m, n, k), lhs_l, rhs_l, ls, rs, outer, inner, b)?
@@ -308,6 +317,7 @@ impl VulkanStorage {
                 && tile.shared_bytes(coopmat) <= caps.max_shared
                 && tile.block <= caps.max_workgroup_invocations
                 && tile.block <= caps.max_workgroup_size_x
+                && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
         };
         let cooperative = coopmat_shape
             .and_then(|shape| {
@@ -377,7 +387,9 @@ impl VulkanStorage {
     }
 
     /// The matrix-vector product, for one row (m = 1: the matrix is the rhs transposed, the vector
-    /// the lhs's row) or one column (n = 1: the matrix is the lhs, the vector the rhs's column).
+    /// the lhs's row) or one column (n = 1: the matrix is the lhs, the vector the rhs's column), or
+    /// a few rows (m up to [`GEMV_MAX_ROWS`]: the lhs's rows are vectors that share the matrix's
+    /// loads).
     #[allow(clippy::too_many_arguments)]
     fn gemv(
         &self,
@@ -399,35 +411,38 @@ impl VulkanStorage {
         };
         // (matrix, its rows, its strides, its offset and batch strides; the vector's k stride,
         // offset and batch strides)
-        let (mat, rows, (m_rs, m_ks), m_off, m_bs, vec, v_ks, v_off, v_bs) = if m == 1 {
-            (
-                rhs,
-                n,
-                (rs[1], rs[0]),
-                rhs_l.start_offset(),
-                (outer.2, inner.2),
-                self,
-                ls[1],
-                lhs_l.start_offset(),
-                (outer.1, inner.1),
-            )
-        } else {
-            (
-                self,
-                m,
-                (ls[0], ls[1]),
-                lhs_l.start_offset(),
-                (outer.1, inner.1),
-                rhs,
-                rs[0],
-                rhs_l.start_offset(),
-                (outer.2, inner.2),
-            )
-        };
+        let vectors = if m == 1 || n == 1 { 1 } else { m };
+        let (mat, rows, (m_rs, m_ks), m_off, m_bs, vec, v_ks, v_off, v_bs) =
+            if m == 1 || vectors > 1 {
+                (
+                    rhs,
+                    n,
+                    (rs[1], rs[0]),
+                    rhs_l.start_offset(),
+                    (outer.2, inner.2),
+                    self,
+                    ls[1],
+                    lhs_l.start_offset(),
+                    (outer.1, inner.1),
+                )
+            } else {
+                (
+                    self,
+                    m,
+                    (ls[0], ls[1]),
+                    lhs_l.start_offset(),
+                    (outer.1, inner.1),
+                    rhs,
+                    rs[0],
+                    rhs_l.start_offset(),
+                    (outer.2, inner.2),
+                )
+            };
         // Rows contiguous in k (or one k) are summed across invocations; others one to an
         // invocation, so that the invocations read along the rows.
         let mode = if m_ks == 1 || k == 1 { 0 } else { 1 };
-        let rows_per_group = if mode == 0 { 8 } else { 256 };
+        // Eight rows to a workgroup in mode 0, 32 in mode 1 (gemv.comp's ROWS_PER_GROUP and ROW_LANES).
+        let rows_per_group = if mode == 0 { 8 } else { 32 };
         let gx = rows.div_ceil(rows_per_group);
         if gx > self.inner().caps.max_groups_x as usize {
             return Ok(false);
@@ -448,10 +463,11 @@ impl VulkanStorage {
                 .u(m_bs.1 as u32)
                 .u(v_bs.0 as u32)
                 .u(v_bs.1 as u32)
-                .u(z as u32);
+                .u(z as u32)
+                .u(ls[0] as u32);
             inner_dev.dispatch_with(
                 kernel,
-                &[mode],
+                &[mode, vectors as u32],
                 &[&mat.buffer, &vec.buffer, &out.buffer],
                 &push.0,
                 [gx as u32, 1, chunk as u32],

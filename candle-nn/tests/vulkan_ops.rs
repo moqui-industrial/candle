@@ -258,3 +258,96 @@ fn uncovered_cases_fall_back() -> Result<()> {
     assert!(vulkan::fallback_count("softmax-last-dim") > before);
     Ok(())
 }
+
+/// Attention as the CPU computes it: grouped key/value heads repeated, softmax(q k^T * scale) v.
+fn attention_reference(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+    let (b, hq, sq, _) = q.dims4()?;
+    let (_, hkv, skv, d) = k.dims4()?;
+    let dv = v.dim(3)?;
+    let groups = hq / hkv;
+    let expand = |t: &Tensor, w: usize| -> Result<Tensor> {
+        t.unsqueeze(2)?
+            .broadcast_as((b, hkv, groups, skv, w))?
+            .contiguous()?
+            .reshape((b, hq, skv, w))
+    };
+    let (k, v) = (expand(k, d)?, expand(v, dv)?);
+    let scores = (q.contiguous()?.matmul(&k.t()?.contiguous()?)? * scale)?;
+    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    let out = probs.matmul(&v)?;
+    assert_eq!(out.dims(), &[b, hq, sq, dv]);
+    Ok(out)
+}
+
+/// sdpa of a few queries over a key/value cache's view (a decode step), grouped-query heads, keys that are no
+/// multiple of a chunk, heads of 64 and 128, one and several queries and batches.
+#[test]
+fn sdpa_of_a_decode_step_agrees() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    // (batch, query heads, key/value heads, queries, key width, value width, keys): 16 query rows to a key/value head
+    // at the widest heads (the chunk halved to fit 32 KiB of shared memory), values wider than keys.
+    for (b, hq, hkv, sq, d, dv, skv) in [
+        (1, 32, 8, 1, 128, 128, 1),
+        (1, 32, 8, 1, 128, 128, 33),
+        (1, 32, 8, 1, 128, 128, 600),
+        (2, 8, 2, 3, 64, 64, 70),
+        (1, 16, 1, 1, 64, 64, 5),
+        (1, 16, 1, 1, 256, 256, 300),
+        (1, 8, 2, 2, 64, 128, 50),
+    ] {
+        let cap = skv + 7;
+        let q = pseudo_random(&[b, hq, sq, d], 1, 1.)?;
+        // The cache's buffers hold more positions than it has: k and v are views of their first skv.
+        let kc = pseudo_random(&[b, hkv, cap, d], 2, 1.)?;
+        let vc = pseudo_random(&[b, hkv, cap, dv], 3, 1.)?;
+        let (k, v) = (kc.narrow(2, 0, skv)?, vc.narrow(2, 0, skv)?);
+        let scale = 1. / (d as f64).sqrt();
+        let want = attention_reference(&q, &k, &v, scale)?;
+        let (kg, vg) = (
+            kc.to_device(&device)?.narrow(2, 0, skv)?,
+            vc.to_device(&device)?.narrow(2, 0, skv)?,
+        );
+        let got = candle_nn::ops::sdpa(
+            &q.to_device(&device)?,
+            &kg,
+            &vg,
+            None,
+            false,
+            scale as f32,
+            1.0,
+        )?;
+        agree(
+            &want,
+            &got,
+            &format!("sdpa b {b} hq {hq} hkv {hkv} sq {sq} d {d} dv {dv} skv {skv}"),
+        )?;
+        // sdpa_decode gives the same, as an option.
+        let again = candle_nn::ops::sdpa_decode(&q.to_device(&device)?, &kg, &vg, scale as f32)?;
+        agree(&want, &again.expect("covered"), "sdpa_decode")?;
+    }
+    // A case the kernel does not take is an error, not a wrong answer.
+    let q = pseudo_random(&[1, 32, 1, 128], 1, 1.)?.to_device(&device)?;
+    let k = pseudo_random(&[1, 8, 4, 128], 1, 1.)?.to_device(&device)?;
+    assert!(candle_nn::ops::sdpa(&q, &k, &k, None, true, 1.0, 1.0).is_err());
+    // A case sdpa_decode does not cover is None: f16, and a key's values not contiguous.
+    let q16 = q.to_dtype(DType::F16)?;
+    let k16 = k.to_dtype(DType::F16)?;
+    assert!(candle_nn::ops::sdpa_decode(&q16, &k16, &k16, 1.0)?.is_none());
+    let kt = pseudo_random(&[1, 8, 128, 4], 1, 1.)?
+        .to_device(&device)?
+        .transpose(2, 3)?;
+    assert!(candle_nn::ops::sdpa_decode(&q, &kt, &kt, 1.0)?.is_none());
+    // q on one device and k and v on another is an error, where there are two.
+    if vulkan::list_devices()?.len() > 1 {
+        let other = (0..2)
+            .map(Device::new_vulkan)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .find(|d| !d.same_device(&device))
+            .expect("a second device");
+        let k_other = pseudo_random(&[1, 8, 4, 128], 1, 1.)?.to_device(&other)?;
+        assert!(candle_nn::ops::sdpa_decode(&q, &k_other, &k_other, 1.0).is_err());
+    }
+    Ok(())
+}
