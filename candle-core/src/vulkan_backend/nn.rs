@@ -383,9 +383,9 @@ impl VulkanStorage {
     /// `softmax(q k^T * scale) v` in f32 for q (`self`, contiguous, (b, hq, sq, d)), k (b, hkv, skv, d) and v (b, hkv,
     /// skv, dv), k and v views with their last dimension contiguous, hq a multiple of hkv (at most 32 query heads to a
     /// key head, and a count of them that divides 32), query `i` seeing keys `j <= i + diag`. The output is (b, hq, sq,
-    /// dv). None where the kernel does not cover the case (heads wider than 256 or no multiple of 16, another dtype, a
-    /// size past 32 bits, too little shared memory). An error
-    /// where q, k and v are not all on this device.
+    /// dv). None where the kernel does not cover the case (heads wider than 256 or no multiple of 16, heads too wide
+    /// for a tile of 32 rows in the device's shared memory (256 in 48 KiB), another dtype, a size past 32 bits). An
+    /// error where q, k and v are not all on this device.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_prefill(
         &self,
@@ -468,9 +468,11 @@ impl VulkanStorage {
         let shared = |rows: usize, bc: usize| {
             4 * (rows * (d + 1) + bc * (d + 1) + bc * (dv + 1) + rows * bc + 3 * rows)
         };
-        let tile = [32usize, 16, 8]
+        // Rows of 32 queries and keys 8 at a time at least: smaller tiles lost to the products and softmax (heads of 256
+        // in NVIDIA's 48 KiB of shared memory, 16 rows by 8 keys: a layer of 16 heads over 2, 512 queries after 3584
+        // positions on the RTX 5070 Ti, 5.7 ms against 2.8), and the caller takes that path.
+        let tile = [(32usize, 16usize), (32, 8)]
             .into_iter()
-            .flat_map(|rows| [16usize, 8, 4].map(|bc| (rows, bc)))
             .find(|&(rows, bc)| {
                 let egs = 4 * block / rows;
                 rows.is_multiple_of(g)
