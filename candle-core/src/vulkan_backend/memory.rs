@@ -356,6 +356,18 @@ impl Allocator {
         }
     }
 
+    /// Bytes of device memory kept for reuse that no tensor holds: the freed dedicated blocks and the empty shared
+    /// ones, which [`Self::trim`] gives back to the driver.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let cached: u64 = self.cache.iter().map(|b| b.size).sum();
+        let empty: u64 = self.pools[MemKind::Device as usize]
+            .iter()
+            .filter(|sb| sb.used == 0 && Arc::strong_count(&sb.block) == 1)
+            .map(|sb| sb.block.size)
+            .sum();
+        cached + empty
+    }
+
     /// Gives the kept device blocks and the empty shared blocks back to the driver.
     pub(crate) fn trim(&mut self, dev: &ash::Device) {
         for block in std::mem::take(&mut self.cache) {

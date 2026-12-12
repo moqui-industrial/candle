@@ -1061,8 +1061,9 @@ fn f64_and_i64_casts_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
-/// The memory budget, where the device reports one, falls by what a large tensor takes: on a discrete GPU, whose
-/// memory other processes seldom move by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
+/// The memory budget, where the device reports one, falls by what a large tensor takes, and comes back when it is
+/// dropped (the block kept for reuse counts as available): on a discrete GPU, whose memory other processes seldom move
+/// by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
 #[test]
 fn memory_budget_follows_allocations() -> Result<()> {
     let device = dev()?;
@@ -1074,17 +1075,27 @@ fn memory_budget_follows_allocations() -> Result<()> {
         return Ok(());
     };
     assert!(before > 0 && before <= vk.info().memory);
-    // 64 MiB of f32, a block of its own.
-    let big = Tensor::zeros(16 << 20, DType::F32, &device)?;
+    // 100 MiB of f32, a block of its own, of a size no other test here makes (the tests run at once, and
+    // their freed blocks, kept for reuse, count as available until another takes them).
+    let big = Tensor::zeros(25 << 20, DType::F32, &device)?;
     device.synchronize()?;
     let after = vk.memory_available().expect("a budget");
     if !vk.shares_host_memory() {
         assert!(
-            after + (60 << 20) <= before,
-            "{before} bytes available before a 64 MiB tensor, {after} after"
+            after + (96 << 20) <= before,
+            "{before} bytes available before a 100 MiB tensor, {after} after"
         );
     }
     drop(big);
+    device.synchronize()?;
+    // The freed block is kept for reuse, and counted as available again.
+    let freed = vk.memory_available().expect("a budget");
+    if !vk.shares_host_memory() {
+        assert!(
+            freed + (16 << 20) >= after + (100 << 20),
+            "{after} bytes available beside a 100 MiB tensor, {freed} once it was dropped"
+        );
+    }
     Ok(())
 }
 

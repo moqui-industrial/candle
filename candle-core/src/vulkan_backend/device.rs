@@ -1253,6 +1253,13 @@ impl DeviceInner {
         }
     }
 
+    /// Bytes of device memory kept for reuse that no tensor holds (once the completed work's ranges are freed).
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let mut a = lock(&self.alloc);
+        a.collect(&self.device, self.completed.load(Ordering::SeqCst));
+        a.kept_bytes()
+    }
+
     /// Bytes held in device memory blocks (in use or kept for reuse).
     pub(crate) fn reserved_bytes(&self) -> u64 {
         lock(&self.alloc).reserved[MemKind::Device as usize]

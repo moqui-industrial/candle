@@ -188,11 +188,12 @@ impl VulkanDevice {
     /// The device memory this process may still allocate, in bytes, where the device reports its budget
     /// (`VK_EXT_memory_budget`: NVIDIA's and Mesa's drivers among others): the budget of the heap tensors live in less
     /// what the process uses of it. The budget is the heap less other processes' use, as the driver estimates it, so it
-    /// moves as they allocate. Memory the backend keeps for reuse ([`Self::reserved_bytes`]) counts as used. None where
-    /// the device does not report it.
+    /// moves as they allocate. Memory the backend keeps for reuse with no tensor in it (freed blocks it has not given
+    /// back) counts as available, as an allocation that does not fit gives it back first; the rest of
+    /// [`Self::reserved_bytes`] counts as used. None where the device does not report it.
     pub fn memory_available(&self) -> Option<u64> {
         let (budget, usage) = self.inner.memory_budget()?;
-        Some(budget.saturating_sub(usage))
+        Some(budget.saturating_sub(usage) + self.inner.kept_bytes())
     }
 
     /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`]'s, else the one
