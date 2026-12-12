@@ -355,6 +355,20 @@ impl VulkanStorage {
     ) -> Result<Option<Self>> {
         Err(Error::NotCompiledWithVulkanSupport)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmoe_mm(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize, usize),
+        _: &Self,
+        _: &Layout,
+        _: &[u32],
+        _: usize,
+        _: bool,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
 }
 
 /// The GPU time by kernel: none, without Vulkan.

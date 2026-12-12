@@ -363,6 +363,139 @@ impl VulkanStorage {
         Ok(Some(out))
     }
 
+    /// The experts' products of a prompt (`moe_mmq_forward`), each expert's rows read once for a tile of the pairs that
+    /// chose it, on the tiled kernel (cooperative matrices where the device has them): the quantized `self` is
+    /// `experts` matrices of `n` rows of `k`, `x` rows of `k` (a token's, or with `per_choice` a pair's), `ids` the
+    /// routing `(tokens, topk)` read to the host. The result is `(tokens * topk, n)` f32. None where no kernel covers it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qmoe_mm(
+        &self,
+        dtype: GgmlDType,
+        (experts, n, k): (usize, usize, usize),
+        x: &Self,
+        x_l: &Layout,
+        ids: &[u32],
+        topk: usize,
+        per_choice: bool,
+    ) -> Result<Option<Self>> {
+        let Some(t) = type_name(dtype) else {
+            return Ok(None);
+        };
+        let pairs = ids.len();
+        let x_rows = if per_choice {
+            pairs
+        } else {
+            pairs / topk.max(1)
+        };
+        if k == 0
+            || topk == 0
+            || !k.is_multiple_of(dtype.block_size())
+            || x_l.shape().elem_count() != x_rows * k
+            || u32::try_from(experts * n * k).is_err()
+            || u32::try_from(pairs * n).is_err()
+            || u32::try_from(x_rows * k + x_l.start_offset()).is_err()
+        {
+            return Ok(None);
+        }
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let usable = |tile: &Tile, coopmat: bool| {
+            tile.is_valid(coopmat)
+                && tile.shared_bytes(coopmat) <= caps.max_shared
+                && tile.block <= caps.max_workgroup_invocations
+                && tile.block <= caps.max_workgroup_size_x
+                && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
+        };
+        let with_bk = |mut tile: Tile| {
+            tile.bk = QMM_BK;
+            tile
+        };
+        // The small tiles: a prompt's pairs come a few tens to an expert (512 tokens' 8 choices of 256 experts, 16 on
+        // average).
+        let cooperative = caps
+            .coopmat_f16
+            .and_then(|shape| {
+                let kernel = inner.kernel(&format!("qmm_id_cm_{t}"))?;
+                Some((
+                    kernel,
+                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, 32, 1)),
+                ))
+            })
+            .filter(|(_, tile)| usable(tile, true));
+        let (kernel, tile) = match cooperative {
+            Some(c) => c,
+            None => {
+                let Some(kernel) = inner.kernel(&format!("qmm_id_{t}")) else {
+                    return Ok(None);
+                };
+                let tile = with_bk(scalar_tile(inner.info.vendor_id, n, 32));
+                if !usable(&tile, false) {
+                    return Ok(None);
+                }
+                (kernel, tile)
+            }
+        };
+        if caps.max_bindings < 5 {
+            return Ok(None);
+        }
+        let Some((tiles, rows)) = moe_tiles(ids, experts, topk, per_choice, tile.bn as usize)
+        else {
+            crate::bail!("moe_mmq_forward: an id names no expert of {experts}")
+        };
+        let ntiles = tiles.len() / 4;
+        let gx = n.div_ceil(tile.bm as usize);
+        if gx > caps.max_groups_x as usize || ntiles > MAX_GROUPS_Y {
+            return Ok(None);
+        }
+        let Some((xf, x_off)) = x.as_f32_rows(x_l)? else {
+            return Ok(None);
+        };
+        let out = self.device.alloc_storage(pairs * n, DType::F32)?;
+        if ntiles == 0 || n == 0 {
+            return Ok(Some(out));
+        }
+        let upload = |v: Vec<u32>| {
+            let count = v.len();
+            let host = crate::CpuStorage::U32(v);
+            self.device
+                .upload_new(super::cpu_bytes(&host).0, count, DType::U32)
+        };
+        let (tiles, rows) = (upload(tiles)?, upload(rows)?);
+        let specs = [
+            tile.block,
+            tile.bm,
+            tile.bn,
+            tile.bk,
+            tile.wm,
+            tile.wn,
+            tile.wmiter,
+            tile.tm,
+            tile.tn,
+            tile.tk,
+            tile.warp,
+        ];
+        let push = Push::default()
+            .u(n as u32)
+            .u(pairs as u32)
+            .u(k as u32)
+            .u(x_off as u32)
+            .u(k as u32);
+        inner.dispatch_with(
+            kernel,
+            &specs,
+            &[
+                &self.buffer,
+                &xf.buffer,
+                &out.buffer,
+                &tiles.buffer,
+                &rows.buffer,
+            ],
+            &push.0,
+            [gx as u32, ntiles as u32, 1],
+        )?;
+        Ok(Some(out))
+    }
+
     /// The experts' products (`indexed_moe_forward`): the quantized `self` is `experts` matrices of `n` rows of `k`;
     /// `x` is `(tokens, x_rows, k)` (`x_rows` 1, or one row per choice), `ids` `(tokens, topk)` u32. The result is
     /// `(tokens, topk, n)` in x's dtype; a choice of an expert past the last gives a row of zeros. None where no
@@ -461,6 +594,45 @@ impl VulkanStorage {
             x.dtype,
         )?))
     }
+}
+
+/// The (token, choice) pairs of a routing grouped by the expert they chose, for [`VulkanStorage::qmoe_mm`]: tiles of
+/// up to `cols` of an expert's pairs, `(expert, first pair, pairs, 0)`, and each pair in that order's input row and
+/// output row (the pair, `token * topk + choice`). The input row is the pair's (`per_choice`) or its token's. None where
+/// an id names no expert.
+pub(crate) fn moe_tiles(
+    ids: &[u32],
+    experts: usize,
+    topk: usize,
+    per_choice: bool,
+    cols: usize,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut counts = vec![0usize; experts];
+    for &e in ids {
+        *counts.get_mut(e as usize)? += 1;
+    }
+    let mut first = vec![0usize; experts];
+    let mut at = 0;
+    let mut tiles = Vec::new();
+    for e in 0..experts {
+        first[e] = at;
+        let mut c = 0;
+        while c < counts[e] {
+            let take = (counts[e] - c).min(cols);
+            tiles.extend([e as u32, (at + c) as u32, take as u32, 0]);
+            c += take;
+        }
+        at += counts[e];
+    }
+    let mut rows = vec![0u32; 2 * ids.len()];
+    for (pair, &e) in ids.iter().enumerate() {
+        let place = first[e as usize];
+        first[e as usize] += 1;
+        let src = if per_choice { pair } else { pair / topk };
+        rows[2 * place] = src as u32;
+        rows[2 * place + 1] = pair as u32;
+    }
+    Some((tiles, rows))
 }
 
 /// The matrix-vector grid for `n` rows of the weight, `rows` to a workgroup: x, and z where x would pass the device's

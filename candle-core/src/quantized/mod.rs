@@ -952,10 +952,14 @@ impl QTensor {
     }
 
     /// A mixture of experts' product for many tokens on a CUDA GPU by MMQ (the int8 tensor-core GEMM llama.cpp runs a
-    /// prompt's experts with): `self` is `(experts, n, k)`, `x` `(T, k)` (each token's row, for all its choices) or
+    /// prompt's experts with), and on a Vulkan GPU by its tiled quantized product (cooperative matrices of f16 where the
+    /// device has them): `self` is `(experts, n, k)`, `x` `(T, k)` (each token's row, for all its choices) or
     /// `(T * topk, k)` (a row per choice), `ids` `(T, topk)`. Returns `(T, topk, n)` f32, as
     /// [`Self::indexed_moe_forward`]; `None` where the weights are not on a CUDA GPU or their dtype has no kernel.
     pub fn moe_mmq_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        if matches!(self.storage, QStorage::Vulkan(_)) {
+            return self.moe_mm_vulkan(x, ids);
+        }
         #[cfg(feature = "cuda")]
         {
             let QStorage::Cuda(q) = &self.storage else {
@@ -1036,6 +1040,53 @@ impl QTensor {
             let _ = (x, ids);
             Ok(None)
         }
+    }
+
+    /// [`Self::moe_mmq_forward`] on a Vulkan GPU: each expert's rows read once for a tile of the pairs that chose it,
+    /// the pairs grouped on the host.
+    fn moe_mm_vulkan(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        let QStorage::Vulkan(q) = &self.storage else {
+            return Ok(None);
+        };
+        let (experts, n, k) = self.shape.dims3()?;
+        let (t, topk) = ids.dims2()?;
+        let (rows, xk) = x.dims2()?;
+        let per_choice = match rows {
+            r if r == t * topk && topk > 1 => true,
+            r if r == t => false,
+            _ => crate::bail!(
+                "moe_mmq_forward: x {:?} for ids {:?}",
+                x.shape(),
+                ids.shape()
+            ),
+        };
+        if xk != k {
+            crate::bail!(
+                "moe_mmq_forward: x {:?} for experts {:?}",
+                x.shape(),
+                self.shape
+            )
+        }
+        let ids_host = ids
+            .to_dtype(crate::DType::U32)?
+            .flatten_all()?
+            .to_vec1::<u32>()?;
+        if let Some(&e) = ids_host.iter().find(|&&e| e as usize >= experts) {
+            crate::bail!("moe_mmq_forward: expert {e} of {experts}")
+        }
+        let (xs, xl) = x.storage_and_layout();
+        let Storage::Vulkan(xs) = &*xs else {
+            crate::bail!("moe_mmq_forward: the weights are on Vulkan, x is not")
+        };
+        let Some(out) = q.moe_mm_forward(&self.shape, xs, xl, &ids_host, topk, per_choice)? else {
+            return Ok(None);
+        };
+        Ok(Some(Tensor::from_storage(
+            Storage::Vulkan(out),
+            (t, topk, n),
+            crate::op::BackpropOp::none(),
+            false,
+        )))
     }
 
     /// A mixture of experts' product for many tokens on Metal: `self` is `(experts, n, k)`, `x` `(T, k)` (each token's

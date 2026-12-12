@@ -405,6 +405,13 @@ fn variants() -> Vec<Variant> {
                 .define("COOPMAT")
                 .requires("GL_KHR_cooperative_matrix"),
         );
+        v.push(quant(format!("qmm_id_{t}"), "ggml/mul_mm_q.comp").define("MUL_MAT_ID"));
+        v.push(
+            quant(format!("qmm_id_cm_{t}"), "ggml/mul_mm_q.comp")
+                .define("COOPMAT")
+                .define("MUL_MAT_ID")
+                .requires("GL_KHR_cooperative_matrix"),
+        );
     }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {

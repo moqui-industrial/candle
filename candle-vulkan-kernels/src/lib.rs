@@ -115,6 +115,8 @@ mod tests {
                 "qrows",
                 "qmm",
                 "qmm_cm",
+                "qmm_id",
+                "qmm_id_cm",
             ] {
                 let name = format!("{form}_{t}");
                 let skipped = super::skipped().contains(&name.as_str());
