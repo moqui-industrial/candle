@@ -5,12 +5,16 @@
 // in K, a row is summed by 32 invocations striding K and reduced in shared memory, eight rows to a workgroup; with
 // MODE 1, for a matrix contiguous in its rows (a transposed one), each invocation sums one row, so that consecutive
 // invocations read consecutive elements. Elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind.
+//
+// NV vectors (as ggml's NUM_COLS, a product of a few rows: a decode step's grouped query heads) share each load of the
+// matrix: vector j's element k is at v_off + ... + j * v_js + k * v_ks, and its results at d[(z * NV + j) * R + r].
 
 #include "common.glsl"
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint NV = 1;
 
 #define ROW_LANES 32
 #define ROWS_PER_GROUP (WG_SIZE / ROW_LANES)
@@ -31,13 +35,14 @@ layout(push_constant) uniform Params {
     uint v_bs_outer;
     uint v_bs_inner;
     uint z_base;
+    uint v_js;
 } p;
 
 layout(binding = 0) readonly buffer M { A_T mat[]; };
 layout(binding = 1) readonly buffer V { A_T vec[]; };
 layout(binding = 2) writeonly buffer D { D_T d[]; };
 
-shared float partial[WG_SIZE];
+shared float partial[NV][WG_SIZE];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -50,23 +55,35 @@ void main() {
     if (MODE == 0) {
         const uint row = gl_WorkGroupID.x * ROWS_PER_GROUP + tid / ROW_LANES;
         const uint lane = tid % ROW_LANES;
-        float acc = 0.0;
+        float acc[NV];
+        [[unroll]] for (uint j = 0; j < NV; j++) {
+            acc[j] = 0.0;
+        }
         if (row < p.R) {
             const uint rb = m_base + row * p.m_rs;
             for (uint k = lane; k < p.K; k += ROW_LANES) {
-                acc = fma(A_LOAD(mat[rb + k * p.m_ks]), A_LOAD(vec[v_base + k * p.v_ks]), acc);
+                const float a = A_LOAD(mat[rb + k * p.m_ks]);
+                [[unroll]] for (uint j = 0; j < NV; j++) {
+                    acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+                }
             }
         }
-        partial[tid] = acc;
+        [[unroll]] for (uint j = 0; j < NV; j++) {
+            partial[j][tid] = acc[j];
+        }
         barrier();
         [[unroll]] for (uint s = ROW_LANES / 2; s > 0; s >>= 1) {
             if (lane < s) {
-                partial[tid] += partial[tid + s];
+                [[unroll]] for (uint j = 0; j < NV; j++) {
+                    partial[j][tid] += partial[j][tid + s];
+                }
             }
             barrier();
         }
         if (lane == 0 && row < p.R) {
-            d[z * p.R + row] = D_STORE(partial[tid]);
+            [[unroll]] for (uint j = 0; j < NV; j++) {
+                d[(z * NV + j) * p.R + row] = D_STORE(partial[j][tid]);
+            }
         }
     } else {
         const uint row = gl_WorkGroupID.x * WG_SIZE + tid;
@@ -74,10 +91,18 @@ void main() {
             return;
         }
         const uint rb = m_base + row * p.m_rs;
-        float acc = 0.0;
-        for (uint k = 0; k < p.K; k++) {
-            acc = fma(A_LOAD(mat[rb + k * p.m_ks]), A_LOAD(vec[v_base + k * p.v_ks]), acc);
+        float acc[NV];
+        [[unroll]] for (uint j = 0; j < NV; j++) {
+            acc[j] = 0.0;
         }
-        d[z * p.R + row] = D_STORE(acc);
+        for (uint k = 0; k < p.K; k++) {
+            const float a = A_LOAD(mat[rb + k * p.m_ks]);
+            [[unroll]] for (uint j = 0; j < NV; j++) {
+                acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NV; j++) {
+            d[(z * NV + j) * p.R + row] = D_STORE(acc[j]);
+        }
     }
 }
