@@ -1404,6 +1404,10 @@ pub fn sdpa_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Opt
         let (vs, vl) = v.storage_and_layout();
         if let (Storage::Vulkan(qs), Storage::Vulkan(ks), Storage::Vulkan(vs)) = (&*qs, &*ks, &*vs)
         {
+            use candle::backend::{BackendDevice, BackendStorage};
+            if !qs.device().same_device(ks.device()) || !qs.device().same_device(vs.device()) {
+                candle::bail!("sdpa_decode: q, k and v are on different devices")
+            }
             if let Some(out) = qs.sdpa_vector(ql, ks, kl, vs, vl, scale)? {
                 let (b, hq, sq, _) = ql.shape().dims4()?;
                 let dv = vl.dims()[3];

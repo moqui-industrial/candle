@@ -6,6 +6,7 @@
 
 use super::{kind, Push, VulkanStorage, WG_SIZE};
 use crate::{DType, Layout, Result};
+use std::sync::Arc;
 
 /// The rotary embeddings of candle-nn's `rotary_emb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +226,8 @@ impl VulkanStorage {
     /// `softmax(q k^T * scale) v` in f32 for q (`self`, contiguous, (b, hq, sq, d)), k (b, hkv, skv, d) and v
     /// (b, hkv, skv, dv), k and v views with their last dimension contiguous, hq a multiple of hkv. The output is
     /// (b, hq, sq, dv). None where the kernel does not cover the case (more than 16 query rows to a key/value head,
-    /// heads wider than 256 or no multiple of 4, an offset or stride no multiple of 4, another dtype).
+    /// heads wider than 256 or no multiple of 4, an offset or stride no multiple of 4, another dtype). An error where q,
+    /// k and v are not all on this device.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_vector(
         &self,
@@ -236,6 +238,9 @@ impl VulkanStorage {
         v_l: &Layout,
         scale: f32,
     ) -> Result<Option<Self>> {
+        if !Arc::ptr_eq(self.inner(), k.inner()) || !Arc::ptr_eq(self.inner(), v.inner()) {
+            crate::bail!("sdpa: q, k and v are on different Vulkan devices")
+        }
         if self.dtype != DType::F32 || k.dtype != DType::F32 || v.dtype != DType::F32 {
             return Ok(None);
         }

@@ -317,6 +317,7 @@ impl VulkanStorage {
                 && tile.shared_bytes(coopmat) <= caps.max_shared
                 && tile.block <= caps.max_workgroup_invocations
                 && tile.block <= caps.max_workgroup_size_x
+                && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
         };
         let cooperative = coopmat_shape
             .and_then(|shape| {

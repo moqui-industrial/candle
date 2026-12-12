@@ -276,7 +276,10 @@ impl QVulkanStorage {
         };
         if dense_dtype(self.dtype).is_some() {
             // x (m, k), cast to the weight's dtype (and made contiguous) where it differs, by the weight transposed,
-            // (k, n); the result in x's dtype. The weight is never cast whole.
+            // (k, n); the result in x's dtype. The weight is never cast whole, so an f32 x meets an F16 or BF16 weight
+            // in the weight's dtype: the products accumulate in f32 but the result is rounded to the weight's dtype
+            // before it is cast to f32 (where the CPU keeps f32). QMatMul makes these types dense tensors, so only a
+            // QTensor's own forward comes here.
             let xw = if s.dtype() != x.dtype() || !x_l.is_contiguous() {
                 Some(x.to_dtype(x_l, s.dtype())?)
             } else {

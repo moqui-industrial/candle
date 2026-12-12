@@ -86,18 +86,19 @@
 //! # Validation
 //!
 //! `CANDLE_VULKAN_VALIDATION=1` turns on the Khronos validation layer where it is installed; its
-//! reports go to standard output. Without root, unpack it from the distribution's package:
+//! messages go to standard error (written past a test harness's capture), and its errors are
+//! counted ([`validation_errors`]). With `CANDLE_VULKAN_VALIDATION=fatal`, as test runs should set
+//! it, the first error stops the process (an abort), so that the run fails. Without root, unpack
+//! the layer from the distribution's package:
 //!
 //! ```text
 //! apt-get download vulkan-validationlayers && dpkg -x vulkan-validationlayers_*.deb vvl
 //! export VK_LAYER_PATH=$PWD/vvl/usr/share/vulkan/explicit_layer.d
 //! export LD_LIBRARY_PATH=$PWD/vvl/usr/lib/x86_64-linux-gnu
-//! CANDLE_VULKAN_VALIDATION=1 VK_LAYER_VALIDATE_SYNC=1 cargo test -p candle-core --features vulkan --tests
+//! CANDLE_VULKAN_VALIDATION=fatal VK_LAYER_VALIDATE_SYNC=1 cargo test -p candle-core -p candle-nn --features vulkan --tests
 //! ```
 //!
-//! (`VK_LAYER_VALIDATE_SYNC=1` adds the synchronization checks.) Each error the layer reports is
-//! printed to standard error and counted ([`validation_errors`]), and stops the process (an abort)
-//! so that the test run fails, unless `CANDLE_VULKAN_VALIDATION=warn`. The suite reports nothing on the
+//! (`VK_LAYER_VALIDATE_SYNC=1` adds the synchronization checks.) The suite reports nothing on the
 //! RTX 5070 Ti, the RADV iGPU of a Ryzen 9900X, or lavapipe.
 //!
 //! # Profiling
@@ -800,7 +801,9 @@ impl VulkanStorage {
                     _ => 2,
                 };
                 let sg = format!("reduce_sg_{a}");
-                if !per_thread && self.inner().kernel(&sg).is_some() {
+                // The subgroup form's workgroup of 256 within the device's subgroup workgroup limit.
+                let fits = self.inner().caps.max_subgroup_workgroup >= WG_SIZE as u32;
+                if !per_thread && fits && self.inner().kernel(&sg).is_some() {
                     (sg, code)
                 } else {
                     (format!("reduce_{a}"), code)

@@ -338,5 +338,16 @@ fn sdpa_of_a_decode_step_agrees() -> Result<()> {
         .to_device(&device)?
         .transpose(2, 3)?;
     assert!(candle_nn::ops::sdpa_decode(&q, &kt, &kt, 1.0)?.is_none());
+    // q on one device and k and v on another is an error, where there are two.
+    if vulkan::list_devices()?.len() > 1 {
+        let other = (0..2)
+            .map(Device::new_vulkan)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .find(|d| !d.same_device(&device))
+            .expect("a second device");
+        let k_other = pseudo_random(&[1, 8, 4, 128], 1, 1.)?.to_device(&other)?;
+        assert!(candle_nn::ops::sdpa_decode(&q, &k_other, &k_other, 1.0).is_err());
+    }
     Ok(())
 }

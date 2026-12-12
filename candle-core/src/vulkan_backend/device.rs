@@ -100,13 +100,13 @@ fn type_rank(t: VulkanDeviceType) -> u32 {
 static VALIDATION_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// The errors the validation layer has reported since the process started, where `CANDLE_VULKAN_VALIDATION` turned it
-/// on. Each is also printed to standard error, and, unless `CANDLE_VULKAN_VALIDATION=warn`, stops the process (an
-/// abort), so that a test run under the layer fails on any error.
+/// on. Each is also printed to standard error as a warning is; with `CANDLE_VULKAN_VALIDATION=fatal` (as the test runs
+/// set it) the first stops the process (an abort), so that the run fails.
 pub fn validation_errors() -> u64 {
     VALIDATION_ERRORS.load(Ordering::SeqCst)
 }
 
-/// The validation layer's messages: errors counted, printed, and (unless `CANDLE_VULKAN_VALIDATION=warn`) fatal;
+/// The validation layer's messages: errors counted and printed, and with `CANDLE_VULKAN_VALIDATION=fatal` fatal;
 /// warnings printed.
 unsafe extern "system" fn validation_message(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -133,7 +133,7 @@ unsafe extern "system" fn validation_message(
     if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
         VALIDATION_ERRORS.fetch_add(1, Ordering::SeqCst);
         say("error");
-        if std::env::var_os("CANDLE_VULKAN_VALIDATION").is_none_or(|v| v != "warn") {
+        if std::env::var_os("CANDLE_VULKAN_VALIDATION").is_some_and(|v| v == "fatal") {
             // Unwinding out of this callback is not allowed; an abort stops the run where the error is.
             std::process::abort();
         }
@@ -193,7 +193,16 @@ fn create_instance() -> std::result::Result<Instance, String> {
             .pfn_user_callback(Some(validation_message));
         // SAFETY: the instance has the debug utils extension (above); the callback is a plain function that lives
         // as long as the program.
-        unsafe { loader.create_debug_utils_messenger(&info, None) }.ok()
+        match unsafe { loader.create_debug_utils_messenger(&info, None) } {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!(
+                    "vulkan: the validation layer is on but its messages cannot be caught ({e}): they are not \
+                     counted, and CANDLE_VULKAN_VALIDATION=fatal does not stop on them"
+                );
+                None
+            }
+        }
     };
     // SAFETY: the instance is valid.
     let physical = unsafe { instance.enumerate_physical_devices() }
