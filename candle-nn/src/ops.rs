@@ -1389,6 +1389,38 @@ impl candle::CustomOp3 for Sdpa {
     }
 }
 
+/// Attention of a few queries over a key/value cache, every query seeing every key with no mask (a decode step):
+/// `softmax(q k^T * scale) v` for `q (b, qhead, seq, hidden)` (contiguous) and the views `k (b, kv_head, kv_seq,
+/// hidden)` and `v (b, kv_head, kv_seq, v_hidden)`, grouped-query heads as [`sdpa`] takes them. `Ok(None)` where no
+/// kernel covers the case: a device other than Vulkan, or a case its kernel does not take (another dtype than f32,
+/// more than 16 query rows to a key/value head, heads wider than 256 or no multiple of 4, a key's values not
+/// contiguous); an error only where the device failed.
+pub fn sdpa_decode(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    {
+        use candle::Storage;
+        let (qs, ql) = q.storage_and_layout();
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        if let (Storage::Vulkan(qs), Storage::Vulkan(ks), Storage::Vulkan(vs)) = (&*qs, &*ks, &*vs)
+        {
+            if let Some(out) = qs.sdpa_vector(ql, ks, kl, vs, vl, scale)? {
+                let (b, hq, sq, _) = ql.shape().dims4()?;
+                let dv = vl.dims()[3];
+                return Ok(Some(Tensor::from_storage(
+                    Storage::Vulkan(out),
+                    (b, hq, sq, dv),
+                    candle::op::BackpropOp::none(),
+                    false,
+                )));
+            }
+        }
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = (q, k, v, scale);
+    Ok(None)
+}
+
 /// Scaled dot product attention with a fused kernel.
 ///
 /// Computes softmax(qk^T*scale)v.

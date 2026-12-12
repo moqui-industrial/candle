@@ -285,18 +285,22 @@ fn attention_reference(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result
 fn sdpa_of_a_decode_step_agrees() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
-    for (b, hq, hkv, sq, d, skv) in [
-        (1, 32, 8, 1, 128, 1),
-        (1, 32, 8, 1, 128, 33),
-        (1, 32, 8, 1, 128, 600),
-        (2, 8, 2, 3, 64, 70),
-        (1, 16, 1, 1, 64, 5),
+    // (batch, query heads, key/value heads, queries, key width, value width, keys): 16 query rows to a key/value head
+    // at the widest heads (the chunk halved to fit 32 KiB of shared memory), values wider than keys.
+    for (b, hq, hkv, sq, d, dv, skv) in [
+        (1, 32, 8, 1, 128, 128, 1),
+        (1, 32, 8, 1, 128, 128, 33),
+        (1, 32, 8, 1, 128, 128, 600),
+        (2, 8, 2, 3, 64, 64, 70),
+        (1, 16, 1, 1, 64, 64, 5),
+        (1, 16, 1, 1, 256, 256, 300),
+        (1, 8, 2, 2, 64, 128, 50),
     ] {
         let cap = skv + 7;
         let q = pseudo_random(&[b, hq, sq, d], 1, 1.)?;
         // The cache's buffers hold more positions than it has: k and v are views of their first skv.
         let kc = pseudo_random(&[b, hkv, cap, d], 2, 1.)?;
-        let vc = pseudo_random(&[b, hkv, cap, d], 3, 1.)?;
+        let vc = pseudo_random(&[b, hkv, cap, dv], 3, 1.)?;
         let (k, v) = (kc.narrow(2, 0, skv)?, vc.narrow(2, 0, skv)?);
         let scale = 1. / (d as f64).sqrt();
         let want = attention_reference(&q, &k, &v, scale)?;
@@ -316,12 +320,23 @@ fn sdpa_of_a_decode_step_agrees() -> Result<()> {
         agree(
             &want,
             &got,
-            &format!("sdpa b {b} hq {hq} hkv {hkv} sq {sq} d {d} skv {skv}"),
+            &format!("sdpa b {b} hq {hq} hkv {hkv} sq {sq} d {d} dv {dv} skv {skv}"),
         )?;
+        // sdpa_decode gives the same, as an option.
+        let again = candle_nn::ops::sdpa_decode(&q.to_device(&device)?, &kg, &vg, scale as f32)?;
+        agree(&want, &again.expect("covered"), "sdpa_decode")?;
     }
     // A case the kernel does not take is an error, not a wrong answer.
     let q = pseudo_random(&[1, 32, 1, 128], 1, 1.)?.to_device(&device)?;
     let k = pseudo_random(&[1, 8, 4, 128], 1, 1.)?.to_device(&device)?;
     assert!(candle_nn::ops::sdpa(&q, &k, &k, None, true, 1.0, 1.0).is_err());
+    // A case sdpa_decode does not cover is None: f16, and a key's values not contiguous.
+    let q16 = q.to_dtype(DType::F16)?;
+    let k16 = k.to_dtype(DType::F16)?;
+    assert!(candle_nn::ops::sdpa_decode(&q16, &k16, &k16, 1.0)?.is_none());
+    let kt = pseudo_random(&[1, 8, 128, 4], 1, 1.)?
+        .to_device(&device)?
+        .transpose(2, 3)?;
+    assert!(candle_nn::ops::sdpa_decode(&q, &kt, &kt, 1.0)?.is_none());
     Ok(())
 }

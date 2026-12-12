@@ -7,19 +7,20 @@
 //
 // q is contiguous (b, hkv, G, D); k and v are views (b, hkv, skv, D or DV), their last dim contiguous; the output is
 // contiguous (b, hkv, G, DV). Every width, offset and stride is a multiple of 4: the values move as vec4. The partials
-// are, for each (b, kv head, chunk), G rows of DV values, then G maxima and G sums.
+// are, for each (b, kv head, chunk), G rows of DV values, then G maxima and G sums. The shared memory is sized by the
+// specialization constants, which the host keeps within the device's limit.
 
 #extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 #define WG 128
-// The most floats of a chunk's keys or values (CH * max(D, DV)), and of the query rows (G * D).
-#define CHUNK_FLOATS 4096
-#define Q_FLOATS 4096
 
 layout(constant_id = 0) const uint CH = 32; // keys to a chunk
 layout(constant_id = 1) const uint G = 4; // query rows to a key/value head
+layout(constant_id = 2) const uint D4 = 32; // the key width in vec4s
+layout(constant_id = 3) const uint DV4 = 32; // the value width in vec4s
+layout(constant_id = 4) const uint SKV = 32 * 33; // vec4s of a chunk: CH * (max(D4, DV4) + 1)
 
 layout(push_constant) uniform Params {
     uint D;
@@ -37,6 +38,7 @@ layout(push_constant) uniform Params {
     uint v_bs0;
     uint v_bs1;
     uint v_ts;
+    uint heads; // b * hkv, for the reduction's grid
 } p;
 
 #if defined(SPLIT)
@@ -45,10 +47,10 @@ layout(binding = 1) readonly buffer K { vec4 k[]; };
 layout(binding = 2) readonly buffer V { vec4 v[]; };
 layout(binding = 3) writeonly buffer P { float part[]; };
 
-shared vec4 sq_[Q_FLOATS / 4];
+shared vec4 sq_[G * D4];
 // A chunk of keys (each row padded by one vec4, so that the invocations of one row's keys read different banks), then
 // of values.
-shared vec4 skv_[CHUNK_FLOATS / 4 + CH];
+shared vec4 skv_[SKV];
 shared float ss[G * CH];
 
 void main() {
@@ -59,17 +61,17 @@ void main() {
     const uint head = b * p.hkv + kv;
     const uint t0 = chunk * CH;
     const uint n = min(CH, p.skv - t0);
-    const uint d4 = p.D / 4;
-    const uint dv4 = p.DV / 4;
+    const uint d4 = D4;
+    const uint dv4 = DV4;
 
-    [[unroll]] for (uint i = 0; i < Q_FLOATS / 4 / WG; i++) {
+    [[unroll]] for (uint i = 0; i < (G * D4 + WG - 1) / WG; i++) {
         const uint e = i * WG + tid;
         if (e < G * d4) {
             sq_[e] = q[(p.q_off + head * G * p.D) / 4 + e] * p.scale;
         }
     }
     const uint kb = (p.k_off + b * p.k_bs0 + kv * p.k_bs1) / 4;
-    [[unroll]] for (uint i = 0; i < CHUNK_FLOATS / 4 / WG; i++) {
+    [[unroll]] for (uint i = 0; i < (SKV + WG - 1) / WG; i++) {
         const uint e = i * WG + tid;
         if (e < n * d4) {
             const uint t = e / d4;
@@ -110,7 +112,7 @@ void main() {
         part[pb + G * p.DV + G + tid] = l;
     }
     const uint vb = (p.v_off + b * p.v_bs0 + kv * p.v_bs1) / 4;
-    [[unroll]] for (uint i = 0; i < CHUNK_FLOATS / 4 / WG; i++) {
+    [[unroll]] for (uint i = 0; i < (SKV + WG - 1) / WG; i++) {
         const uint e = i * WG + tid;
         if (e < n * dv4) {
             const uint t = e / dv4;
@@ -138,6 +140,10 @@ layout(binding = 1) writeonly buffer O { float o[]; };
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint head = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    // The grid is rounded up to whole rows of workgroups.
+    if (head >= p.heads) {
+        return;
+    }
     const uint stride = G * (p.DV + 2);
     const uint base = head * p.chunks * stride;
     for (uint e = tid; e < G * p.DV; e += WG) {

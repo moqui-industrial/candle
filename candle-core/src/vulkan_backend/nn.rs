@@ -82,7 +82,8 @@ impl VulkanStorage {
             cols,
             caps.subgroup_size,
             caps.max_workgroup_invocations
-                .min(caps.max_workgroup_size_x),
+                .min(caps.max_workgroup_size_x)
+                .min(caps.max_subgroup_workgroup),
         );
         // The subgroup form needs whole subgroups of the size it runs at.
         let kernel = match inner.kernel(&format!("{name}_sg_{a}")) {
@@ -296,9 +297,17 @@ impl VulkanStorage {
                     .map(|(n, s)| n.saturating_sub(1) * s)
                     .sum::<usize>()
         };
-        // A chunk's keys or values fill at most 4096 floats of shared memory.
-        let ch = (4096 / d.max(dv)).min(64);
-        let ch = 1usize << ch.ilog2();
+        // Chunks of up to 64 keys, of at most 4096 floats of keys or values, halved until the kernel's shared memory
+        // (the query rows, a chunk with each key's row padded by 4 floats, the scores) fits the device.
+        let (d4, dv4) = (d / 4, dv / 4);
+        let shared = |ch: usize| 16 * (g * d4 + ch * (d4.max(dv4) + 1)) + 4 * g * ch;
+        let mut ch = 1usize << (4096 / d.max(dv)).min(64).ilog2();
+        while ch > 1 && shared(ch) > self.inner().caps.max_shared as usize {
+            ch /= 2;
+        }
+        if shared(ch) > self.inner().caps.max_shared as usize {
+            return Ok(None);
+        }
         let chunks = skv.div_ceil(ch);
         let parts = b * hkv * chunks * g * (dv + 2);
         if ![
@@ -344,8 +353,10 @@ impl VulkanStorage {
             .u(v_l.start_offset() as u32)
             .u(vstr[0] as u32)
             .u(vstr[1] as u32)
-            .u(vstr[2] as u32);
-        let specs = [ch as u32, g as u32];
+            .u(vstr[2] as u32)
+            .u(heads as u32);
+        let skv4 = ch * (d4.max(dv4) + 1);
+        let specs = [ch as u32, g as u32, d4 as u32, dv4 as u32, skv4 as u32];
         inner.dispatch_with(
             split,
             &specs,
