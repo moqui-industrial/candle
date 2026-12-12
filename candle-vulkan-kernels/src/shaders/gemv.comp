@@ -3,8 +3,9 @@
 // candle's products with one row (m = 1) or one column (n = 1), where a tiled product would waste most of its tile.
 // The shape of ggml-vulkan's mul_mat_vec.comp (llama.cpp, MIT; see LICENSE-ggml): with MODE 0, for a matrix contiguous
 // in K, a row is summed by 32 invocations striding K and reduced in shared memory, eight rows to a workgroup; with
-// MODE 1, for a matrix contiguous in its rows (a transposed one), each invocation sums one row, so that consecutive
-// invocations read consecutive elements. Elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind.
+// MODE 1, for a matrix contiguous in its rows (a transposed one), 32 consecutive rows go to a workgroup, so that
+// consecutive invocations read consecutive elements, and each row's sum is split eight ways along K. Elements are f32,
+// f16 or bf16 (A_KIND, D_KIND), all of one kind.
 //
 // NV vectors (as ggml's NUM_COLS, a product of a few rows: a decode step's grouped query heads) share each load of the
 // matrix: vector j's element k is at v_off + ... + j * v_js + k * v_ks, and its results at d[(z * NV + j) * R + r].
@@ -86,23 +87,39 @@ void main() {
             }
         }
     } else {
-        const uint row = gl_WorkGroupID.x * WG_SIZE + tid;
-        if (row >= p.R) {
-            return;
-        }
-        const uint rb = m_base + row * p.m_rs;
+        // ROW_LANES consecutive rows to a workgroup, read together at each k, and K split ROWS_PER_GROUP ways over
+        // the workgroup's lanes of each row, summed in shared memory.
+        const uint row = gl_WorkGroupID.x * ROW_LANES + tid % ROW_LANES;
+        const uint part = tid / ROW_LANES;
         float acc[NV];
         [[unroll]] for (uint j = 0; j < NV; j++) {
             acc[j] = 0.0;
         }
-        for (uint k = 0; k < p.K; k++) {
-            const float a = A_LOAD(mat[rb + k * p.m_ks]);
-            [[unroll]] for (uint j = 0; j < NV; j++) {
-                acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+        if (row < p.R) {
+            const uint rb = m_base + row * p.m_rs;
+            for (uint k = part; k < p.K; k += ROWS_PER_GROUP) {
+                const float a = A_LOAD(mat[rb + k * p.m_ks]);
+                [[unroll]] for (uint j = 0; j < NV; j++) {
+                    acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+                }
             }
         }
         [[unroll]] for (uint j = 0; j < NV; j++) {
-            d[(z * NV + j) * p.R + row] = D_STORE(acc[j]);
+            partial[j][tid] = acc[j];
+        }
+        barrier();
+        [[unroll]] for (uint s = ROWS_PER_GROUP / 2; s > 0; s >>= 1) {
+            if (part < s) {
+                [[unroll]] for (uint j = 0; j < NV; j++) {
+                    partial[j][tid] += partial[j][tid + s * ROW_LANES];
+                }
+            }
+            barrier();
+        }
+        if (part == 0 && row < p.R) {
+            [[unroll]] for (uint j = 0; j < NV; j++) {
+                d[(z * NV + j) * p.R + row] = D_STORE(partial[j][tid]);
+            }
         }
     }
 }

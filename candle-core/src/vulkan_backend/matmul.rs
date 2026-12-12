@@ -440,7 +440,8 @@ impl VulkanStorage {
         // Rows contiguous in k (or one k) are summed across invocations; others one to an
         // invocation, so that the invocations read along the rows.
         let mode = if m_ks == 1 || k == 1 { 0 } else { 1 };
-        let rows_per_group = if mode == 0 { 8 } else { 256 };
+        // Eight rows to a workgroup in mode 0, 32 in mode 1 (gemv.comp's ROWS_PER_GROUP and ROW_LANES).
+        let rows_per_group = if mode == 0 { 8 } else { 32 };
         let gx = rows.div_ceil(rows_per_group);
         if gx > self.inner().caps.max_groups_x as usize {
             return Ok(false);
