@@ -31,9 +31,14 @@ fn contiguous_offset(l: &Layout) -> Option<u32> {
     u32::try_from(l.start_offset()).ok()
 }
 
-/// The workgroup size for a row of `cols`: a power of two from 32 to 256, about half the row.
-fn row_block(cols: usize) -> u32 {
-    (cols.next_power_of_two() / 2).clamp(32, 256) as u32
+/// The workgroup size for a row of `cols`: a power of two from 32 to 1024 (or the device's most), about a quarter of
+/// the row, so that each invocation has a few elements, and at least one subgroup of `subgroup`.
+fn row_block(cols: usize, subgroup: u32, most: u32) -> u32 {
+    let most = 1u32 << most.min(1024).ilog2();
+    ((cols.next_power_of_two() / 4) as u32)
+        .clamp(32, most)
+        .max(subgroup.next_power_of_two())
+        .min(most)
 }
 
 impl VulkanStorage {
@@ -71,7 +76,20 @@ impl VulkanStorage {
         if u32::try_from(n + x_off as usize).is_err() {
             return Ok(None);
         }
-        let Some(kernel) = self.inner().kernel(&format!("{name}_{a}")) else {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        let block = row_block(
+            cols,
+            caps.subgroup_size,
+            caps.max_workgroup_invocations
+                .min(caps.max_workgroup_size_x),
+        );
+        // The subgroup form needs whole subgroups of the size it runs at.
+        let kernel = match inner.kernel(&format!("{name}_sg_{a}")) {
+            Some(k) if block.is_multiple_of(caps.subgroup_size) => Some(k),
+            _ => inner.kernel(&format!("{name}_{a}")),
+        };
+        let Some(kernel) = kernel else {
             return Ok(None);
         };
         let rows = n.checked_div(cols).unwrap_or(0);
@@ -92,7 +110,7 @@ impl VulkanStorage {
             buffers.push(&out.buffer);
             self.inner().dispatch_with(
                 kernel,
-                &[row_block(cols)],
+                &[block],
                 &buffers,
                 &push.0,
                 [grid[0], grid[1], 1],

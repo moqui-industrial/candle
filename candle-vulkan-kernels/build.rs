@@ -228,6 +228,15 @@ fn variants() -> Vec<Variant> {
                     .define("NATIVE_F16")
                     .need(kind_needs(a)),
             );
+            v.push(
+                Variant::new(format!("{name}_sg_{a}"), "rows.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define(define)
+                    .define("NATIVE_F16")
+                    .define("SUBGROUP")
+                    .need(kind_needs(a)),
+            );
         }
         v.push(
             Variant::new(format!("rope_{a}"), "rope.comp")
