@@ -98,6 +98,12 @@
 //! (`VK_LAYER_VALIDATE_SYNC=1` adds the synchronization checks.) The suite reports nothing on the
 //! RTX 5070 Ti, the RADV iGPU of a Ryzen 9900X, or lavapipe.
 //!
+//! # Profiling
+//!
+//! With `CANDLE_VULKAN_PROFILE=1` set when a device opens, a GPU timestamp is written after each
+//! command, and [`take_profile`] gives the GPU time by kernel since its last call, and the host's
+//! waits for the GPU at sync points. The timestamps cost a little time of their own.
+//!
 //! `CANDLE_VULKAN_DEVICE=n` picks the device the tests run on, and
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
@@ -120,7 +126,7 @@ pub use crate::vulkan_shared::{
     fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
     VulkanDeviceType,
 };
-pub use device::{list_devices, save_pipeline_caches, set_pipeline_cache_path};
+pub use device::{list_devices, save_pipeline_caches, set_pipeline_cache_path, take_profile};
 pub use nn::RopeKind;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).

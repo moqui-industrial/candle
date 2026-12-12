@@ -356,3 +356,8 @@ impl VulkanStorage {
         Err(Error::NotCompiledWithVulkanSupport)
     }
 }
+
+/// The GPU time by kernel: none, without Vulkan.
+pub fn take_profile() -> Vec<(&'static str, u64, f64)> {
+    Vec::new()
+}
