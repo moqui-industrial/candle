@@ -258,3 +258,70 @@ fn uncovered_cases_fall_back() -> Result<()> {
     assert!(vulkan::fallback_count("softmax-last-dim") > before);
     Ok(())
 }
+
+/// Attention as the CPU computes it: grouped key/value heads repeated, softmax(q k^T * scale) v.
+fn attention_reference(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+    let (b, hq, sq, _) = q.dims4()?;
+    let (_, hkv, skv, d) = k.dims4()?;
+    let dv = v.dim(3)?;
+    let groups = hq / hkv;
+    let expand = |t: &Tensor, w: usize| -> Result<Tensor> {
+        t.unsqueeze(2)?
+            .broadcast_as((b, hkv, groups, skv, w))?
+            .contiguous()?
+            .reshape((b, hq, skv, w))
+    };
+    let (k, v) = (expand(k, d)?, expand(v, dv)?);
+    let scores = (q.contiguous()?.matmul(&k.t()?.contiguous()?)? * scale)?;
+    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    let out = probs.matmul(&v)?;
+    assert_eq!(out.dims(), &[b, hq, sq, dv]);
+    Ok(out)
+}
+
+/// sdpa of a few queries over a key/value cache's view (a decode step), grouped-query heads, keys that are no
+/// multiple of a chunk, heads of 64 and 128, one and several queries and batches.
+#[test]
+fn sdpa_of_a_decode_step_agrees() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for (b, hq, hkv, sq, d, skv) in [
+        (1, 32, 8, 1, 128, 1),
+        (1, 32, 8, 1, 128, 33),
+        (1, 32, 8, 1, 128, 600),
+        (2, 8, 2, 3, 64, 70),
+        (1, 16, 1, 1, 64, 5),
+    ] {
+        let cap = skv + 7;
+        let q = pseudo_random(&[b, hq, sq, d], 1, 1.)?;
+        // The cache's buffers hold more positions than it has: k and v are views of their first skv.
+        let kc = pseudo_random(&[b, hkv, cap, d], 2, 1.)?;
+        let vc = pseudo_random(&[b, hkv, cap, d], 3, 1.)?;
+        let (k, v) = (kc.narrow(2, 0, skv)?, vc.narrow(2, 0, skv)?);
+        let scale = 1. / (d as f64).sqrt();
+        let want = attention_reference(&q, &k, &v, scale)?;
+        let (kg, vg) = (
+            kc.to_device(&device)?.narrow(2, 0, skv)?,
+            vc.to_device(&device)?.narrow(2, 0, skv)?,
+        );
+        let got = candle_nn::ops::sdpa(
+            &q.to_device(&device)?,
+            &kg,
+            &vg,
+            None,
+            false,
+            scale as f32,
+            1.0,
+        )?;
+        agree(
+            &want,
+            &got,
+            &format!("sdpa b {b} hq {hq} hkv {hkv} sq {sq} d {d} skv {skv}"),
+        )?;
+    }
+    // A case the kernel does not take is an error, not a wrong answer.
+    let q = pseudo_random(&[1, 32, 1, 128], 1, 1.)?.to_device(&device)?;
+    let k = pseudo_random(&[1, 8, 4, 128], 1, 1.)?.to_device(&device)?;
+    assert!(candle_nn::ops::sdpa(&q, &k, &k, None, true, 1.0, 1.0).is_err());
+    Ok(())
+}

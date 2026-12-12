@@ -1117,6 +1117,30 @@ impl candle::CustomOp3 for Sdpa {
         candle::bail!("SDPA has no cpu impl")
     }
 
+    /// A few queries over a key/value cache with no mask (a decode step), on candle's Vulkan kernel; nothing else
+    /// on Vulkan yet.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        q: &candle::VulkanStorage,
+        q_l: &Layout,
+        k: &candle::VulkanStorage,
+        k_l: &Layout,
+        v: &candle::VulkanStorage,
+        v_l: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if self.mask.is_none() && !self.do_causal && self.softcapping == 1.0 {
+            if let Some(out) = q.sdpa_vector(q_l, k, k_l, v, v_l, self.scale)? {
+                let (b, hq, sq, _) = q_l.shape().dims4()?;
+                let dv = v_l.dims()[3];
+                return Ok((out, Shape::from((b, hq, sq, dv))));
+            }
+        }
+        candle::bail!(
+            "sdpa on Vulkan takes f32 queries (at most 16 a key/value head) with no mask, causal masking or softcapping"
+        )
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,

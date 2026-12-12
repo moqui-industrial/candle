@@ -220,6 +220,149 @@ impl VulkanStorage {
         Ok(Some(out))
     }
 
+    /// candle-nn's `sdpa` of a few queries over a key/value cache, every query seeing every key (a decode step):
+    /// `softmax(q k^T * scale) v` in f32 for q (`self`, contiguous, (b, hq, sq, d)), k (b, hkv, skv, d) and v
+    /// (b, hkv, skv, dv), k and v views with their last dimension contiguous, hq a multiple of hkv. The output is
+    /// (b, hq, sq, dv). None where the kernel does not cover the case (more than 16 query rows to a key/value head,
+    /// heads wider than 256 or no multiple of 4, an offset or stride no multiple of 4, another dtype).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_vector(
+        &self,
+        q_l: &Layout,
+        k: &Self,
+        k_l: &Layout,
+        v: &Self,
+        v_l: &Layout,
+        scale: f32,
+    ) -> Result<Option<Self>> {
+        if self.dtype != DType::F32 || k.dtype != DType::F32 || v.dtype != DType::F32 {
+            return Ok(None);
+        }
+        let Some(q_off) = contiguous_offset(q_l) else {
+            return Ok(None);
+        };
+        let (&[b, hq, sq, d], &[kb, hkv, skv, kd], &[vb, vh, vs, dv]) =
+            (q_l.dims(), k_l.dims(), v_l.dims())
+        else {
+            return Ok(None);
+        };
+        if kb != b
+            || vb != b
+            || vh != hkv
+            || vs != skv
+            || kd != d
+            || hkv == 0
+            || !hq.is_multiple_of(hkv)
+        {
+            return Ok(None);
+        }
+        let g = hq / hkv * sq;
+        let (ks, vstr) = (k_l.stride(), v_l.stride());
+        if g == 0
+            || g > 16
+            || d == 0
+            || d > 256
+            || dv == 0
+            || dv > 256
+            || skv == 0
+            || ks[3] != 1
+            || vstr[3] != 1
+        {
+            return Ok(None);
+        }
+        // The kernel moves values four at a time.
+        let fours = [
+            d,
+            dv,
+            q_off as usize,
+            k_l.start_offset(),
+            ks[0],
+            ks[1],
+            ks[2],
+            v_l.start_offset(),
+            vstr[0],
+            vstr[1],
+            vstr[2],
+        ];
+        if !fours.iter().all(|v| v.is_multiple_of(4)) {
+            return Ok(None);
+        }
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        let extent = |l: &Layout| {
+            l.start_offset()
+                + l.dims()
+                    .iter()
+                    .zip(l.stride())
+                    .map(|(n, s)| n.saturating_sub(1) * s)
+                    .sum::<usize>()
+        };
+        // A chunk's keys or values fill at most 4096 floats of shared memory.
+        let ch = (4096 / d.max(dv)).min(64);
+        let ch = 1usize << ch.ilog2();
+        let chunks = skv.div_ceil(ch);
+        let parts = b * hkv * chunks * g * (dv + 2);
+        if ![
+            extent(q_l),
+            extent(k_l),
+            extent(v_l),
+            parts,
+            b * hq * sq * dv,
+        ]
+        .iter()
+        .all(|v| fits(*v))
+        {
+            return Ok(None);
+        }
+        let inner = self.inner();
+        let (Some(split), Some(reduce)) = (
+            inner.kernel("sdpa_vec_split_f32"),
+            inner.kernel("sdpa_vec_reduce_f32"),
+        ) else {
+            return Ok(None);
+        };
+        let heads = b * hkv;
+        let Some(grid) = self.device.grid(heads) else {
+            return Ok(None);
+        };
+        if chunks > inner.caps.max_groups_x as usize || hkv > 65535 || b > 65535 {
+            return Ok(None);
+        }
+        let part = self.device.alloc_storage(parts, DType::F32)?;
+        let out = self.device.alloc_storage(b * hq * sq * dv, DType::F32)?;
+        let push = Push::default()
+            .u(d as u32)
+            .u(dv as u32)
+            .u(skv as u32)
+            .u(hkv as u32)
+            .u(chunks as u32)
+            .f(scale)
+            .u(q_off)
+            .u(k_l.start_offset() as u32)
+            .u(ks[0] as u32)
+            .u(ks[1] as u32)
+            .u(ks[2] as u32)
+            .u(v_l.start_offset() as u32)
+            .u(vstr[0] as u32)
+            .u(vstr[1] as u32)
+            .u(vstr[2] as u32);
+        let specs = [ch as u32, g as u32];
+        inner.dispatch_with(
+            split,
+            &specs,
+            &[&self.buffer, &k.buffer, &v.buffer, &part.buffer],
+            &push.0,
+            [chunks as u32, hkv as u32, b as u32],
+        )?;
+        inner.dispatch_with(
+            reduce,
+            &specs,
+            &[&part.buffer, &out.buffer],
+            &push.0,
+            [grid[0], grid[1], 1],
+        )?;
+        Ok(Some(out))
+    }
+
     /// candle-nn's `sigmoid`, `1 / (1 + exp(-x))`, of a tensor of any layout.
     pub fn sigmoid(&self, l: &Layout) -> Result<Option<Self>> {
         if float_kind(self.dtype).is_none() {
