@@ -152,14 +152,16 @@ fn fused_vulkan() -> Result<()> {
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
-    // An f32 cache, and on a GPU an f16 one (its keys and values rounded: to 5e-3) and an e4m3 one (3 bits of mantissa,
-    // a relative step of 1/16: outputs within 0.04 to 0.11 of these random rows' over a few positions, to 0.2).
-    let dtypes: &[(DType, f32)] = if !device.is_cpu() {
-        &[(DType::F32, 1e-4), (DType::F16, 5e-3), (DType::F8E4M3, 0.2)]
+    // An f32 cache, and on a GPU an f16 one and an e4m3 one. The reference reads the cache as it was stored, so each
+    // cache's attention is held to f32's tolerance (the products' order of sums); the writes' rounding is checked apart
+    // (attention_of's kv_write check).
+    let dtypes: &[DType] = if !device.is_cpu() {
+        &[DType::F32, DType::F16, DType::F8E4M3]
     } else {
-        &[(DType::F32, 1e-4)]
+        &[DType::F32]
     };
-    for &(dtype, tolerance) in dtypes {
+    let tolerance = 1e-4f32;
+    for &dtype in dtypes {
         for t in [3, 1] {
             attention_of(device, t, 4, 2, 64, 16, 5, 16, dtype, tolerance)?;
             // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
@@ -219,7 +221,22 @@ fn attention_of(
         rot,
     };
     let (eps, theta) = (1e-6f32, 10_000f64);
-    let r = |s: &[usize]| Tensor::randn(0f32, 1.0, s, device);
+    // Values of unit variance from a seed of the case and a count, the same on every run and device.
+    let seed = std::cell::Cell::new((t * 1_000_003 + h * 7919 + d * 131 + pos0 * 17 + cap) as u64);
+    let r = |s: &[usize]| -> Result<Tensor> {
+        seed.set(seed.get() + 1);
+        let mut x = seed.get().wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let n: usize = s.iter().product();
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.) * 3f32.sqrt()
+            })
+            .collect();
+        Tensor::from_vec(v, s, device)
+    };
     let (qg, k, v) = (r(&[t, h * 2 * d])?, r(&[t, hk * d])?, r(&[t, hk, d])?);
     let (qn, kn) = (r(&[d])?, r(&[d])?);
     let inv: Vec<f32> = (0..rot / 2)
@@ -264,20 +281,23 @@ fn attention_of(
     let (old_k, old_v) = (r(&[pos0, hk, d])?, r(&[pos0, hk, d])?);
     kv_write(&cache, &old_k, &old_v, 0)?;
     kv_write(&cache, &kr, &v, pos0)?;
-    let all_k = Tensor::cat(&[&old_k, &kr], 0)?; // (pos0 + t, hk, d)
-    let all_v = Tensor::cat(&[&old_v, &v], 0)?;
-    // Relative to the key (at least 1): e4m3 rounds to within half its step, a sixteenth of the value.
-    let want_k = all_k.transpose(0, 1)?;
-    let written = (cache.get(0)?.narrow(1, 0, pos0 + t)?.to_dtype(DType::F32)? - &want_k)?
+    // Relative to the key (at least 1): f16 rounds to within 2^-11 of the value, e4m3 to within half its step, a
+    // sixteenth.
+    let want_k = Tensor::cat(&[&old_k, &kr], 0)?.transpose(0, 1)?;
+    // The keys and values as the cache holds them, (pos0 + t, hk, d): what the attention reads.
+    let stored = cache.to_dtype(DType::F32)?;
+    let all_k = stored.get(0)?.narrow(1, 0, pos0 + t)?.transpose(0, 1)?;
+    let all_v = stored.get(1)?.narrow(1, 0, pos0 + t)?.transpose(0, 1)?;
+    let written = (stored.get(0)?.narrow(1, 0, pos0 + t)? - &want_k)?
         .abs()?
         .div(&want_k.abs()?.maximum(1f64)?)?
         .flatten_all()?
         .max(0)?
         .to_scalar::<f32>()?;
-    let key_tolerance = if dtype == DType::F8E4M3 {
-        0.07
-    } else {
-        tolerance
+    let key_tolerance = match dtype {
+        DType::F8E4M3 => 0.07,
+        DType::F16 => 1e-3,
+        _ => 1e-6,
     };
     assert!(
         written < key_tolerance,
@@ -382,7 +402,7 @@ fn attention_of(
     // QSA's own lists: 4 best blocks of 4 by random scores, and each token's incomplete block.
     let blocks = (pos0 + t) / 4 + 1;
     if (pos0 + t) / 4 > 4 {
-        let scores = Tensor::rand(0f32, 1.0, (t, blocks), device)?;
+        let scores = r(&[t, blocks])?;
         let sel = candle_nn::fused::qsa_select(&scores, pos0, 4, 4)?;
         check(&sel, 4, "QSA's picks")?;
     }
