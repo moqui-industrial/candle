@@ -31,7 +31,7 @@ const SUBMIT_FIRST: u32 = 16;
 /// Descriptor sets in each descriptor pool.
 const SETS_PER_POOL: u32 = 256;
 /// The most storage buffers a kernel binds.
-const MAX_BINDINGS: usize = 4;
+const MAX_BINDINGS: usize = 8;
 /// The push constant block every pipeline layout declares, in bytes (the least any device offers).
 pub(crate) const PUSH_BYTES: usize = 128;
 /// The most specialization constants a pipeline sets (ids 0 up).
@@ -355,6 +355,9 @@ pub(crate) struct Caps {
     /// The most invocations a workgroup of a subgroup kernel may have: the required subgroup size times
     /// maxComputeWorkgroupSubgroups, where the size is required; else no further limit.
     pub(crate) max_subgroup_workgroup: u32,
+    /// The most storage buffers a kernel may bind here: MAX_BINDINGS, or the device's
+    /// maxPerStageDescriptorStorageBuffers where that is less (4 at the least).
+    pub(crate) max_bindings: usize,
 }
 
 impl Caps {
@@ -866,6 +869,8 @@ impl DeviceInner {
             max_subgroup_workgroup: required_subgroup_size.map_or(u32::MAX, |size| {
                 size.saturating_mul(p13.max_compute_workgroup_subgroups)
             }),
+            max_bindings: MAX_BINDINGS
+                .min(limits.max_per_stage_descriptor_storage_buffers as usize),
         };
         tracing::debug!("vulkan: {}: {caps:?}", info.name);
 
@@ -1005,7 +1010,7 @@ impl DeviceInner {
         // Descriptor set and pipeline layouts, by the number of storage buffers.
         let mut set_layouts = Vec::new();
         let mut pipeline_layouts = Vec::new();
-        for n in 0..=MAX_BINDINGS {
+        for n in 0..=caps.max_bindings {
             let bindings: Vec<_> = (0..n as u32)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -1460,6 +1465,12 @@ impl DeviceInner {
         debug_assert!(push.len() * 4 <= PUSH_BYTES);
         self.check_lost()?;
         let n = buffers.len();
+        if n > self.caps.max_bindings {
+            return Err(Error::Vulkan(format!(
+                "{}: {} binds {n} storage buffers, past the {} a kernel may bind here",
+                self.info.name, kernel.name, self.caps.max_bindings
+            )));
+        }
         let pipeline = self.pipeline(kernel, specs, n)?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;

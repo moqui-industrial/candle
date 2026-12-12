@@ -125,6 +125,29 @@ fn fused_metal() -> Result<()> {
     run(&Device::new_metal(0)?)
 }
 
+/// That none of `ops` ran on the CPU in this process.
+#[cfg(feature = "vulkan")]
+fn none_on_cpu(ops: &[&str]) {
+    for op in ops {
+        assert_eq!(candle::vulkan::fallback_count(op), 0, "{op} ran on the CPU");
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn fused_vulkan() -> Result<()> {
+    run(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&[
+        "causal-conv1d",
+        "topk-softmax",
+        "silu-mul",
+        "silu-scaled-prefix",
+        "weighted-sum",
+        "add-gated",
+    ]);
+    Ok(())
+}
+
 /// The gated attention ops against plain tensor arithmetic: per-head RMS norms, NeoX rotary on the first `rot` dims,
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
@@ -387,6 +410,20 @@ fn attention_metal() -> Result<()> {
     attention(&Device::new_metal(0)?)
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+fn attention_vulkan() -> Result<()> {
+    attention(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&[
+        "qk-norm-rope",
+        "kv-write",
+        "attention-gated",
+        "qsa-select",
+        "to_dtype",
+    ]);
+    Ok(())
+}
+
 /// CUDA attention's time at Qwen4's shape for a prompt of `ATTN_T` tokens (512) after `ATTN_POS0` (0):
 /// `cargo test --release -p candle-nn --features cuda --test fused attention_cuda_time -- --ignored --nocapture`.
 #[cfg(feature = "cuda")]
@@ -508,6 +545,22 @@ fn qsa_select_metal() -> Result<()> {
     qsa_select_on(&Device::new_metal(0)?)
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+fn qsa_select_vulkan() -> Result<()> {
+    qsa_select_on(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["qsa-select"]);
+    Ok(())
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn qsa_indexer_ops_vulkan() -> Result<()> {
+    qsa_indexer_ops(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["qsa-pool", "qsa-query", "qsa-scores"]);
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn qsa_indexer_ops_cuda() -> Result<()> {
@@ -522,7 +575,7 @@ fn qsa_indexer_ops_metal() -> Result<()> {
 
 /// QSA's fused indexer operations on a GPU against the CPU's (whose formulas Qwen4's indexer tests check): blocks
 /// pooled into the keys in place, queries normed and rotated, a few tokens' scores.
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 fn qsa_indexer_ops(gpu: &Device) -> Result<()> {
     let cpu = &Device::Cpu;
     let (dim, heads, rot, block) = (128usize, 4usize, 64usize, 4usize);
@@ -622,7 +675,7 @@ fn top_k_cpu() -> Result<()> {
 }
 
 /// The top k on a GPU, and the time a vocabulary's rows take.
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 fn top_k_gpu(device: &Device) -> Result<()> {
     top_k_on(device)?;
     for (r, k) in [(1usize, 20usize), (3, 20), (3, 300), (3, 1500)] {
@@ -654,12 +707,33 @@ fn top_k_metal() -> Result<()> {
     top_k_gpu(&Device::new_metal(0)?)
 }
 
-/// Every e4m3 code read on Metal, and values written to it (ties, subnormals, past its range), as float8 has them.
+#[cfg(feature = "vulkan")]
+#[test]
+fn top_k_vulkan() -> Result<()> {
+    top_k_gpu(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["top-k"]);
+    Ok(())
+}
+
 #[cfg(feature = "metal")]
 #[test]
 fn e4m3_casts_metal() -> Result<()> {
+    e4m3_casts(&Device::new_metal(0)?)
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn e4m3_casts_vulkan() -> Result<()> {
+    e4m3_casts(&candle::test_utils::vulkan_test_device()?)?;
+    none_on_cpu(&["to_dtype"]);
+    Ok(())
+}
+
+/// Every e4m3 code read on a GPU, and values written to it (ties, subnormals, past its range), as float8 has them.
+#[cfg(any(feature = "metal", feature = "vulkan"))]
+fn e4m3_casts(gpu: &Device) -> Result<()> {
     use float8::F8E4M3;
-    let (gpu, cpu) = (&Device::new_metal(0)?, &Device::Cpu);
+    let cpu = &Device::Cpu;
     // Not its two NaN codes: the cache's writes saturate and never make one.
     let codes: Vec<F8E4M3> = (0..=255u8)
         .filter(|b| b & 0x7f != 0x7f)

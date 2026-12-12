@@ -55,3 +55,13 @@ fn hyper_connection_cuda() -> Result<()> {
 fn hyper_connection_metal() -> Result<()> {
     run(&Device::new_metal(0)?)
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn hyper_connection_vulkan() -> Result<()> {
+    run(&candle::test_utils::vulkan_test_device()?)?;
+    for op in ["hc-norm", "hc-mix", "hc-combine"] {
+        assert_eq!(candle::vulkan::fallback_count(op), 0, "{op} ran on the CPU");
+    }
+    Ok(())
+}

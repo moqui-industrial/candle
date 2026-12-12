@@ -61,6 +61,32 @@ pub(crate) mod vulkan {
             shape,
         ))
     }
+
+    /// The CPU round trip of an in-place op: `cpu` on a host copy of `dst` and of `inputs`, the result written back
+    /// over `dst`, counted as a fallback of `op`.
+    pub(crate) fn in_place_on_cpu(
+        op: &'static str,
+        dst: &mut VulkanStorage,
+        inputs: &[&VulkanStorage],
+        cpu: impl FnOnce(&mut CpuStorage, &[CpuStorage]) -> Result<()>,
+    ) -> Result<()> {
+        candle::vulkan::note_fallback(op);
+        let mut host_dst = dst.to_cpu_storage()?;
+        let host = inputs
+            .iter()
+            .map(|s| s.to_cpu_storage())
+            .collect::<Result<Vec<_>>>()?;
+        cpu(&mut host_dst, &host)?;
+        dst.overwrite_from_cpu(&host_dst)
+    }
+
+    /// The storage of a tensor an op holds, where it is on a Vulkan device (else the op runs on the CPU).
+    pub(crate) fn held(s: &candle::Storage) -> Option<&VulkanStorage> {
+        match s {
+            candle::Storage::Vulkan(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 pub fn silu(xs: &Tensor) -> Result<Tensor> {

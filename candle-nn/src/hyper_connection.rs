@@ -5,7 +5,8 @@
 //! - [`hc_mix`]: the streams mixed into one, `mean_s(xn * sigmoid(gate))`;
 //! - [`hc_combine`]: a block's output added back to each stream by its weight, `res + out * 2 * sigmoid(inject * scale)`.
 //!
-//! On CUDA each is one launch (candle-kernels' `hyper.cu`); the CPU runs the same loops. All f32.
+//! On CUDA each is one launch (candle-kernels' `hyper.cu`), on Metal and Vulkan one dispatch; the CPU runs the same
+//! loops. All f32.
 
 use rayon::prelude::*;
 
@@ -94,6 +95,22 @@ impl candle::CustomOp2 for HcNorm {
                 .for_each(|(rs, p)| row(rs, p));
         }
         Ok((CpuStorage::F32(y), l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(y) = s1.hc_norm(l1, s2, l2, self.eps)? {
+            return Ok((y, l1.shape().clone()));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
     }
 
     #[cfg(feature = "metal")]
@@ -225,6 +242,23 @@ impl candle::CustomOp2 for HcMix {
         Ok((CpuStorage::F32(y), Shape::from((rows, d))))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let (rows, _, d) = l1.shape().dims3()?;
+        if let Some(y) = s1.hc_mix(l1, s2, l2)? {
+            return Ok((y, Shape::from((rows, d))));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -352,6 +386,24 @@ impl candle::CustomOp3 for HcCombine {
                 .for_each(|(rs, yr)| row(rs, yr));
         }
         Ok((CpuStorage::F32(y), l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(y) = s1.hc_combine(l1, s2, l2, s3, l3, self.scale)? {
+            return Ok((y, l1.shape().clone()));
+        }
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+        })
     }
 
     #[cfg(feature = "metal")]

@@ -34,7 +34,7 @@ fn contiguous_offset(l: &Layout) -> Option<u32> {
 
 /// The workgroup size for a row of `cols`: a power of two from 32 to 1024 (or the device's most), about a quarter of
 /// the row, so that each invocation has a few elements, and at least one subgroup of `subgroup`.
-fn row_block(cols: usize, subgroup: u32, most: u32) -> u32 {
+pub(super) fn row_block(cols: usize, subgroup: u32, most: u32) -> u32 {
     let most = 1u32 << most.min(1024).ilog2();
     ((cols.next_power_of_two() / 4) as u32)
         .clamp(32, most)

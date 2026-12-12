@@ -256,6 +256,70 @@ fn variants() -> Vec<Variant> {
             );
         }
     }
+    // f8e4m3 casts to and from the float kinds (a KV cache's e4m3).
+    for &(f, fk) in &KINDS[..3] {
+        v.push(
+            Variant::new(format!("unary_{f}_f8e4m3"), "unary.comp")
+                .define(format!("A_KIND={fk}"))
+                .define("D_KIND=K_F8E4M3")
+                .need(kind_needs(f) | EXT_8BIT),
+        );
+        v.push(
+            Variant::new(format!("unary_f8e4m3_{f}"), "unary.comp")
+                .define("A_KIND=K_F8E4M3")
+                .define(format!("D_KIND={fk}"))
+                .need(kind_needs(f) | EXT_8BIT),
+        );
+    }
+    // The fused ops of candle-nn's `fused`, `hyper_connection` and `gated_delta_net` (src/shaders/fused), f32.
+    for (name, source, define) in [
+        ("hc_norm_f32", "fused/hc.comp", "HC_NORM"),
+        ("hc_mix_f32", "fused/hc.comp", "HC_MIX"),
+        ("hc_combine_f32", "fused/hc.comp", "HC_COMBINE"),
+        ("causal_conv1d_f32", "fused/small.comp", "CAUSAL_CONV1D"),
+        ("silu_mul_f32", "fused/small.comp", "SILU_MUL"),
+        (
+            "silu_scaled_prefix_f32",
+            "fused/small.comp",
+            "SILU_SCALED_PREFIX",
+        ),
+        ("weighted_sum_f32", "fused/small.comp", "WEIGHTED_SUM"),
+        ("add_gated_f32", "fused/small.comp", "ADD_GATED"),
+        ("qsa_scores_f32", "fused/small.comp", "QSA_SCORES"),
+        (
+            "topk_softmax_f32",
+            "fused/topk_softmax.comp",
+            "TOPK_SOFTMAX",
+        ),
+        ("qk_norm_rope_f32", "fused/norm_rope.comp", "QK_NORM_ROPE"),
+        ("qsa_query_f32", "fused/norm_rope.comp", "QSA_QUERY"),
+        ("qsa_pool_f32", "fused/norm_rope.comp", "QSA_POOL"),
+        ("top_k_chunks_f32", "fused/select.comp", "TOP_K_CHUNKS"),
+        ("top_k_f32", "fused/select.comp", "TOP_K"),
+        ("qsa_select_f32", "fused/select.comp", "QSA_SELECT"),
+        ("gdn_rule_f32", "fused/gdn.comp", "RULE"),
+        ("gdn_finish_f32", "fused/gdn.comp", "FINISH"),
+    ] {
+        v.push(Variant::new(name.into(), source).define(define));
+    }
+    // A KV cache of f32, f16 or e4m3: its writes, and attention over it.
+    for (cache, kind, exts) in [
+        ("f32", "K_F32", 0),
+        ("f16", "K_F16", EXT_16BIT),
+        ("f8e4m3", "K_F8E4M3", EXT_8BIT),
+    ] {
+        v.push(
+            Variant::new(format!("kv_write_{cache}"), "fused/kv_write.comp")
+                .define(format!("D_KIND={kind}"))
+                .need(exts),
+        );
+        v.push(
+            Variant::new(format!("attention_gated_{cache}"), "fused/attention.comp")
+                .define(format!("A_KIND={kind}"))
+                .define("NATIVE_F16")
+                .need(exts),
+        );
+    }
     // Attention of a few queries over a key/value cache, in two passes.
     v.push(Variant::new("sdpa_vec_split_f32".into(), "sdpa_vec.comp").define("SPLIT"));
     v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));

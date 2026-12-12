@@ -1,0 +1,38 @@
+#version 450
+// candle-nn's `fused::kv_write`, ported from the fork's Metal `fused.metal`: the rows k_new and v_new (T, Hk, D), f32,
+// written at positions pos0.. of the cache (2, Hk, cap, D) of D_KIND (f32, f16 or e4m3), in place. An invocation an
+// element of the keys' or the values'.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n; // T * Hk * D
+    uint hk;
+    uint d;
+    uint cap;
+    uint pos0;
+    uint cache_off;
+    uint k_off;
+    uint v_off;
+} p;
+
+layout(binding = 0) buffer C { D_T cache[]; };
+layout(binding = 1) readonly buffer K { float k_new[]; };
+layout(binding = 2) readonly buffer V { float v_new[]; };
+
+void main() {
+    const uint i = global_index();
+    if (i >= 2 * p.n) {
+        return;
+    }
+    const uint values = i >= p.n ? 1u : 0u;
+    const uint r = i - values * p.n;
+    const uint row = r / p.d;
+    const uint j = r % p.d;
+    const uint t = row / p.hk;
+    const uint h = row % p.hk;
+    const float v = values != 0u ? v_new[p.v_off + r] : k_new[p.k_off + r];
+    cache[p.cache_off + ((values * p.hk + h) * p.cap + p.pos0 + t) * p.d + j] = D_STORE(v);
+}

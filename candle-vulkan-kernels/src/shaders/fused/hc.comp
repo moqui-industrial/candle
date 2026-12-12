@@ -1,0 +1,95 @@
+#version 450
+// Hyper-connections (candle-nn's `hyper_connection`), ported from the fork's Metal `fused.metal`:
+// - HC_NORM: y[r][s][j] = x[r][s][j] * rsqrt(mean_j(x[r][s][:]^2) + eps) * w[s][j], a workgroup a (row, stream);
+// - HC_MIX: y[r][j] = (1 / hc) * sum_s xn[r][s][j] * sigmoid(gate[r][s][j]), an invocation a (j, row);
+// - HC_COMBINE: y[r][s][j] = res[r][s][j] + out[r][j] * 2 * sigmoid(inject[r][s] * scale), an invocation an element.
+// Operands are contiguous f32 at the offsets given.
+
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(HC_NORM)
+layout(push_constant) uniform Params {
+    uint rows; // rows * hc
+    uint hc;
+    uint d;
+    uint x_off;
+    uint w_off;
+    float eps;
+} p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+void main() {
+    const uint rs = workgroup_index();
+    if (rs >= p.rows) {
+        return;
+    }
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint xb = p.x_off + rs * p.d;
+    const uint wb = p.w_off + (rs % p.hc) * p.d;
+    float sum = 0.0;
+    for (uint j = tid; j < p.d; j += nt) {
+        const float v = x[xb + j];
+        sum += v * v;
+    }
+    const float inv = inversesqrt(group_sum(sum) / float(p.d) + p.eps);
+    for (uint j = tid; j < p.d; j += nt) {
+        y[rs * p.d + j] = x[xb + j] * inv * w[wb + j];
+    }
+}
+#elif defined(HC_MIX)
+layout(push_constant) uniform Params {
+    uint n; // rows * d
+    uint hc;
+    uint d;
+    uint xn_off;
+    uint gate_off;
+} p;
+layout(binding = 0) readonly buffer XN { float xn[]; };
+layout(binding = 1) readonly buffer G { float gate[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+void main() {
+    const uint i = workgroup_index() * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    const uint r = i / p.d;
+    const uint j = i % p.d;
+    float acc = 0.0;
+    for (uint s = 0; s < p.hc; s++) {
+        const uint at = (r * p.hc + s) * p.d + j;
+        acc += xn[p.xn_off + at] * sigmoid_f(gate[p.gate_off + at]);
+    }
+    y[i] = acc / float(p.hc);
+}
+#elif defined(HC_COMBINE)
+layout(push_constant) uniform Params {
+    uint n; // rows * hc * d
+    uint hc;
+    uint d;
+    uint res_off;
+    uint out_off;
+    uint inject_off;
+    float scale;
+} p;
+layout(binding = 0) readonly buffer R { float res[]; };
+layout(binding = 1) readonly buffer O { float o[]; };
+layout(binding = 2) readonly buffer I { float inject[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+
+void main() {
+    const uint i = workgroup_index() * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    const uint rs = i / p.d;
+    const uint j = i % p.d;
+    const float w = 2.0 / (1.0 + exp(-inject[p.inject_off + rs] * p.scale));
+    y[i] = res[p.res_off + i] + o[p.out_off + (rs / p.hc) * p.d + j] * w;
+}
+#endif

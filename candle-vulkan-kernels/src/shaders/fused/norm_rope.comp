@@ -1,0 +1,116 @@
+#version 450
+// Per-head RMS norms, then GPT-NeoX rotary embedding over each head's first `rot` dims (pairs i and i + rot / 2), ported
+// from the fork's Metal `fused.metal`; a workgroup a head (a row of `d`, at most 1024). Contiguous f32.
+// - QK_NORM_ROPE (candle-nn's `fused::qk_norm_rope`): qg (T, H, 2D), each head's query then its gate, and k (T, Hk, D)
+//   into q (T, H, D) and then k (T, Hk, D) in one output, the queries' heads first; token t at position pos0 + t.
+// - QSA_QUERY (`fused::qsa_query`): rows of q (T * heads, dim), row b at position pos0 + b / heads.
+// - QSA_POOL (`fused::qsa_pool`, in place): each block of `block` rows of `rows` (its positions' raw keys) averaged,
+//   normed and rotated to its first position, into row b0 + i of `blocks`.
+
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint heads; // QK_NORM_ROPE: T * (H + Hk) workgroups; QSA_QUERY: T * heads; QSA_POOL: the blocks
+    uint d;
+    uint rot;
+    uint pos0; // QSA_POOL: b0
+    float eps;
+    uint x_off;
+    uint w_off; // the query norm's weight (QSA_POOL: k_norm)
+    uint inv_off;
+    uint t; // QK_NORM_ROPE: T; QSA_POOL: the block
+    uint h; // QK_NORM_ROPE: H; QSA_QUERY: heads
+    uint hk; // QK_NORM_ROPE: Hk
+    uint k_off; // QK_NORM_ROPE: k's offset; QSA_POOL: the blocks'
+    uint kw_off; // QK_NORM_ROPE: the key norm's weight
+} p;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+#if defined(QK_NORM_ROPE)
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 2) readonly buffer QW { float qw[]; };
+layout(binding = 3) readonly buffer KW { float kw[]; };
+layout(binding = 4) readonly buffer F { float inv_freq[]; };
+layout(binding = 5) writeonly buffer Y { float y[]; };
+#else
+layout(binding = 1) readonly buffer QW { float qw[]; };
+layout(binding = 2) readonly buffer F { float inv_freq[]; };
+#if defined(QSA_POOL)
+layout(binding = 3) buffer Y { float y[]; };
+#else
+layout(binding = 3) writeonly buffer Y { float y[]; };
+#endif
+#endif
+
+shared float row[1024];
+
+// The row in `row` (its values loaded, and their squares' sum `sum2`) normed by its weight, rotated to `pos`, into y.
+void norm_rope(float sum2, uint w_base, bool keys, uint pos, uint y_base) {
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const float inv = inversesqrt(group_sum(sum2) / float(p.d) + p.eps);
+    for (uint j = tid; j < p.d; j += nt) {
+#if defined(QK_NORM_ROPE)
+        const float w = keys ? kw[w_base + j] : qw[w_base + j];
+#else
+        const float w = qw[w_base + j];
+#endif
+        row[j] = row[j] * inv * w;
+    }
+    barrier();
+    const uint half_rot = p.rot / 2;
+    for (uint j = tid; j < p.d; j += nt) {
+        float v = row[j];
+        if (j < p.rot) {
+            const uint i = j < half_rot ? j : j - half_rot;
+            float s, c;
+            sincos_precise(float(pos) * inv_freq[p.inv_off + i], s, c);
+            v = j < half_rot ? row[j] * c - row[j + half_rot] * s : row[j - half_rot] * s + row[j] * c;
+        }
+        y[y_base + j] = v;
+    }
+}
+
+void main() {
+    const uint b = workgroup_index();
+    if (b >= p.heads) {
+        return;
+    }
+    const uint nt = gl_WorkGroupSize.x;
+    const uint tid = gl_LocalInvocationID.x;
+    float sum2 = 0.0;
+#if defined(QK_NORM_ROPE)
+    const uint nq = p.t * p.h;
+    const bool keys = b >= nq;
+    const uint r = keys ? b - nq : b;
+    const uint src = keys ? p.k_off + r * p.d : p.x_off + r * 2 * p.d;
+    for (uint j = tid; j < p.d; j += nt) {
+        const float v = keys ? k[src + j] : x[src + j];
+        row[j] = v;
+        sum2 += v * v;
+    }
+    const uint pos = p.pos0 + (keys ? r / p.hk : r / p.h);
+    norm_rope(sum2, keys ? p.kw_off : p.w_off, keys, pos, b * p.d);
+#elif defined(QSA_QUERY)
+    for (uint j = tid; j < p.d; j += nt) {
+        const float v = x[p.x_off + b * p.d + j];
+        row[j] = v;
+        sum2 += v * v;
+    }
+    norm_rope(sum2, p.w_off, false, p.pos0 + b / p.h, b * p.d);
+#elif defined(QSA_POOL)
+    const uint block = p.t;
+    for (uint j = tid; j < p.d; j += nt) {
+        float v = 0.0;
+        for (uint m = 0; m < block; m++) {
+            v += x[p.x_off + (b * block + m) * p.d + j];
+        }
+        v /= float(block);
+        row[j] = v;
+        sum2 += v * v;
+    }
+    norm_rope(sum2, p.w_off, false, (p.pos0 + b) * block, p.k_off + (p.pos0 + b) * p.d);
+#endif
+}
