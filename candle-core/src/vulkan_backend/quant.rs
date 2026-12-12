@@ -5,8 +5,8 @@
 //! rows (at most [`MAT_VEC_MAX_ROWS`], a decode step) runs on ggml's matrix-vector kernels, one variant a type, with
 //! ggml's rows per workgroup and workgroup sizes per vendor; more rows (a prompt) on the tiled product, which
 //! dequantizes each tile of the weight into shared memory as it loads it, with cooperative matrices of f16 where the
-//! device has them. The input is f32 (an f16 or bf16 input is cast to f32 first, and the result back), its rows
-//! contiguous; the result is f32. Experts chosen by id (`indexed_moe_forward`) run on the matrix-vector kernels' id
+//! device has them. The input is f32 with its rows contiguous (another dtype or layout is cast or copied to that on
+//! the device first, and the result cast back to the input's dtype). Experts chosen by id (`indexed_moe_forward`) run on the matrix-vector kernels' id
 //! form, every token's choices in one dispatch.
 
 use super::matmul::{coopmat_tile, scalar_tile, Tile};
@@ -127,7 +127,7 @@ impl VulkanStorage {
         )))
     }
 
-    /// `x @ w.T` for the quantized `w` (`self`: blocks of `dtype`, `n` rows of `k`) and `x` (rows of `k`, contiguous):
+    /// `x @ w.T` for the quantized `w` (`self`: blocks of `dtype`, `n` rows of `k`) and `x` (rows of `k`, any layout):
     /// rows of `n`, in `x`'s dtype. None where no kernel covers it.
     pub(crate) fn qmatmul(
         &self,
@@ -139,7 +139,8 @@ impl VulkanStorage {
         let Some(t) = type_name(dtype) else {
             return Ok(None);
         };
-        if !x_l.is_contiguous() || k == 0 || !k.is_multiple_of(dtype.block_size()) {
+        // A strided x is made contiguous on the device (as_f32_rows).
+        if k == 0 || !k.is_multiple_of(dtype.block_size()) {
             return Ok(None);
         }
         let m = x_l.shape().elem_count() / k;
@@ -186,7 +187,12 @@ impl VulkanStorage {
         let caps = &inner.caps;
         let block = mat_vec_block(inner.info.vendor_id, caps.subgroup_size, dtype, n, k);
         let kernel = match inner.kernel(&format!("qmv_sg_{t}")) {
-            Some(kn) if block.is_multiple_of(caps.subgroup_size) => kn,
+            Some(kn)
+                if block.is_multiple_of(caps.subgroup_size)
+                    && block <= caps.max_subgroup_workgroup =>
+            {
+                kn
+            }
             _ => match inner.kernel(&format!("qmv_{t}")) {
                 Some(kn) => kn,
                 None => return Ok(false),
@@ -234,6 +240,7 @@ impl VulkanStorage {
                 && tile.shared_bytes(coopmat) <= caps.max_shared
                 && tile.block <= caps.max_workgroup_invocations
                 && tile.block <= caps.max_workgroup_size_x
+                && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
         };
         let with_bk = |mut tile: Tile| {
             tile.bk = QMM_BK;
@@ -267,7 +274,8 @@ impl VulkanStorage {
         if gx > caps.max_groups_x as usize || gy > MAX_GROUPS_Y {
             return Ok(false);
         }
-        let b_vec = x_off.is_multiple_of(4) && k.is_multiple_of(4);
+        // The kernel reads x 16 bytes at a time (as_f32_rows starts it at a multiple of 4; K is whole blocks).
+        debug_assert!(x_off.is_multiple_of(4) && k.is_multiple_of(4));
         let specs = [
             tile.block,
             tile.bm,
@@ -280,7 +288,6 @@ impl VulkanStorage {
             tile.tn,
             tile.tk,
             tile.warp,
-            b_vec as u32,
         ];
         let push = Push::default()
             .u(n as u32)
@@ -375,8 +382,7 @@ impl VulkanStorage {
         let Some(t) = type_name(dtype) else {
             return Ok(None);
         };
-        if !x_l.is_contiguous()
-            || !ids_l.is_contiguous()
+        if !ids_l.is_contiguous()
             || ids.dtype != DType::U32
             || !k.is_multiple_of(dtype.block_size())
             || !(x_rows == 1 || x_rows == topk)
@@ -398,7 +404,12 @@ impl VulkanStorage {
         let caps = &inner.caps;
         let block = mat_vec_block(inner.info.vendor_id, caps.subgroup_size, dtype, n, k);
         let kernel = match inner.kernel(&format!("qmv_id_sg_{t}")) {
-            Some(kn) if block.is_multiple_of(caps.subgroup_size) => kn,
+            Some(kn)
+                if block.is_multiple_of(caps.subgroup_size)
+                    && block <= caps.max_subgroup_workgroup =>
+            {
+                kn
+            }
             _ => match inner.kernel(&format!("qmv_id_{t}")) {
                 Some(kn) => kn,
                 None => return Ok(None),

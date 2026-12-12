@@ -275,19 +275,25 @@ impl QVulkanStorage {
             return Ok(None);
         };
         if dense_dtype(self.dtype).is_some() {
-            // x (m, k) by the weight transposed, (k, n).
-            let w = if s.dtype() == x.dtype() {
-                None
+            // x (m, k), cast to the weight's dtype (and made contiguous) where it differs, by the weight transposed,
+            // (k, n); the result in x's dtype. The weight is never cast whole.
+            let xw = if s.dtype() != x.dtype() || !x_l.is_contiguous() {
+                Some(x.to_dtype(x_l, s.dtype())?)
             } else {
-                Some(s.to_dtype(&Layout::contiguous((n, k)), x.dtype())?)
+                None
             };
-            let w = w.as_ref().unwrap_or(s);
-            if !x_l.is_contiguous() {
-                return Ok(None);
-            }
-            let lhs_l = Layout::contiguous_with_offset((1, m, k), x_l.start_offset());
+            let (xw, x_off) = match &xw {
+                Some(c) => (c, 0),
+                None => (x, x_l.start_offset()),
+            };
+            let lhs_l = Layout::contiguous_with_offset((1, m, k), x_off);
             let rhs_l = Layout::new((1, k, n).into(), vec![n * k, 1, k], 0);
-            let out = x.matmul(w, (1, m, n, k), &lhs_l, &rhs_l)?;
+            let out = xw.matmul(s, (1, m, n, k), &lhs_l, &rhs_l)?;
+            let out = if out.dtype() == x.dtype() {
+                out
+            } else {
+                out.to_dtype(&Layout::contiguous((m, n)), x.dtype())?
+            };
             return Ok(Some((out, out_shape.into())));
         }
         Ok(s.qmatmul(self.dtype, (n, k), x, x_l)?

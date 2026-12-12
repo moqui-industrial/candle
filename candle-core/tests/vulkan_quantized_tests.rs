@@ -221,13 +221,10 @@ fn dequantize_and_embedding_agree_with_the_cpu() -> Result<()> {
 fn experts_by_id_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
-    let (experts, n, k, topk) = (6, 40, 512, 3);
-    for dtype in [
-        GgmlDType::Q4K,
-        GgmlDType::Q8_0,
-        GgmlDType::Q6K,
-        GgmlDType::IQ4XS,
-    ] {
+    let (experts, n, topk) = (6, 40, 3);
+    for &dtype in TYPES {
+        // An even count of blocks, as the CPU's Q4_1 product needs.
+        let k = 512;
         let (cpu, gpu) = weights(dtype, &[experts, n, k], 31, &device)?;
         for tokens in [1, 5] {
             let ids: Vec<u32> = (0..tokens * topk)
@@ -283,5 +280,119 @@ fn a_type_without_kernels_falls_back() -> Result<()> {
     let got = QMatMul::from_qtensor(gpu)?.forward(&x.to_device(&device)?)?;
     assert!(vulkan::fallback_count("qmatmul") > before);
     close(&QMatMul::from_qtensor(cpu)?.forward(&x)?, &got, 1e-5, "Q8K")?;
+    Ok(())
+}
+
+/// Products with K of 1024 and more (where the matrix-vector kernels take four subgroups to a workgroup on NVIDIA and
+/// Intel) and many rows, of every type.
+#[test]
+fn products_of_long_rows_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for &dtype in TYPES {
+        let (n, k) = (300, 2560);
+        let (cpu, gpu) = weights(dtype, &[n, k], 7, &device)?;
+        let mm = QMatMul::from_qtensor(gpu)?;
+        for m in [1, 5, 40] {
+            let x = pseudo_random(&[m, k], 8)?;
+            let before = vulkan::fallback_counts();
+            let got = mm.forward(&x.to_device(&device)?)?;
+            let what = format!("{dtype:?} {m}x{k} by {n}");
+            no_fallbacks(&before, &what);
+            close(&reference(&cpu, &x)?, &got, 4e-3, &what)?;
+        }
+    }
+    Ok(())
+}
+
+/// A strided input (a transposed one) is made contiguous on the device, not run on the CPU.
+#[test]
+fn a_strided_input_runs_on_the_device() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (n, k) = (64, 256);
+    let (cpu, gpu) = weights(GgmlDType::Q4K, &[n, k], 9, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    for m in [2, 30] {
+        let xt = pseudo_random(&[k, m], 10)?;
+        let x = xt.t()?;
+        let before = vulkan::fallback_counts();
+        let got = mm.forward(&xt.to_device(&device)?.t()?)?;
+        no_fallbacks(&before, "a transposed input");
+        close(
+            &reference(&cpu, &x.contiguous()?)?,
+            &got,
+            4e-3,
+            "a transposed input",
+        )?;
+    }
+    Ok(())
+}
+
+/// Ids past the last row or expert give rows of zeros (where the CPU refuses them), the other rows the CPU's.
+#[test]
+fn out_of_range_ids_give_zero_rows() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (cpu, gpu) = weights(GgmlDType::Q4K, &[10, 256], 11, &device)?;
+    let ids = Tensor::new(&[2u32, 10, 4, 4000], &device)?;
+    let e = gpu.embedding(&ids)?.to_device(&Device::Cpu)?;
+    let want = cpu.embedding(&Tensor::new(&[2u32, 4], &Device::Cpu)?)?;
+    close(&want.get(0)?, &e.get(0)?, 1e-6, "row 2")?;
+    close(&want.get(1)?, &e.get(2)?, 1e-6, "row 4")?;
+    for i in [1, 3] {
+        assert!(
+            e.get(i)?.to_vec1::<f32>()?.iter().all(|v| *v == 0.0),
+            "row {i}"
+        );
+    }
+    let (experts, n, k) = (4, 16, 256);
+    let (cpu, gpu) = weights(GgmlDType::Q8_0, &[experts, n, k], 12, &device)?;
+    let x = pseudo_random(&[2, 1, k], 13)?;
+    let ids = Tensor::new(&[[1u32, 4], [9, 3]], &Device::Cpu)?;
+    let got = gpu
+        .indexed_moe_forward(&x.to_device(&device)?, &ids.to_device(&device)?)?
+        .to_device(&Device::Cpu)?;
+    let valid = Tensor::new(&[[1u32, 1], [3, 3]], &Device::Cpu)?;
+    let want = reference_moe(&cpu, &x, &valid)?;
+    close(
+        &want.get(0)?.get(0)?,
+        &got.get(0)?.get(0)?,
+        4e-3,
+        "expert 1",
+    )?;
+    close(
+        &want.get(1)?.get(1)?,
+        &got.get(1)?.get(1)?,
+        4e-3,
+        "expert 3",
+    )?;
+    for (t, j) in [(0, 1), (1, 0)] {
+        let row = got.get(t)?.get(j)?.to_vec1::<f32>()?;
+        assert!(row.iter().all(|v| *v == 0.0), "token {t} choice {j}");
+    }
+    Ok(())
+}
+
+/// More rows than one dispatch takes (65535): a dequantization and an embedding lookup are split.
+#[test]
+fn many_rows_are_split_across_dispatches() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (rows, cols) = (70_000, 32);
+    let (cpu, gpu) = weights(GgmlDType::Q8_0, &[rows, cols], 14, &device)?;
+    let before = vulkan::fallback_counts();
+    let d = gpu.dequantize(&device)?;
+    close(
+        &cpu.dequantize(&Device::Cpu)?,
+        &d,
+        1e-6,
+        "70000 rows dequantized",
+    )?;
+    let ids: Vec<u32> = (0..rows as u32).rev().collect();
+    let ids_c = Tensor::from_vec(ids, rows, &Device::Cpu)?;
+    let e = gpu.embedding(&ids_c.to_device(&device)?)?;
+    no_fallbacks(&before, "70000 rows");
+    close(&cpu.embedding(&ids_c)?, &e, 1e-6, "70000 rows looked up")?;
     Ok(())
 }

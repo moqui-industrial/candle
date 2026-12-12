@@ -39,8 +39,6 @@ layout(constant_id = 7) const uint TM = 4;
 layout(constant_id = 8) const uint TN = 2;
 layout(constant_id = 9) const uint TK = 1; // cooperative matrices only
 layout(constant_id = 10) const uint WARP = 32;
-// Whether B is read 16 bytes at a time: its offset and row stride are multiples of 4 (K always is).
-layout(constant_id = 11) const uint B_VEC = 0;
 
 #define BK 32
 
@@ -59,7 +57,6 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
-layout(binding = 1) readonly buffer B { float b[]; };
 layout(binding = 1) readonly buffer BV { vec4 bv[]; };
 layout(binding = 2) writeonly buffer D { float d[]; };
 
@@ -304,44 +301,28 @@ void load_tiles(uint ir, uint ic, uint block) {
         // A row past M reads A's last row: its results are not stored.
         load_a(r, c, min(ir * BM + r, p.M - 1), block);
     }
-    if (B_VEC != 0) {
-        [[unroll]] for (uint i = 0; i < (BN * BK / 4 + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
-            const uint e = i * BLOCK_SIZE + tid;
-            if ((BN * BK / 4) % BLOCK_SIZE != 0 && e >= BN * BK / 4) {
-                break;
-            }
-            const uint r = e / (BK / 4);
-            const uint kk = (e % (BK / 4)) * 4;
-            const uint row = ic * BN + r;
-            vec4 v = vec4(0.0);
-            if (row < p.N) {
-                v = bv[(p.b_off + row * p.b_rs + block + kk) / 4];
-            }
-#if defined(COOPMAT)
-            buf_b[r * SH_STRIDE + kk / 2] = SH_T2(v.xy);
-            buf_b[r * SH_STRIDE + kk / 2 + 1] = SH_T2(v.zw);
-#else
-            buf_b[r * SH_STRIDE + kk] = v.x;
-            buf_b[r * SH_STRIDE + kk + 1] = v.y;
-            buf_b[r * SH_STRIDE + kk + 2] = v.z;
-            buf_b[r * SH_STRIDE + kk + 3] = v.w;
-#endif
-        }
-    } else
-    [[unroll]] for (uint i = 0; i < BN * BK / 2 / BLOCK_SIZE; i++) {
+    // B is read 16 bytes at a time: its offset and row stride are multiples of 4 (the host makes them so; K, whole
+    // blocks, always is).
+    [[unroll]] for (uint i = 0; i < (BN * BK / 4 + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
         const uint e = i * BLOCK_SIZE + tid;
-        const uint r = e / (BK / 2);
-        const uint kk = (e % (BK / 2)) * 2;
+        if ((BN * BK / 4) % BLOCK_SIZE != 0 && e >= BN * BK / 4) {
+            break;
+        }
+        const uint r = e / (BK / 4);
+        const uint kk = (e % (BK / 4)) * 4;
         const uint row = ic * BN + r;
-        vec2 v = vec2(0.0);
+        vec4 v = vec4(0.0);
         if (row < p.N) {
-            v = vec2(b[p.b_off + row * p.b_rs + block + kk], b[p.b_off + row * p.b_rs + block + kk + 1]);
+            v = bv[(p.b_off + row * p.b_rs + block + kk) / 4];
         }
 #if defined(COOPMAT)
-        buf_b[r * SH_STRIDE + kk / 2] = SH_T2(v);
+        buf_b[r * SH_STRIDE + kk / 2] = SH_T2(v.xy);
+        buf_b[r * SH_STRIDE + kk / 2 + 1] = SH_T2(v.zw);
 #else
         buf_b[r * SH_STRIDE + kk] = v.x;
         buf_b[r * SH_STRIDE + kk + 1] = v.y;
+        buf_b[r * SH_STRIDE + kk + 2] = v.z;
+        buf_b[r * SH_STRIDE + kk + 3] = v.w;
 #endif
     }
 }

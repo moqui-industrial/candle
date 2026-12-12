@@ -1249,7 +1249,7 @@ impl QTensor {
         };
         let (x, ids) = (&own(x)?, &own(ids)?);
         if let QStorage::Vulkan(s) = &self.storage {
-            let ids_u32 = ids.to_dtype(crate::DType::U32)?;
+            let ids_u32 = ids.to_dtype(crate::DType::U32)?.contiguous()?;
             let (x_guard, ids_guard) = (x.storage(), ids_u32.storage());
             if let (Storage::Vulkan(x_storage), Storage::Vulkan(ids_storage)) =
                 (&*x_guard, &*ids_guard)
