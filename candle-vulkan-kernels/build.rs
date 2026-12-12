@@ -40,6 +40,22 @@ const KINDS: &[(&str, &str)] = &[
 
 const ELEM_BITS: &[u32] = &[8, 16, 32, 64];
 
+/// The GGML block types with quantized kernels: (name, the ggml shaders' DATA_A_ define).
+const QUANT_TYPES: &[(&str, &str)] = &[
+    ("q4_0", "DATA_A_Q4_0"),
+    ("q4_1", "DATA_A_Q4_1"),
+    ("q5_0", "DATA_A_Q5_0"),
+    ("q5_1", "DATA_A_Q5_1"),
+    ("q8_0", "DATA_A_Q8_0"),
+    ("q2_k", "DATA_A_Q2_K"),
+    ("q3_k", "DATA_A_Q3_K"),
+    ("q4_k", "DATA_A_Q4_K"),
+    ("q5_k", "DATA_A_Q5_K"),
+    ("q6_k", "DATA_A_Q6_K"),
+    ("iq4_nl", "DATA_A_IQ4_NL"),
+    ("iq4_xs", "DATA_A_IQ4_XS"),
+];
+
 struct Variant {
     name: String,
     source: &'static str,
@@ -230,6 +246,44 @@ fn variants() -> Vec<Variant> {
                     .need(kind_needs(a)),
             );
         }
+    }
+    // Quantized products, ported from ggml-vulkan (src/shaders/ggml): for each GGML type, the matrix-vector product of
+    // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
+    // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
+    for &(t, define) in QUANT_TYPES {
+        let mv = if t.ends_with("_k") || t == "iq4_xs" {
+            match t {
+                "q2_k" => "ggml/mul_mat_vec_q2_k.comp",
+                "q3_k" => "ggml/mul_mat_vec_q3_k.comp",
+                "q4_k" => "ggml/mul_mat_vec_q4_k.comp",
+                "q5_k" => "ggml/mul_mat_vec_q5_k.comp",
+                "q6_k" => "ggml/mul_mat_vec_q6_k.comp",
+                _ => "ggml/mul_mat_vec_iq4_xs.comp",
+            }
+        } else {
+            "ggml/mul_mat_vec.comp"
+        };
+        let quant = |name: String, source: &'static str| {
+            Variant::new(name, source)
+                .define(format!("{define}=1"))
+                .define("FLOAT_TYPE=float")
+                .define("FLOAT_TYPEV2=vec2")
+                .define("B_TYPE=float")
+                .define("B_TYPEV2=vec2")
+                .define("B_TYPEV4=vec4")
+                .define("D_TYPE=float")
+        };
+        v.push(quant(format!("qmv_{t}"), mv));
+        v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
+        v.push(quant(format!("qmv_id_{t}"), mv).define("MUL_MAT_ID=1"));
+        v.push(
+            quant(format!("qmv_id_sg_{t}"), mv)
+                .define("MUL_MAT_ID=1")
+                .define("USE_SUBGROUP_ADD=1"),
+        );
+        v.push(quant(format!("qrows_{t}"), "ggml/get_rows_quant.comp"));
+        v.push(quant(format!("qmm_{t}"), "ggml/mul_mm_q.comp"));
+        v.push(quant(format!("qmm_cm_{t}"), "ggml/mul_mm_q.comp").define("COOPMAT"));
     }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {

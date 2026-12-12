@@ -1,0 +1,68 @@
+#version 450
+// From ggml-vulkan's vulkan-shaders/get_rows_quant.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), adapted for candle:
+// rows of a quantized matrix of `ncols` columns dequantized to f32, either the rows the ids name (an embedding lookup:
+// an id of `nrows_a` or more gives a row of zeros) or every row in order (a dequantization). Workgroup x covers a
+// row's columns, two values to an invocation, and y the rows (from `base_y`, as the host splits more rows than one
+// dispatch takes).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "types.glsl"
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
+#endif
+layout (binding = 1) readonly buffer IDS {uint data_ids[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint nrows_a;
+    uint ids_off;
+    uint use_ids;
+    uint base_y;
+} p;
+
+#include "dequant_funcs.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i00 = gl_GlobalInvocationID.x * 2;
+
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    if (i00 >= p.ncols) {
+        return;
+    }
+    const uint i10 = gl_WorkGroupID.y + p.base_y;
+    const uint row = p.use_ids != 0 ? data_ids[p.ids_off + i10] : i10;
+
+    const uint d_offset = i10 * p.ncols;
+    const uint iqs = (i00 % QUANT_K) / QUANT_R; // quant index
+    const uint iybs = i00 - i00 % QUANT_K; // dst block start index
+    const uint y_offset = QUANT_R == 1 ? 1 : QUANT_K / 2;
+
+    if (row >= p.nrows_a) {
+        data_d[d_offset + iybs + iqs] = 0.0;
+        data_d[d_offset + iybs + iqs + y_offset] = 0.0;
+        return;
+    }
+    const uint ib = (row * p.ncols + i00) / QUANT_K; // block index
+
+    vec2 v = dequantize(ib, iqs, 0);
+    const vec2 dm = get_dm(ib, 0);
+    v = v * dm.x + dm.y;
+
+    data_d[d_offset + iybs + iqs] = v.x;
+    data_d[d_offset + iybs + iqs + y_offset] = v.y;
+}
