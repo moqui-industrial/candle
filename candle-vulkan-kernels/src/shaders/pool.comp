@@ -1,0 +1,88 @@
+#version 450
+// Pooling and upsampling of x (b, c, h, w), read by its strides, into a contiguous (b, c, h_out, w_out): one invocation
+// per output element. Written for candle, as its CPU backend computes them.
+//
+// - AVG_POOL2D, MAX_POOL2D: over windows of (k_h, k_w) at strides (s_h, s_w), no padding. The mean is summed in f32;
+//   the max keeps the window's first element unless a later one is greater (so a NaN first stays, a later one is
+//   skipped), as the CPU's loop does.
+// - UPSAMPLE: the rows and columns each output element reads, from a table the host makes (in f64, as the CPU
+//   computes them): per output row (h0, h1, the weight of h1 as f32 bits), then per output column (w0, w1, its weight).
+//   NEAREST reads (h0, w0); else the four are blended, bilinear, in f32.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint c;
+    uint h_out;
+    uint w_out;
+    uint k_h; // pooling only
+    uint k_w;
+    uint s_h;
+    uint s_w;
+    uint a_off;
+    uint a_sb;
+    uint a_sc;
+    uint a_sh;
+    uint a_sw;
+} p;
+
+layout(binding = 0) readonly buffer A { A_T a[]; };
+#if defined(UPSAMPLE)
+layout(binding = 1) readonly buffer T { uint table[]; };
+layout(binding = 2) writeonly buffer D { D_T d[]; };
+#else
+layout(binding = 1) writeonly buffer D { D_T d[]; };
+#endif
+
+void main() {
+    const uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    const uint ow = i % p.w_out;
+    uint r = i / p.w_out;
+    const uint oh = r % p.h_out;
+    r /= p.h_out;
+    const uint ci = r % p.c;
+    const uint b = r / p.c;
+    const uint base = p.a_off + b * p.a_sb + ci * p.a_sc;
+#if defined(AVG_POOL2D)
+    float acc = 0.0;
+    for (uint m = 0u; m < p.k_h; m++) {
+        for (uint k = 0u; k < p.k_w; k++) {
+            acc += A_LOAD(a[base + (oh * p.s_h + m) * p.a_sh + (ow * p.s_w + k) * p.a_sw]);
+        }
+    }
+    d[i] = D_STORE(acc / float(p.k_h * p.k_w));
+#elif defined(MAX_POOL2D)
+    float largest = A_LOAD(a[base + oh * p.s_h * p.a_sh + ow * p.s_w * p.a_sw]);
+    for (uint m = 0u; m < p.k_h; m++) {
+        for (uint k = 0u; k < p.k_w; k++) {
+            const float v = A_LOAD(a[base + (oh * p.s_h + m) * p.a_sh + (ow * p.s_w + k) * p.a_sw]);
+            if (largest < v) {
+                largest = v;
+            }
+        }
+    }
+    d[i] = D_STORE(largest);
+#elif defined(UPSAMPLE)
+    const uint th = 3u * oh;
+    const uint tw = 3u * (p.h_out + ow);
+#if defined(NEAREST)
+    d[i] = D_STORE(A_LOAD(a[base + table[th] * p.a_sh + table[tw] * p.a_sw]));
+#else
+    const uint h0 = table[th] * p.a_sh;
+    const uint h1 = table[th + 1u] * p.a_sh;
+    const float wh = uintBitsToFloat(table[th + 2u]);
+    const uint w0 = table[tw] * p.a_sw;
+    const uint w1 = table[tw + 1u] * p.a_sw;
+    const float ww = uintBitsToFloat(table[tw + 2u]);
+    const float top = A_LOAD(a[base + h0 + w0]) * (1.0 - ww) + A_LOAD(a[base + h0 + w1]) * ww;
+    const float bottom = A_LOAD(a[base + h1 + w0]) * (1.0 - ww) + A_LOAD(a[base + h1 + w1]) * ww;
+    d[i] = D_STORE(top * (1.0 - wh) + bottom * wh);
+#endif
+#endif
+}

@@ -259,18 +259,20 @@ fn dense_ops_run_natively() -> Result<()> {
 #[test]
 fn ops_without_kernels_fall_back() -> Result<()> {
     let device = dev()?;
-    // max_pool2d, an op of the backend without a kernel yet. (Products have kernels, and the
+    // index_add, an op of the backend without a kernel yet. (Products have kernels, and the
     // product tests check that none falls back, so this test leaves them alone.)
-    let before = vulkan::fallback_count("max_pool2d");
-    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((1, 2, 4, 4))?;
+    let before = vulkan::fallback_count("index_add");
+    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((8, 4))?;
     let a = a_c.to_device(&device)?;
-    let p = a.max_pool2d(2)?;
+    let ids_c = Tensor::new(&[1u32, 6, 1], &Device::Cpu)?;
+    let src_c = Tensor::ones((3, 4), DType::F64, &Device::Cpu)?;
+    let p = a.index_add(&ids_c.to_device(&device)?, &src_c.to_device(&device)?, 0)?;
     assert!(p.device().same_device(&device));
-    agree(&a_c.max_pool2d(2)?, &p, 0.)?;
-    assert!(vulkan::fallback_count("max_pool2d") > before);
+    agree(&a_c.index_add(&ids_c, &src_c, 0)?, &p, 0.)?;
+    assert!(vulkan::fallback_count("index_add") > before);
     assert!(vulkan::fallback_counts()
         .iter()
-        .any(|(op, n)| *op == "max_pool2d" && *n > 0));
+        .any(|(op, n)| *op == "index_add" && *n > 0));
 
     // So does conv_transpose2d, another op of the backend without a kernel yet.
     let before = vulkan::fallback_count("conv_transpose2d");

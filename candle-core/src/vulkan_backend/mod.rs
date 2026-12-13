@@ -47,6 +47,11 @@
 //! padding or a dilation, runs on a direct kernel (`conv.rs`). Long inputs go in blocks, so that the columns stay
 //! under 64 MiB. Groups are candle's own, a convolution per group.
 //!
+//! # Pooling and upsampling
+//!
+//! `avg_pool2d`, `max_pool2d` and the nearest and bilinear upsamplings run on `pool.comp`, the rows and columns an
+//! upsampling reads computed on the host as the CPU computes them (`pool.rs`).
+//!
 //! # Quantized tensors
 //!
 //! A quantized tensor of a type with kernels (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL and
@@ -124,6 +129,7 @@ mod fused;
 mod matmul;
 mod memory;
 mod nn;
+mod pool;
 mod quant;
 
 pub(crate) use quant::supports as quant_supports;
@@ -1162,18 +1168,30 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn avg_pool2d(&self, l: &Layout, k: (usize, usize), s: (usize, usize)) -> Result<Self> {
+        if let Some(out) = self.pool2d_native(l, k, s, false)? {
+            return Ok(out);
+        }
         self.fallback("avg_pool2d", |c| c.avg_pool2d(l, k, s))
     }
 
     fn max_pool2d(&self, l: &Layout, k: (usize, usize), s: (usize, usize)) -> Result<Self> {
+        if let Some(out) = self.pool2d_native(l, k, s, true)? {
+            return Ok(out);
+        }
         self.fallback("max_pool2d", |c| c.max_pool2d(l, k, s))
     }
 
     fn upsample_nearest1d(&self, l: &Layout, sz: usize) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, 1, sz, None)? {
+            return Ok(out);
+        }
         self.fallback("upsample_nearest1d", |c| c.upsample_nearest1d(l, sz))
     }
 
     fn upsample_nearest2d(&self, l: &Layout, h: usize, w: usize) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, h, w, None)? {
+            return Ok(out);
+        }
         self.fallback("upsample_nearest2d", |c| c.upsample_nearest2d(l, h, w))
     }
 
@@ -1186,6 +1204,9 @@ impl BackendStorage for VulkanStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, h, w, Some((align_corners, scale_h, scale_w)))? {
+            return Ok(out);
+        }
         self.fallback("upsample_bilinear2d", |c| {
             c.upsample_bilinear2d(l, h, w, align_corners, scale_h, scale_w)
         })

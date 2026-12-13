@@ -1,6 +1,7 @@
-//! The Vulkan backend's convolutions against the CPU's: conv1d, conv2d and conv_transpose1d in f32, f16 and bf16, with
-//! padding, strides, dilations, groups, batches, strided operands and inputs long enough to go in blocks, each run with
-//! no op falling back to the CPU. They run on the device `CANDLE_VULKAN_DEVICE` names, else the first.
+//! The Vulkan backend's convolutions, pooling and upsampling against the CPU's: conv1d, conv2d and conv_transpose1d in
+//! f32, f16 and bf16, with padding, strides, dilations, groups, batches, strided operands and inputs long enough to go
+//! in blocks; avg_pool2d, max_pool2d and the nearest and bilinear upsamplings. Each runs with no op falling back to
+//! the CPU. They run on the device `CANDLE_VULKAN_DEVICE` names, else the first.
 #![cfg(feature = "vulkan")]
 
 use candle_core::{test_utils::vulkan_test_device, vulkan, DType, Device, Result, Tensor};
@@ -246,6 +247,133 @@ fn a_long_conv_transpose1d_goes_in_blocks() -> Result<()> {
         assert_eq!(fallbacks(), before);
         let want = xc.conv_transpose1d(&wc, 0, 0, stride, 1, 1)?;
         agrees(&want, &got, &format!("a long conv_transpose1d, k {k}"))?;
+    }
+    Ok(())
+}
+
+/// avg_pool2d and max_pool2d of windows and strides, on a strided input too; the max as the CPU's loop takes it, a NaN
+/// first in its window kept and a later one skipped.
+#[test]
+fn pooling_agrees_with_the_cpu() -> Result<()> {
+    let device = vulkan_test_device()?;
+    let x = pseudo_random(&[2, 3, 9, 11], 200)?;
+    for (k, stride) in [
+        ((2, 2), (2, 2)),
+        ((3, 3), (1, 1)),
+        ((2, 3), (3, 2)),
+        ((1, 1), (1, 1)),
+    ] {
+        for dtype in DTYPES {
+            let (xc, xg) = operands(&x, dtype, &device)?;
+            let before = fallbacks();
+            let avg = xg.avg_pool2d_with_stride(k, stride)?;
+            let max = xg.max_pool2d_with_stride(k, stride)?;
+            let max_t = xg.transpose(2, 3)?.max_pool2d_with_stride(k, stride)?;
+            assert_eq!(fallbacks(), before, "{k:?} {stride:?} {dtype:?} fell back");
+            agrees(&xc.avg_pool2d_with_stride(k, stride)?, &avg, "avg_pool2d")?;
+            // the max moves values: exact
+            let want = xc.max_pool2d_with_stride(k, stride)?.to_dtype(dtype)?;
+            assert_eq!(
+                want.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+                max.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+                "max_pool2d {k:?} {stride:?} {dtype:?}"
+            );
+            let want = xc
+                .transpose(2, 3)?
+                .contiguous()?
+                .max_pool2d_with_stride(k, stride)?
+                .to_dtype(dtype)?;
+            assert_eq!(
+                want.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+                max_t
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?,
+                "max_pool2d of a transposed input"
+            );
+        }
+    }
+    let nan = Tensor::new(
+        &[[[[f32::NAN, 1., 2., 3.], [0., f32::NAN, 5., f32::NAN]]]],
+        &Device::Cpu,
+    )?;
+    let got = nan
+        .to_device(&device)?
+        .max_pool2d(2)?
+        .to_device(&Device::Cpu)?;
+    let want = nan.max_pool2d(2)?;
+    let bits = |t: &Tensor| -> Result<Vec<u32>> {
+        Ok(t.flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .map(|v| if v.is_nan() { u32::MAX } else { v.to_bits() })
+            .collect())
+    };
+    assert_eq!(bits(&got)?, bits(&want)?);
+    Ok(())
+}
+
+/// The nearest upsamplings move values exactly where the CPU's do; the bilinear one blends them as the CPU does (in
+/// f32 here, f64 there), with and without align_corners and scale factors, and gives its input back at its own size.
+#[test]
+fn upsampling_agrees_with_the_cpu() -> Result<()> {
+    let device = vulkan_test_device()?;
+    let x = pseudo_random(&[2, 3, 5, 7], 300)?;
+    let exact = |want: &Tensor, got: &Tensor, what: &str| -> Result<()> {
+        assert_eq!(want.dims(), got.dims(), "{what}");
+        assert_eq!(
+            want.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            got.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            "{what}"
+        );
+        Ok(())
+    };
+    for dtype in DTYPES {
+        let (xc, xg) = operands(&x, dtype, &device)?;
+        let xc = xc.to_dtype(dtype)?;
+        let before = fallbacks();
+        for (h, w) in [(10, 14), (7, 3), (5, 7), (13, 1)] {
+            exact(
+                &xc.upsample_nearest2d(h, w)?,
+                &xg.upsample_nearest2d(h, w)?,
+                &format!("upsample_nearest2d {h}x{w} {dtype:?}"),
+            )?;
+            exact(
+                &xc.transpose(2, 3)?.upsample_nearest2d(h, w)?,
+                &xg.transpose(2, 3)?.upsample_nearest2d(h, w)?,
+                "upsample_nearest2d of a transposed input",
+            )?;
+        }
+        let x1c = xc.flatten(2, 3)?;
+        let x1g = xg.flatten(2, 3)?;
+        for l in [70, 35, 12, 1] {
+            exact(
+                &x1c.upsample_nearest1d(l)?,
+                &x1g.upsample_nearest1d(l)?,
+                &format!("upsample_nearest1d {l} {dtype:?}"),
+            )?;
+        }
+        let xf = xc.to_dtype(DType::F32)?;
+        for align in [false, true] {
+            for (h, w) in [(10, 14), (3, 4), (5, 7), (1, 9)] {
+                agrees(
+                    &xf.upsample_bilinear2d(h, w, align)?,
+                    &xg.upsample_bilinear2d(h, w, align)?,
+                    &format!("upsample_bilinear2d {h}x{w} align {align}"),
+                )?;
+            }
+            agrees(
+                &xf.upsample_bilinear2d_with_scale(2.5, 1.5, align)?,
+                &xg.upsample_bilinear2d_with_scale(2.5, 1.5, align)?,
+                "upsample_bilinear2d by scale factors",
+            )?;
+            agrees(
+                &xf.transpose(2, 3)?.upsample_bilinear2d(9, 4, align)?,
+                &xg.transpose(2, 3)?.upsample_bilinear2d(9, 4, align)?,
+                "upsample_bilinear2d of a transposed input",
+            )?;
+        }
+        assert_eq!(fallbacks(), before, "{dtype:?} fell back");
     }
     Ok(())
 }
