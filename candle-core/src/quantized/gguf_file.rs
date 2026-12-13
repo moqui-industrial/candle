@@ -577,7 +577,7 @@ impl Content {
         // 8 (not necessarily a power of two); reject anything else with a clear
         // error instead of panicking. `div_ceil(alignment) * alignment` below is
         // correct for any positive alignment.
-        if alignment == 0 || alignment % 8 != 0 {
+        if alignment == 0 || !alignment.is_multiple_of(8) {
             crate::bail!(
                 "gguf: invalid general.alignment {alignment}, must be a non-zero multiple of 8"
             )
