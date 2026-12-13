@@ -3,7 +3,7 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{DType, Error, IntDType, Layout, NdIter, Result, Shape, WithDType};
 use float8::F8E4M3;
-use half::{bf16, f16, slice::HalfFloatSliceExt, vec::HalfFloatVecExt};
+use half::{bf16, f16};
 use rayon::prelude::*;
 
 mod utils;
@@ -13,6 +13,7 @@ pub use utils::{
 };
 mod conv2d;
 use conv2d::Conv2D;
+mod half_matmul;
 
 const USE_IM2COL_CONV1D: bool = true;
 const USE_COL2IM_CONV1D_TR: bool = true;
@@ -1917,61 +1918,6 @@ impl CpuStorage {
     }
 }
 
-/// Whether an f16 matmul on the CPU widens its operands to f32 and accumulates in f32, as a bf16
-/// one always does, rather than running gemm's f16 kernel, which accumulates in f16. The one
-/// place this is chosen: f32 sums are worth the widening's cost, on every architecture.
-const F16_MATMUL_IN_F32: bool = true;
-
-/// Widens the elements of `src` that `layout` can reach, returning them with a layout that has
-/// the same shape and strides and an offset relative to the returned vector.
-fn widen_touched<T: Sync>(
-    src: &[T],
-    layout: &Layout,
-    widen: impl Fn(&[T], &mut [f32]) + Sync,
-) -> (Vec<f32>, Layout) {
-    let start = layout.start_offset();
-    let end = if layout.shape().elem_count() == 0 {
-        start
-    } else {
-        let last: usize = layout
-            .dims()
-            .iter()
-            .zip(layout.stride())
-            .map(|(&d, &s)| (d - 1) * s)
-            .sum();
-        start + last + 1
-    };
-    let new_l = Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0);
-    (widen_par(&src[start..end], widen), new_l)
-}
-
-/// `widen` over `src` in chunks across the pool: a weight matrix is tens of MB, which one
-/// thread widens (and faults in) more slowly than gemm multiplies it.
-fn widen_par<T: Sync>(src: &[T], widen: impl Fn(&[T], &mut [f32]) + Sync) -> Vec<f32> {
-    const CHUNK: usize = 64 * 1024;
-    let len = src.len();
-    let mut out: Vec<f32> = Vec::with_capacity(len);
-    let out_ptr = out.as_mut_ptr() as usize;
-    let run = |range: std::ops::Range<usize>| {
-        for unit in range {
-            let (lo, hi) = (unit * CHUNK, len.min((unit + 1) * CHUNK));
-            // SAFETY: the units are disjoint ranges of `out`'s capacity
-            let dst =
-                unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(lo), hi - lo) };
-            widen(&src[lo..hi], dst);
-        }
-    };
-    let units = len.div_ceil(CHUNK);
-    if units > 1 {
-        crate::utils::barrier_pool().execute_chunked(units, run);
-    } else {
-        run(0..units);
-    }
-    // SAFETY: every element was written by exactly one unit
-    unsafe { out.set_len(len) };
-    out
-}
-
 impl BackendStorage for CpuStorage {
     type Device = CpuDevice;
 
@@ -3116,28 +3062,16 @@ impl BackendStorage for CpuStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        // There is no bf16 gemm kernel, and gemm's f16 kernel accumulates in f16, which loses
-        // digits on long reductions (4096 ones sum to 2048): widen to f32, multiply, narrow
-        // back. Only the part of the storage that the layouts touch is widened.
-        let ((lhs32, lhs_l), (rhs32, rhs_l)) = match (self, rhs) {
-            (Self::F16(lhs_v), Self::F16(rhs_v)) if F16_MATMUL_IN_F32 => (
-                widen_touched(lhs_v, lhs_l, |v, d| v.convert_to_f32_slice(d)),
-                widen_touched(rhs_v, rhs_l, |v, d| v.convert_to_f32_slice(d)),
-            ),
-            (Self::BF16(lhs_v), Self::BF16(rhs_v)) => (
-                widen_touched(lhs_v, lhs_l, |v, d| v.convert_to_f32_slice(d)),
-                widen_touched(rhs_v, rhs_l, |v, d| v.convert_to_f32_slice(d)),
-            ),
-            _ => return MatMul(bmnk).map(self, lhs_l, rhs, rhs_l),
-        };
-        let out = MatMul(bmnk).map(&Self::F32(lhs32), &lhs_l, &Self::F32(rhs32), &rhs_l)?;
-        let Self::F32(out_v) = out else {
-            crate::bail!("matmul dtype mismatch")
-        };
-        Ok(match self {
-            Self::F16(_) => Self::F16(Vec::from_f32_slice(&out_v)),
-            _ => Self::BF16(Vec::from_f32_slice(&out_v)),
-        })
+        // half precision in f32 (half_matmul)
+        match (self, rhs) {
+            (Self::F16(lhs), Self::F16(rhs)) if half_matmul::F16_MATMUL_IN_F32 => Ok(Self::F16(
+                half_matmul::in_f32(bmnk, lhs, lhs_l, rhs, rhs_l)?,
+            )),
+            (Self::BF16(lhs), Self::BF16(rhs)) => Ok(Self::BF16(half_matmul::in_f32(
+                bmnk, lhs, lhs_l, rhs, rhs_l,
+            )?)),
+            _ => MatMul(bmnk).map(self, lhs_l, rhs, rhs_l),
+        }
     }
 
     fn device(&self) -> &Self::Device {
