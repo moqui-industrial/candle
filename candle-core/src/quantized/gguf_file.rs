@@ -588,17 +588,7 @@ impl Content {
         }
         let position = reader.stream_position()?;
         let alignment = alignment(metadata.get("general.alignment"));
-        // `general.alignment` comes from untrusted metadata. The guards above
-        // only reject negative values, so a zero would reach `div_ceil(0)` and
-        // panic. Per the GGUF spec the alignment must be a non-zero multiple of
-        // 8 (not necessarily a power of two); reject anything else with a clear
-        // error instead of panicking. `div_ceil(alignment) * alignment` below is
-        // correct for any positive alignment.
-        if alignment == 0 || !alignment.is_multiple_of(8) {
-            crate::bail!(
-                "gguf: invalid general.alignment {alignment}, must be a non-zero multiple of 8"
-            )
-        }
+        check_alignment(alignment)?;
         let tensor_data_offset = position.div_ceil(alignment) * alignment;
         // Every tensor's element count and byte size fit, and its data lies within the file, so code that reads
         // `tensor_infos` itself (not through `TensorInfo::read`) can trust them.
@@ -636,6 +626,22 @@ impl Content {
     }
 }
 
+/// The largest `general.alignment` read or written: far past any real file's (32), and small enough that the padding
+/// up to it is no great allocation.
+const MAX_ALIGNMENT: u64 = 1 << 20;
+
+/// `general.alignment` comes from untrusted metadata, and the guards of [`alignment`] reject only negative values: a
+/// zero would reach `div_ceil(0)` and panic. Per the GGUF spec it is a non-zero multiple of 8 (not necessarily a power
+/// of two), which the reader and the writer both hold to, up to [`MAX_ALIGNMENT`].
+fn check_alignment(alignment: u64) -> Result<()> {
+    if alignment == 0 || !alignment.is_multiple_of(8) || alignment > MAX_ALIGNMENT {
+        crate::bail!(
+            "gguf: invalid general.alignment {alignment}, must be a non-zero multiple of 8 up to {MAX_ALIGNMENT}"
+        )
+    }
+    Ok(())
+}
+
 fn alignment(value: Option<&Value>) -> u64 {
     match value {
         Some(Value::U8(v)) => *v as u64,
@@ -665,10 +671,9 @@ pub fn write<W: std::io::Seek + std::io::Write>(
             .iter()
             .find(|(name, _)| *name == "general.alignment")
             .map(|(_, value)| *value),
-    ) as usize;
-    if alignment == 0 {
-        crate::bail!("gguf: general.alignment must not be zero")
-    }
+    );
+    check_alignment(alignment)?;
+    let alignment = alignment as usize;
     w.write_u32::<LittleEndian>(0x46554747)?;
     w.write_u32::<LittleEndian>(2)?; // version 2.
     w.write_u64::<LittleEndian>(tensors.len() as u64)?;

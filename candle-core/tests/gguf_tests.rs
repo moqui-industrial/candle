@@ -218,3 +218,29 @@ fn rejects_duplicate_tensor_name() {
     pad(&mut buf, 64);
     assert_rejects(buf, "duplicate tensor name 't'");
 }
+
+#[test]
+fn the_writer_holds_general_alignment_to_the_readers_rule() {
+    use candle_core::quantized::gguf_file::{write, Value};
+    for bad in [0u32, 12, 1 << 21] {
+        let mut out = Cursor::new(Vec::new());
+        let alignment = Value::U32(bad);
+        let err = write(&mut out, &[("general.alignment", &alignment)], &[])
+            .expect_err("a general.alignment the reader refuses");
+        assert!(format!("{err}").contains("alignment"), "{bad}: {err}");
+    }
+    let mut out = Cursor::new(Vec::new());
+    let alignment = Value::U32(64);
+    write(&mut out, &[("general.alignment", &alignment)], &[]).expect("alignment 64");
+    let content = Content::read(&mut Cursor::new(out.into_inner())).expect("reads back");
+    assert_eq!(content.tensor_data_offset % 64, 0);
+}
+
+#[test]
+fn rejects_general_alignment_past_the_cap() {
+    let mut buf = header(0, 1);
+    buf.extend(length_prefixed(b"general.alignment"));
+    buf.extend_from_slice(&4u32.to_le_bytes()); // value_type = U32
+    buf.extend_from_slice(&(1u32 << 21).to_le_bytes()); // 2 MiB
+    assert_rejects(buf, "alignment");
+}
