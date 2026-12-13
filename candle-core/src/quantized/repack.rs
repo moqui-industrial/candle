@@ -462,7 +462,7 @@ impl PackedKind {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
+pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
     debug_assert!(n.is_multiple_of(8));
     debug_assert_eq!(blocks.len() % n, 0);
     let k_blocks = blocks.len() / n;
@@ -496,7 +496,7 @@ fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5Kx8> {
+pub(crate) fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5Kx8> {
     debug_assert!(n.is_multiple_of(8));
     debug_assert!((QK_K / 2).is_multiple_of(block_len));
     debug_assert!((QK_K / 8).is_multiple_of(block_len));
@@ -540,7 +540,7 @@ fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q6kx8(blocks: &[BlockQ6K], n: usize, block_len: usize) -> Vec<BlockQ6Kx8> {
+pub(crate) fn pack_to_q6kx8(blocks: &[BlockQ6K], n: usize, block_len: usize) -> Vec<BlockQ6Kx8> {
     debug_assert!(n.is_multiple_of(8));
     debug_assert!((QK_K / 2).is_multiple_of(block_len));
     debug_assert!((QK_K / 4).is_multiple_of(block_len));
@@ -632,7 +632,7 @@ fn pack_k_scale_min_x8(src: &[&[u8; 12]; 8], dst: &mut [u8; 96]) {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q4_0x4(blocks: &[BlockQ4_0], n: usize, block_len: usize) -> Vec<BlockQ4_0x4> {
+pub(crate) fn pack_to_q4_0x4(blocks: &[BlockQ4_0], n: usize, block_len: usize) -> Vec<BlockQ4_0x4> {
     debug_assert!(n.is_multiple_of(4));
     debug_assert!((QK4_0 / 2).is_multiple_of(block_len));
     debug_assert_eq!(blocks.len() % n, 0);
@@ -666,7 +666,7 @@ fn pack_to_q4_0x4(blocks: &[BlockQ4_0], n: usize, block_len: usize) -> Vec<Block
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q8_0x4(blocks: &[BlockQ8_0], n: usize, block_len: usize) -> Vec<BlockQ8_0x4> {
+pub(crate) fn pack_to_q8_0x4(blocks: &[BlockQ8_0], n: usize, block_len: usize) -> Vec<BlockQ8_0x4> {
     debug_assert!(n.is_multiple_of(4));
     debug_assert!(QK8_0.is_multiple_of(block_len));
     debug_assert_eq!(blocks.len() % n, 0);

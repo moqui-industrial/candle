@@ -4820,3 +4820,7 @@ unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
     }
     out
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "neon_tests.rs"]
+mod tests;
