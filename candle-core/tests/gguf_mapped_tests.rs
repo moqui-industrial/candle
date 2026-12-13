@@ -241,6 +241,18 @@ fn mapped_experts_run_the_moe_paths() -> Result<()> {
             "indexed, batch {batch}"
         );
     }
+    // arm64's packed expert gemv (DotProd), built from the mapped blocks; None elsewhere
+    let x2 = Tensor::randn(0f32, 1.0, (3, k), &dev)?;
+    let ids2 = Tensor::from_vec(vec![0u32, 4, 2, 2, 1, 3], (3, topk), &dev)?;
+    if let (Some(a), Some(b)) = (
+        gate.0.indexed_gemv(&x2, &ids2)?,
+        gate.1.indexed_gemv(&x2, &ids2)?,
+    ) {
+        assert_eq!(
+            a.flatten_all()?.to_vec1::<f32>()?,
+            b.flatten_all()?.to_vec1::<f32>()?
+        );
+    }
     let (gate, mapped_gate) = (
         QMatMul::from_qtensor(gate.0)?,
         QMatMul::from_qtensor(gate.1)?,
