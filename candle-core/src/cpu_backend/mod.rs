@@ -553,9 +553,9 @@ impl Map1 for UpsampleBilinear2D {
         let height_out = self.target_h;
         let width_out = self.target_w;
 
-        // Early return for identity case
+        // Early return for identity case: the input's elements, in order (a view's, by its layout)
         if height_in == height_out && width_in == width_out {
-            return Ok(src.to_vec());
+            return Ok(layout.strided_index().map(|i| src[i]).collect());
         }
 
         let stride = layout.stride();
