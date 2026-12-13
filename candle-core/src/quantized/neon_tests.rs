@@ -238,6 +238,22 @@ fn check_plain4<T: GgmlType>(what: &str, neon: Plain4<T>, entry: Plain4Entry<T>)
     }
 }
 
+// Q5_0 with an odd number of blocks, and n shorter than the slices
+#[test]
+fn q5_0_honours_n() {
+    let xs = weights::<BlockQ5_0>(70, 1);
+    let ys: Vec<BlockQ8_0> = quantize(&values(71, K));
+    for blocks in [1usize, 3, 7] {
+        let n = blocks * QK8_0;
+        let want = BlockQ5_0::vec_dot_unopt(n, &xs[..blocks], &ys[..blocks]);
+        let got = unsafe { vec_dot_q5_0_q8_0_kernel::<false>(n, &xs, &ys) };
+        assert_close("q5_0 n", &[got], &[want]);
+        if has_dotprod() {
+            assert_same_bits("q5_0 n", &[vec_dot_q5_0_q8_0(n, &xs, &ys)], &[got]);
+        }
+    }
+}
+
 #[test]
 fn plain_4_row_kernels_neon_forms() {
     check_plain4::<BlockQ8_0>(
@@ -551,11 +567,12 @@ fn packed_tiles_neon_forms() {
     );
 }
 
-// The DotProd Q4_K tile at a row and column inside a wider output: it writes its 4x8 block
-// there, with the output's row stride, and nothing else.
+// The DotProd Q4_K tile at a row and column inside a larger output (12 x 24, the tile at
+// (4, 8), sentinels on every side): it writes its 4x8 block there, with the output's row
+// stride, and nothing else.
 #[test]
 fn q4kx8_tile_writes_its_block_only() {
-    let (n, row0, col0) = (16, 4, 8);
+    let (n, row0, col0) = (24, 4, 8);
     let q4k = weights::<BlockQ4K>(60, 8);
     let packed = pack_to_q4kx8(&q4k, 8);
     let lhs = values(61, 4 * K);
@@ -568,7 +585,7 @@ fn q4kx8_tile_writes_its_block_only() {
     }
     let mut outs = Vec::new();
     for hw in forms {
-        let mut dst = vec![f32::NAN; 8 * n];
+        let mut dst = vec![f32::NAN; 12 * n];
         unsafe {
             let f: Tile<BlockQ8K, BlockQ4Kx8> = if hw {
                 store_q4kx8_4x8
