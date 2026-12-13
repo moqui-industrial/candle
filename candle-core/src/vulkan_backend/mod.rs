@@ -44,7 +44,8 @@
 //!
 //! `conv1d` and `conv2d` lay the input's windows out as columns and multiply them by the kernel on the product
 //! kernels; `conv_transpose1d` multiplies the input by the kernel and overlaps the products into the output, or, with
-//! padding or a dilation, runs on a direct kernel (`conv.rs`). Long inputs go in blocks, so that the columns stay
+//! padding or a dilation, runs on a direct kernel (`conv.rs`). The products are rounded to the dtype before the
+//! overlap adds them (in f32), as on the CPU, so at f16 and bf16 such an output is rounded twice. Long inputs go in blocks, so that the columns stay
 //! under 64 MiB. Groups are candle's own, a convolution per group.
 //!
 //! # Pooling and upsampling

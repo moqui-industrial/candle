@@ -8,8 +8,8 @@
 // - IM2COL2D (ELEM_BITS): x (b, c_in, h_in, w_in) into the columns (b, h_out * w_out, c_in, k_h, k_w), of a block
 //   of the output positions.
 // - COL2IM1D (A_KIND, D_KIND): the products (b, l, c_out, k) of a transposed convolution's input positions and
-//   kernel, overlapped and summed (in f32) into (b, c_out, (l_in - 1) * stride + k): no padding, no dilation. A block
-//   of the output positions, from the products of the input positions that reach them.
+//   kernel, already rounded to the dtype, overlapped and summed (in f32) into (b, c_out, (l_in - 1) * stride + k): no
+//   padding, no dilation. A block of the output positions, from the products of the input positions that reach them.
 // - CONV_TRANSPOSE1D (A_KIND, D_KIND): any transposed convolution of x (b, c_in, l_in) by w (c_in, c_out, k), both
 //   read by their strides, each output element summed (in f32) over the input positions and taps that reach it.
 

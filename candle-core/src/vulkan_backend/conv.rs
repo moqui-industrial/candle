@@ -2,7 +2,9 @@
 //! (im2col) and multiplied by the kernel on the product kernels of `matmul.rs`, or, for a transposed convolution, the
 //! input multiplied by the kernel and the products overlapped into the output (col2im). The kernel is the product's
 //! left operand, broadcast over the batch, so the product comes out as the output's own layout, `(b, c_out, ...)`, with
-//! no transposing copy. f32, f16 and bf16, each accumulating in f32.
+//! no transposing copy. f32, f16 and bf16: the products accumulate in f32 and are rounded once to the dtype, and a
+//! transposed convolution's overlap adds those rounded products in f32 (as candle's CPU and CUDA backends round them
+//! too), so at f16 and bf16 an output there is rounded twice; its direct kernel sums in f32 and rounds once.
 //!
 //! A long input goes in blocks of output positions, so that the columns of one block stay under [`COL_BYTES`]; each
 //! block's product is copied into its place in the output.
@@ -239,7 +241,8 @@ impl VulkanStorage {
         kernel_l: &Layout,
         p: &ParamsConvTranspose1D,
     ) -> Result<Option<Self>> {
-        if !is_float(self.dtype) || kernel.dtype != self.dtype {
+        // a stride of 0 is the CPU's to report
+        if !is_float(self.dtype) || kernel.dtype != self.dtype || p.stride == 0 {
             return Ok(None);
         }
         let (b, c_in, l_in) = l.shape().dims3()?;
@@ -255,7 +258,6 @@ impl VulkanStorage {
         let plain = p.padding == 0
             && p.output_padding == 0
             && p.dilation == 1
-            && p.stride > 0
             && kernel_l.is_contiguous()
             && c_in > 0;
         if plain {

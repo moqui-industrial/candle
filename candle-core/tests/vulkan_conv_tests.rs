@@ -124,6 +124,40 @@ fn a_long_conv1d_goes_in_blocks() -> Result<()> {
     Ok(())
 }
 
+/// Blocked convolutions of a batch of two at bf16: each block's columns and products hold both batches.
+#[test]
+fn blocked_convolutions_of_a_batch_at_bf16() -> Result<()> {
+    let device = vulkan_test_device()?;
+    // 2 by 60000 positions of 32 channels by 9 taps at bf16: 69 MB of columns, two blocks
+    let x = pseudo_random(&[2, 32, 60000], 400)?;
+    let w = pseudo_random(&[4, 32, 9], 401)?;
+    let (xc, xg) = operands(&x, DType::BF16, &device)?;
+    let (wc, wg) = operands(&w, DType::BF16, &device)?;
+    let before = fallbacks();
+    let got = xg.conv1d(&wg, 4, 1, 1, 1)?;
+    assert_eq!(fallbacks(), before);
+    agrees(
+        &xc.conv1d(&wc, 4, 1, 1, 1)?,
+        &got,
+        "a long conv1d of two at bf16",
+    )?;
+    // 2 by 40000 positions by 64 channels by 8 taps at bf16: 82 MB of products, two blocks
+    let x = pseudo_random(&[2, 8, 40000], 402)?;
+    let w = pseudo_random(&[8, 64, 8], 403)?;
+    let (xc, xg) = operands(&x, DType::BF16, &device)?;
+    let (wc, wg) = operands(&w, DType::BF16, &device)?;
+    let before = fallbacks();
+    let got = xg.conv_transpose1d(&wg, 0, 0, 4, 1, 1)?;
+    assert_eq!(fallbacks(), before);
+    // the products rounded to bf16 before the overlap adds them, as the CPU rounds its own
+    let want = xc
+        .to_dtype(DType::BF16)?
+        .conv_transpose1d(&wc.to_dtype(DType::BF16)?, 0, 0, 4, 1, 1)?
+        .to_dtype(DType::F32)?;
+    agrees(&want, &got, "a long conv_transpose1d of two at bf16")?;
+    Ok(())
+}
+
 /// conv2d of every form: (batch, c_in, h, w, c_out, k_h, k_w, padding, stride, dilation, groups).
 #[test]
 fn conv2d_agrees_with_the_cpu() -> Result<()> {
@@ -228,6 +262,15 @@ fn conv_transpose1d_agrees_with_the_cpu() -> Result<()> {
         .contiguous()?
         .conv_transpose1d(&wc, 0, 0, 3, 1, 1)?;
     agrees(&want, &got, "conv_transpose1d of strided operands")?;
+    // a stride of 0 is left to the CPU
+    let before = vulkan::fallback_count("conv_transpose1d");
+    let got = xg.transpose(1, 2)?.conv_transpose1d(&wg, 0, 0, 0, 1, 1)?;
+    assert_eq!(vulkan::fallback_count("conv_transpose1d"), before + 1);
+    let want = xc
+        .transpose(1, 2)?
+        .contiguous()?
+        .conv_transpose1d(&wc, 0, 0, 0, 1, 1)?;
+    agrees(&want, &got, "conv_transpose1d with a stride of 0")?;
     Ok(())
 }
 
