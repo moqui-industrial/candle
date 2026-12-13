@@ -2251,7 +2251,9 @@ fn transfers_cuda_to_device() -> Result<()> {
     Ok(())
 }
 
-/// Whether a CUDA device has the e4m3 casts, which cast.cu builds for compute capability 8.0 and later only.
+/// Whether a CUDA device has the e4m3 casts, which cast.cu builds for compute capability 8.0 and later only. This reads
+/// the device's capability, not the one the kernels were built for (`CUDA_COMPUTE_CAP`): the two agree when the
+/// kernels are built for the device they run on, as candle-kernels' build does by default.
 #[cfg(feature = "cuda")]
 fn cuda_has_fp8_casts(device: &Device) -> bool {
     device
@@ -2296,10 +2298,13 @@ fn cuda_float_to_integer_casts_saturate_as_the_cpu() -> Result<()> {
             DType::F64,
             &[DType::I16, DType::U8, DType::I32, DType::I64, DType::U32],
         ),
-        (DType::F16, &[DType::I16, DType::U8, DType::I32, DType::U32]),
+        (
+            DType::F16,
+            &[DType::I16, DType::U8, DType::I32, DType::I64, DType::U32],
+        ),
         (
             DType::BF16,
-            &[DType::I16, DType::U8, DType::I32, DType::U32],
+            &[DType::I16, DType::U8, DType::I32, DType::I64, DType::U32],
         ),
         (DType::F8E4M3, &[DType::I16, DType::U8, DType::I32]),
     ];
