@@ -95,6 +95,29 @@ fn conv1d(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+// A non-contiguous kernel (transposed, from an offset) gives what its contiguous copy gives.
+#[test]
+fn conv1d_non_contiguous_kernel_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    let (c_in, c_out, l_k) = (3, 4, 5);
+    let t = Tensor::arange(0f32, 2. * 3. * 16., &dev)?.reshape((2, c_in, 16))?;
+    let t = (t.cos()? * 2.)?;
+    // (c_out + 1, l_k, c_in) contiguous, narrowed past its first row, then (c_out, c_in, l_k)
+    let w = Tensor::arange(0f32, ((c_out + 1) * l_k * c_in) as f32, &dev)?
+        .sin()?
+        .reshape((c_out + 1, l_k, c_in))?
+        .narrow(0, 1, c_out)?
+        .transpose(1, 2)?;
+    assert!(!w.is_contiguous());
+    for padding in [0, 2] {
+        let got = t.conv1d(&w, padding, 1, 1, 1)?;
+        let want = t.conv1d(&w.contiguous()?, padding, 1, 1, 1)?;
+        let diff = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-5, "padding {padding}: {diff}");
+    }
+    Ok(())
+}
+
 fn conv1d_small(dev: &Device) -> Result<()> {
     let t = Tensor::new(&[0.4056f32, -0.8689, -0.0773, -1.5630], dev)?.reshape((1, 1, 4))?;
     let w = Tensor::new(&[1f32, 0., 0.], dev)?.reshape((1, 1, 3))?;
