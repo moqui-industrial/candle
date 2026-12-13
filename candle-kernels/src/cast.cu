@@ -1,6 +1,52 @@
 #include "cuda_utils.cuh"
 #include<stdint.h>
 
+// A float to a narrow integer as Rust's `as` does, and so candle's CPU: NaN to 0, clamped to the integer's range,
+// truncated toward zero. A plain conversion converts to a 32-bit integer and stores its low bits, so 40000.0 as i16 was
+// -25536 and 300.0 as u8 was 44.
+__device__ __forceinline__ int16_t sat_i16(float v) {
+    return isnan(v) ? int16_t(0) : static_cast<int16_t>(fminf(fmaxf(v, -32768.0f), 32767.0f));
+}
+__device__ __forceinline__ int16_t sat_i16(double v) {
+    return isnan(v) ? int16_t(0) : static_cast<int16_t>(fmin(fmax(v, -32768.0), 32767.0));
+}
+__device__ __forceinline__ uint8_t sat_u8(float v) {
+    return isnan(v) ? uint8_t(0) : static_cast<uint8_t>(fminf(fmaxf(v, 0.0f), 255.0f));
+}
+__device__ __forceinline__ uint8_t sat_u8(double v) {
+    return isnan(v) ? uint8_t(0) : static_cast<uint8_t>(fmin(fmax(v, 0.0), 255.0));
+}
+
+// cvt saturates a float to i32, u32 and i64 itself, but NaN is not always 0 there (f64 to i32 and f32 to i64 give the
+// integer's minimum), where Rust's `as` gives 0.
+template <typename T, typename F>
+__device__ __forceinline__ T nan_to_zero(F v) { return isnan(v) ? T(0) : static_cast<T>(v); }
+
+// Stores `x` into `dst` as a cast does: a plain conversion, but saturating for a float to an integer (overloads, which
+// are chosen over the template for an exact match).
+template <typename S, typename T>
+__device__ __forceinline__ void cast_store(T &dst, S x) { dst = static_cast<T>(x); }
+__device__ __forceinline__ void cast_store(int16_t &dst, float x) { dst = sat_i16(x); }
+__device__ __forceinline__ void cast_store(int16_t &dst, double x) { dst = sat_i16(x); }
+__device__ __forceinline__ void cast_store(int16_t &dst, __half x) { dst = sat_i16(__half2float(x)); }
+__device__ __forceinline__ void cast_store(int16_t &dst, __nv_bfloat16 x) { dst = sat_i16(__bfloat162float(x)); }
+__device__ __forceinline__ void cast_store(int32_t &dst, float x) { dst = nan_to_zero<int32_t>(x); }
+__device__ __forceinline__ void cast_store(int32_t &dst, double x) { dst = nan_to_zero<int32_t>(x); }
+__device__ __forceinline__ void cast_store(int32_t &dst, __half x) { dst = nan_to_zero<int32_t>(__half2float(x)); }
+__device__ __forceinline__ void cast_store(int32_t &dst, __nv_bfloat16 x) { dst = nan_to_zero<int32_t>(__bfloat162float(x)); }
+__device__ __forceinline__ void cast_store(uint32_t &dst, float x) { dst = nan_to_zero<uint32_t>(x); }
+__device__ __forceinline__ void cast_store(uint32_t &dst, double x) { dst = nan_to_zero<uint32_t>(x); }
+__device__ __forceinline__ void cast_store(uint32_t &dst, __half x) { dst = nan_to_zero<uint32_t>(__half2float(x)); }
+__device__ __forceinline__ void cast_store(uint32_t &dst, __nv_bfloat16 x) { dst = nan_to_zero<uint32_t>(__bfloat162float(x)); }
+__device__ __forceinline__ void cast_store(int64_t &dst, float x) { dst = nan_to_zero<int64_t>(x); }
+__device__ __forceinline__ void cast_store(int64_t &dst, double x) { dst = nan_to_zero<int64_t>(x); }
+__device__ __forceinline__ void cast_store(int64_t &dst, __half x) { dst = nan_to_zero<int64_t>(__half2float(x)); }
+__device__ __forceinline__ void cast_store(int64_t &dst, __nv_bfloat16 x) { dst = nan_to_zero<int64_t>(__bfloat162float(x)); }
+__device__ __forceinline__ void cast_store(uint8_t &dst, float x) { dst = sat_u8(x); }
+__device__ __forceinline__ void cast_store(uint8_t &dst, double x) { dst = sat_u8(x); }
+__device__ __forceinline__ void cast_store(uint8_t &dst, __half x) { dst = sat_u8(__half2float(x)); }
+__device__ __forceinline__ void cast_store(uint8_t &dst, __nv_bfloat16 x) { dst = sat_u8(__bfloat162float(x)); }
+
 template <typename S, typename T>
 __device__ void cast_(
     const size_t numel,
@@ -13,13 +59,13 @@ __device__ void cast_(
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            out[i] = inp[i];
+            cast_store(out[i], inp[i]);
         }
     }
     else {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
             unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
-            out[i] = inp[strided_i];
+            cast_store(out[i], inp[strided_i]);
         }
     }
 }
@@ -38,13 +84,13 @@ __device__ void cast_fp8_(
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            out[i] = F8E4M3_TO_FLOAT(inp[i]);
+            cast_store(out[i], F8E4M3_TO_FLOAT(inp[i]));
         }
     }
     else {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
             unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
-            out[i] = F8E4M3_TO_FLOAT(inp[strided_i]);
+            cast_store(out[i], F8E4M3_TO_FLOAT(inp[strided_i]));
         }
     }
 }
@@ -83,13 +129,13 @@ __device__ void cast_through(
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            out[i] = static_cast<T>(static_cast<I>(inp[i]));
+            cast_store(out[i], static_cast<I>(inp[i]));
         }
     }
     else {
         for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
             unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
-            out[i] = static_cast<T>(static_cast<I>(inp[strided_i]));
+            cast_store(out[i], static_cast<I>(inp[strided_i]));
         }
     }
 }

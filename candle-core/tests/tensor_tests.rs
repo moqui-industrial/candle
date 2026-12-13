@@ -2251,6 +2251,68 @@ fn transfers_cuda_to_device() -> Result<()> {
     Ok(())
 }
 
+/// Floats cast to an integer on CUDA as on the CPU (Rust's `as`): NaN to 0, out of range clamped, truncated toward
+/// zero. A float to i16 or u8 kept the low bits of an i32 conversion (40000.0 as i16 was -25536, 300.0 as u8 was 44).
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_float_to_integer_casts_saturate_as_the_cpu() -> Result<()> {
+    let device = match Device::new_cuda(0) {
+        Ok(device) => device,
+        Err(_) => return Ok(()),
+    };
+    let values = [
+        40000f32,
+        -40000.,
+        32767.5,
+        -32768.9,
+        1e10,
+        -1e10,
+        300.,
+        255.9,
+        -1.5,
+        0.7,
+        -0.7,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let host = Tensor::new(&values, &Device::Cpu)?;
+    let pairs = [
+        (
+            DType::F32,
+            &[DType::I16, DType::U8, DType::I32, DType::I64, DType::U32][..],
+        ),
+        (
+            DType::F64,
+            &[DType::I16, DType::U8, DType::I32, DType::I64, DType::U32],
+        ),
+        (DType::F16, &[DType::I16, DType::U8, DType::I32, DType::U32]),
+        (
+            DType::BF16,
+            &[DType::I16, DType::U8, DType::I32, DType::U32],
+        ),
+        (DType::F8E4M3, &[DType::I16, DType::U8, DType::I32]),
+    ];
+    for (from, tos) in pairs {
+        if from == DType::BF16 && !device.supports_bf16() {
+            continue;
+        }
+        // the same source values on both devices, rounded to `from` on the CPU
+        let src = host.to_dtype(from)?;
+        let on_gpu = src.to_device(&device)?;
+        for &to in tos {
+            let want = src.to_dtype(to)?.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+            let got = on_gpu
+                .to_dtype(to)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::I64)?
+                .to_vec1::<i64>()?;
+            assert_eq!(got, want, "{from:?} to {to:?}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_integer_to_integer_dtype_casts() -> Result<()> {
