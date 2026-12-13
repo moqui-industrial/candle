@@ -255,6 +255,27 @@ impl Allocator {
         }
     }
 
+    /// The bytes of a new block a request of `size` bytes would make, or None where a shared block's free range or a
+    /// kept block serves it.
+    pub(crate) fn new_block_bytes(&self, kind: MemKind, size: u64) -> Option<u64> {
+        let size = rounded_size(size);
+        if size <= SMALL_MAX {
+            let fits = self.pools[kind as usize]
+                .iter()
+                .any(|sb| sb.free.values().any(|len| *len >= size));
+            return (!fits).then_some(BLOCK_SIZE);
+        }
+        let class = Some(size_class(size))
+            .filter(|c| *c <= self.max_block)
+            .unwrap_or(size);
+        let kept = kind == MemKind::Device
+            && self
+                .cache
+                .iter()
+                .any(|b| b.size >= class && b.size - class <= class / 8);
+        (!kept).then_some(class)
+    }
+
     /// A range of at least `size` bytes.
     pub(crate) fn alloc(
         &mut self,

@@ -195,8 +195,8 @@ impl VulkanDevice {
     /// (`VK_EXT_memory_budget`: NVIDIA's and Mesa's drivers among others): the budget of the heap tensors live in less
     /// what the process uses of it. The budget is the heap less other processes' use, as the driver estimates it, so it
     /// moves as they allocate. Memory the backend keeps for reuse with no tensor in it (freed blocks it has not given
-    /// back) counts as available, as an allocation that does not fit gives it back first; the rest of
-    /// [`Self::reserved_bytes`] counts as used. None where the device does not report it.
+    /// back) counts as available, as an allocation whose new block would pass the budget gives it back first; the
+    /// rest of [`Self::reserved_bytes`] counts as used. None where the device does not report it.
     pub fn memory_available(&self) -> Option<u64> {
         let (budget, usage) = self.inner.memory_budget()?;
         Some(budget.saturating_sub(usage) + self.inner.kept_bytes())
@@ -1497,6 +1497,47 @@ fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage
 mod tests {
     use super::*;
     use crate::{Device, Tensor};
+
+    /// A new block that would pass the memory budget gives the kept blocks back first, on a driver that would not
+    /// refuse it: here the budget is capped just past what the process uses, with a block kept.
+    #[test]
+    fn a_new_block_past_the_budget_gives_the_kept_ones_back() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        if inner.memory_budget().is_none() {
+            println!("{}: no memory budget", inner.info.name);
+            return Ok(());
+        }
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+        });
+        // 40 MiB, a dedicated block, freed and kept
+        let a = Tensor::zeros(10 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        drop(a);
+        device.synchronize()?;
+        assert!(inner.kept_bytes() >= 40 << 20);
+        // under the budget: a block of another class is made beside the kept one
+        let b = Tensor::zeros(15 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        assert_eq!(inner.budget_trims(), 0);
+        assert!(inner.kept_bytes() >= 40 << 20);
+        drop(b);
+        device.synchronize()?;
+        // the budget capped at what the process uses: a block of a third class gives the kept ones back first
+        let (_, usage) = inner.memory_budget().expect("a budget");
+        inner.set_budget_cap(usage + (16 << 20));
+        let c = Tensor::zeros(20 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        inner.set_budget_cap(0);
+        assert_eq!(inner.budget_trims(), 1);
+        assert_eq!(inner.kept_bytes(), 0);
+        assert_eq!(c.dims(), [20 << 20]);
+        Ok(())
+    }
 
     /// A failed submission loses the work recorded before it: the op that submitted gets the
     /// error, and every later op and read on the device fails too, rather than read stale data.
