@@ -291,9 +291,11 @@ pub(crate) fn try_matmul_f32(
 #[cfg(target_arch = "aarch64")]
 impl PackedKind {
     fn select(dtype: GgmlDType, (m, _k, n): (usize, usize, usize)) -> Option<Self> {
-        let features = crate::cpu::features::get();
-        let has_dotprod_gemv = features.dotprod && m == 1;
-        let has_tiled_matmul = (features.dotprod || features.i8mm) && m >= 4 && m.is_multiple_of(4);
+        // every packed kernel uses SDOT (I8MM only picks a faster tile), so without DotProd the
+        // plain blocks are multiplied by the NEON kernels instead
+        let dotprod = super::neon::has_dotprod();
+        let has_dotprod_gemv = dotprod && m == 1;
+        let has_tiled_matmul = dotprod && m >= 4 && m.is_multiple_of(4);
         match dtype {
             GgmlDType::Q4_0 if n.is_multiple_of(4) && (has_dotprod_gemv || has_tiled_matmul) => {
                 Some(Self::Q4_0x4)
@@ -315,11 +317,7 @@ impl PackedKind {
     }
 
     fn pack(self, storage: &dyn QuantizedType, n: usize) -> PackedStorage {
-        let interleave = if crate::cpu::features::get().i8mm {
-            8
-        } else {
-            4
-        };
+        let interleave = if super::neon::has_i8mm() { 8 } else { 4 };
         match self {
             #[cfg(target_arch = "aarch64")]
             Self::Q4_0x4 => {
@@ -381,7 +379,7 @@ impl PackedKind {
         dst: &mut [f32],
     ) -> Result<()> {
         let (_m, k, n_out) = mkn;
-        let features = crate::cpu::features::get();
+        let i8mm = super::neon::has_i8mm();
         macro_rules! sub {
             ($v:expr, $width:expr, $qk:expr) => {{
                 let kb = k / $qk;
@@ -392,18 +390,19 @@ impl PackedKind {
         match (self, packed) {
             (Self::Q4Kx8, PackedStorage::Q4Kx8(v)) => {
                 let p = sub!(v, 8, QK_K);
-                if features.i8mm && mkn.0 >= 4 && mkn.0.is_multiple_of(4) {
+                if i8mm && mkn.0 >= 4 && mkn.0.is_multiple_of(4) {
                     unsafe { super::neon::matmul_q4k_x8_i8mm(mkn, lhs, p, dst) }
                 } else {
                     unsafe { super::k_quants::matmul_q4k_x8(mkn, lhs, p, dst) }
                 }
             }
-            (Self::Q6Kx8, PackedStorage::Q6Kx8(v)) => {
+            // SAFETY: select chose a packed kind, so the CPU has DotProd
+            (Self::Q6Kx8, PackedStorage::Q6Kx8(v)) => unsafe {
                 super::neon::matmul_q6k_x8(mkn, lhs, sub!(v, 8, QK_K), dst)
-            }
+            },
             (Self::Q8_0x4, PackedStorage::Q8_0x4(v)) => {
                 let p = sub!(v, 4, QK8_0);
-                if features.i8mm && mkn.0 >= 4 && mkn.0.is_multiple_of(4) {
+                if i8mm && mkn.0 >= 4 && mkn.0.is_multiple_of(4) {
                     unsafe { super::neon::matmul_q8_0_x4_i8mm(mkn, lhs, p, dst) }
                 } else {
                     unsafe { super::neon::matmul_q8_0_x4(mkn, lhs, p, dst) }
@@ -420,11 +419,13 @@ impl PackedKind {
         packed: &PackedStorage,
         dst: &mut [f32],
     ) -> Result<()> {
-        let features = crate::cpu::features::get();
+        // SAFETY (the kernels' DotProd and I8MM): select chose a packed kind only with DotProd,
+        // and I8MM is checked here
+        let i8mm = super::neon::has_i8mm();
         match (self, packed) {
             #[cfg(target_arch = "aarch64")]
             (Self::Q4_0x4, PackedStorage::Q4_0x4(packed)) => {
-                if features.i8mm && mkn.0 >= 4 {
+                if i8mm && mkn.0 >= 4 {
                     unsafe { super::neon::matmul_q4_0_x4_i8mm(mkn, lhs, packed, dst) }
                 } else {
                     unsafe { super::neon::matmul_q4_0_x4(mkn, lhs, packed, dst) }
@@ -432,23 +433,23 @@ impl PackedKind {
             }
             #[cfg(target_arch = "aarch64")]
             (Self::Q4Kx8, PackedStorage::Q4Kx8(packed)) => {
-                if features.i8mm && mkn.0 >= 4 {
+                if i8mm && mkn.0 >= 4 {
                     unsafe { super::neon::matmul_q4k_x8_i8mm(mkn, lhs, packed, dst) }
                 } else {
                     unsafe { super::k_quants::matmul_q4k_x8(mkn, lhs, packed, dst) }
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            (Self::Q5Kx8, PackedStorage::Q5Kx8(packed)) => {
+            (Self::Q5Kx8, PackedStorage::Q5Kx8(packed)) => unsafe {
                 super::neon::matmul_q5k_x8(mkn, lhs, packed, dst)
-            }
+            },
             #[cfg(target_arch = "aarch64")]
-            (Self::Q6Kx8, PackedStorage::Q6Kx8(packed)) => {
+            (Self::Q6Kx8, PackedStorage::Q6Kx8(packed)) => unsafe {
                 super::neon::matmul_q6k_x8(mkn, lhs, packed, dst)
-            }
+            },
             #[cfg(target_arch = "aarch64")]
             (Self::Q8_0x4, PackedStorage::Q8_0x4(packed)) => {
-                if features.i8mm && mkn.0 >= 4 {
+                if i8mm && mkn.0 >= 4 {
                     unsafe { super::neon::matmul_q8_0_x4_i8mm(mkn, lhs, packed, dst) }
                 } else {
                     unsafe { super::neon::matmul_q8_0_x4(mkn, lhs, packed, dst) }
@@ -828,8 +829,7 @@ pub(crate) fn try_gemv_fused(
         if parts.is_empty() || parts.len() != dsts.len() {
             return Ok(false);
         }
-        let features = crate::cpu::features::get();
-        if !features.dotprod {
+        if !super::neon::has_dotprod() {
             return Ok(false);
         }
         let dtype = parts[0].0.dtype();
@@ -1006,8 +1006,7 @@ pub(crate) fn try_indexed_gemv(
 ) -> Result<bool> {
     #[cfg(target_arch = "aarch64")]
     {
-        let features = crate::cpu::features::get();
-        if !features.dotprod {
+        if !super::neon::has_dotprod() {
             return Ok(false);
         }
         let Some(kind) = PackedKind::select(storage.dtype(), (1, k, n_experts * n_out)) else {

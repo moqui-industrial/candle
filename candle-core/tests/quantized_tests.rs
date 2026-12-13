@@ -1672,7 +1672,11 @@ fn indexed_gemv_matches_reference() -> Result<()> {
                 .map(|i| ((i * i * 3 + 1) % n_experts) as u32)
                 .collect();
             let ids = Tensor::from_vec(ids_v.clone(), (batch, topk), &dev)?;
-            let got = qt.indexed_gemv(&x, &ids)?.expect("indexed path supported");
+            let Some(got) = qt.indexed_gemv(&x, &ids)? else {
+                // the packed kernels need DotProd; without it the caller dequantizes and gathers
+                assert!(!std::arch::is_aarch64_feature_detected!("dotprod"));
+                return Ok(());
+            };
             for b in 0..batch {
                 for t in 0..topk {
                     let e = ids_v[b * topk + t] as usize;
