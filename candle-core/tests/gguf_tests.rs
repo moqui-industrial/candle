@@ -111,25 +111,29 @@ fn empty_v1_header_loads() {
 #[test]
 fn rejects_tensor_size_exceeding_file() {
     // Create a gguf tensor that claims shape [1_073_741_824] F32 (4 GiB), but has no actual tensor data.
+    // Refused as the header is read, before any tensor is (upstream #3583).
     let mut buf = header(1, 0);
     buf.extend(length_prefixed(b"t"));
     buf.extend_from_slice(&1u32.to_le_bytes()); // n dims
     buf.extend_from_slice(&1_073_741_824u64.to_le_bytes()); // 1 GiB elements
     buf.extend_from_slice(&0u32.to_le_bytes()); // F32
     buf.extend_from_slice(&0u64.to_le_bytes()); // no offset
-                                                // refused as the header is read, before any tensor is (upstream #3583)
     assert_rejects(buf, "past the end of the file");
 }
 
 #[test]
 fn rejects_tensor_offset_overflowing_the_file() {
-    // An offset of u64::MAX: the data offset plus it overflows, and is refused rather than wrapped.
+    // An offset of u64::MAX: the data offset plus it overflows, and is refused rather than wrapped. The header ends at
+    // byte 57, so the data starts at 64 and a wrapped end would be 64 + u64::MAX + 4 = 67 (mod 2^64): the file is padded
+    // to 128 bytes, so that a wrapping sum would put the tensor inside it and pass.
     let mut buf = header(1, 0);
     buf.extend(length_prefixed(b"t"));
     buf.extend_from_slice(&1u32.to_le_bytes()); // n dims
     buf.extend_from_slice(&1u64.to_le_bytes()); // 1 element
     buf.extend_from_slice(&0u32.to_le_bytes()); // F32
     buf.extend_from_slice(&u64::MAX.to_le_bytes()); // offset
+    assert_eq!(buf.len(), 57);
+    buf.resize(128, 0);
     assert_rejects(buf, "past the end of the file");
 }
 
@@ -172,6 +176,7 @@ fn rejects_tensor_shape_product_overflow() {
     // Two dims of 2^40 overflow `Shape::elem_count()` (their product is 2^80).
     // Loading the tensor used to panic ("attempt to multiply with overflow") in
     // debug builds and wrap to a bogus small size in release builds.
+    // It is now refused as the header is read (upstream #3583).
     let mut buf = header(1, 0);
     buf.extend(length_prefixed(b"t"));
     buf.extend_from_slice(&2u32.to_le_bytes()); // n dims
@@ -179,7 +184,6 @@ fn rejects_tensor_shape_product_overflow() {
     buf.extend_from_slice(&(1u64 << 40).to_le_bytes()); // dim 1
     buf.extend_from_slice(&0u32.to_le_bytes()); // F32
     buf.extend_from_slice(&0u64.to_le_bytes()); // offset
-                                                // refused as the header is read (upstream #3583)
     assert_rejects(buf, "overflow");
 }
 

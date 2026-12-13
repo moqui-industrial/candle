@@ -630,9 +630,10 @@ impl Content {
 /// up to it is no great allocation.
 const MAX_ALIGNMENT: u64 = 1 << 20;
 
-/// `general.alignment` comes from untrusted metadata, and the guards of [`alignment`] reject only negative values: a
-/// zero would reach `div_ceil(0)` and panic. Per the GGUF spec it is a non-zero multiple of 8 (not necessarily a power
-/// of two), which the reader and the writer both hold to, up to [`MAX_ALIGNMENT`].
+/// `general.alignment` comes from untrusted metadata. [`alignment`] takes any unsigned value as it is and falls back to
+/// 32 for a negative one or another type (u64 among them), so a zero would reach `div_ceil(0)` and panic. Per the GGUF
+/// spec it is a non-zero multiple of 8 (not necessarily a power of two), which the reader and the writer both hold to,
+/// up to [`MAX_ALIGNMENT`].
 fn check_alignment(alignment: u64) -> Result<()> {
     if alignment == 0 || !alignment.is_multiple_of(8) || alignment > MAX_ALIGNMENT {
         crate::bail!(
