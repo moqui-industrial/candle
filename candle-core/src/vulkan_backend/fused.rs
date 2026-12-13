@@ -499,7 +499,9 @@ impl VulkanStorage {
             .u(heads as u32)
             .u(kv_heads as u32)
             .u(k_off)
-            .u(kn_off);
+            .u(kn_off)
+            .u((2 * d) as u32)
+            .u(0);
         let bufs = [
             &self.buffer,
             &k.0.buffer,
@@ -510,6 +512,90 @@ impl VulkanStorage {
         ];
         Ok(self
             .run_fused("qk_norm_rope_f32", &[block], &bufs, push, rows)?
+            .map(|()| out))
+    }
+
+    /// candle-nn's `qk_norm_rope_cos_sin`: [`Self::qk_norm_rope`] for queries (`self`, (t, heads * qs)) of `qs` values a
+    /// head (head_dim, or twice it with a gate after each head's query) and token `i`'s angles given by row `i` of `cos`
+    /// and `sin` (t, rot / 2) (`shape.pos0` is not read).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_cos_sin(
+        &self,
+        l: &Layout,
+        k: (&Self, &Layout),
+        q_norm: (&Self, &Layout),
+        k_norm: (&Self, &Layout),
+        cos: (&Self, &Layout),
+        sin: (&Self, &Layout),
+        shape: HeadsShape,
+        qs: usize,
+        eps: f32,
+    ) -> Result<Option<Self>> {
+        same_device(
+            "qk_norm_rope_cos_sin",
+            &[self, k.0, q_norm.0, k_norm.0, cos.0, sin.0],
+        )?;
+        let HeadsShape {
+            t,
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+            ..
+        } = shape;
+        let (Some(x_off), Some(k_off), Some(qn_off), Some(kn_off), Some(c_off), Some(s_off)) = (
+            f32_at(self, l, t * heads * qs),
+            f32_at(k.0, k.1, t * kv_heads * d),
+            f32_at(q_norm.0, q_norm.1, d),
+            f32_at(k_norm.0, k_norm.1, d),
+            f32_at(cos.0, cos.1, t * (rot / 2)),
+            f32_at(sin.0, sin.1, t * (rot / 2)),
+        ) else {
+            return Ok(None);
+        };
+        let rows = t * (heads + kv_heads);
+        if self.subgroups_planned().is_none()
+            || self.inner().caps.max_bindings < 7
+            || d == 0
+            || d > 1024
+            || kv_heads == 0
+            || heads == 0
+            || rot > d
+            || (qs != d && qs != 2 * d)
+            || !fits(rows * d)
+            || !fits(t * heads * qs)
+        {
+            return Ok(None);
+        }
+        let block = self.reduce_block(d);
+        let out = self.device.alloc_storage(rows * d, DType::F32)?;
+        let push = Push::default()
+            .u(rows as u32)
+            .u(d as u32)
+            .u(rot as u32)
+            .u(0) // pos0: the angles' rows are the tokens'
+            .f(eps)
+            .u(x_off)
+            .u(qn_off)
+            .u(c_off)
+            .u(t as u32)
+            .u(heads as u32)
+            .u(kv_heads as u32)
+            .u(k_off)
+            .u(kn_off)
+            .u(qs as u32)
+            .u(s_off);
+        let bufs = [
+            &self.buffer,
+            &k.0.buffer,
+            &q_norm.0.buffer,
+            &k_norm.0.buffer,
+            &cos.0.buffer,
+            &sin.0.buffer,
+            &out.buffer,
+        ];
+        Ok(self
+            .run_fused("qk_norm_rope_cs_f32", &[block], &bufs, push, rows)?
             .map(|()| out))
     }
 

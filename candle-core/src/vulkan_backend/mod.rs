@@ -61,8 +61,17 @@
 //! more rows (a prompt) on a tiled kernel that dequantizes the weight's tiles into shared memory as
 //! it loads them, with cooperative matrices of f16 where the device has them (the input rows are
 //! rounded to f16 there); dequantization, embedding lookups and the experts' products
-//! (`indexed_moe_forward`) run there too. Other types (Q8_1, Q8_K) keep their blocks on the host,
-//! their ops counted as fallbacks.
+//! (`indexed_moe_forward`) run there too. Every form accumulates in f32. Other types (Q8_1, Q8_K)
+//! keep their blocks on the host, their ops counted as fallbacks.
+//!
+//! With `CANDLE_VULKAN_COOPMAT2=1` set when a device opens, where it has NVIDIA's cooperative
+//! matrices of workgroup scope (`VK_NV_cooperative_matrix2`), the experts' products of a prompt and
+//! the K-quants' products of a K under 4096 run on ggml's `mul_mm_cm2` instead: the weight decoded
+//! as the matrices load it, accumulated in f16 as ggml's are. It is faster on GeForce cards (a
+//! 512-token prompt of Qwen4 split across an RTX 5070 Ti and 5060 Ti about 9%), and less exact:
+//! its error is about 10 to 20 times the f32 accumulator's (Q4_K at K = 3840, 4.7e-3 of the
+//! result's largest magnitude against 2.5e-4; at K = 2048, 3.1e-3 against 2.8e-4). Its decode functions take buffer device addresses, so every
+//! buffer of such a device has one.
 //!
 //! # Errors
 //!
@@ -179,6 +188,18 @@ impl VulkanDevice {
     /// This device's description.
     pub fn info(&self) -> &VulkanDeviceInfo {
         &self.inner.info
+    }
+
+    /// Whether the device has KHR cooperative matrices of f16 (16 by 16 by 16) that the kernels use.
+    pub fn cooperative_matrices(&self) -> bool {
+        self.inner.caps.coopmat_f16 == Some([16, 16, 16])
+    }
+
+    /// Whether the quantized prompt products run on NVIDIA's workgroup-scope matrices, accumulated in
+    /// f16 (`CANDLE_VULKAN_COOPMAT2=1` when the device opened, on a device that has them; the module's
+    /// docs).
+    pub fn workgroup_matrices(&self) -> bool {
+        self.inner.caps.coopmat2
     }
 
     /// Whether tensors live in memory the CPU can read in place (an integrated GPU or a software
@@ -300,11 +321,12 @@ fn elem_bits(dtype: DType) -> Option<u32> {
     }
 }
 
-/// The index width the gather kernels read ids as.
+/// The index width the gather kernels read ids as. i32 ids are read as u32, so that a negative one is out of range and
+/// gives zero, as other ids out of range do.
 fn ids_bits(dtype: DType) -> Option<u32> {
     match dtype {
         DType::U8 => Some(8),
-        DType::U32 => Some(32),
+        DType::U32 | DType::I32 => Some(32),
         DType::I64 => Some(64),
         _ => None,
     }
@@ -452,7 +474,7 @@ impl Plan {
 }
 
 /// Builds a kernel's push constants as u32 words.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Push(Vec<u32>);
 
 impl Push {
@@ -672,6 +694,20 @@ impl VulkanStorage {
         p1: f32,
         out_dtype: DType,
     ) -> Result<Option<Self>> {
+        self.unary_native_into(layout, op, p0, p1, out_dtype, 0)
+    }
+
+    /// [`Self::unary_native`] into a new storage of at least `capacity` elements (its elements past the result's are
+    /// not written).
+    fn unary_native_into(
+        &self,
+        layout: &Layout,
+        op: u32,
+        p0: f32,
+        p1: f32,
+        out_dtype: DType,
+        capacity: usize,
+    ) -> Result<Option<Self>> {
         let (Some(a), Some(d)) = (kind(self.dtype), kind(out_dtype)) else {
             return Ok(None);
         };
@@ -687,7 +723,9 @@ impl VulkanStorage {
         let Some(grid) = self.device.grid((plan.n as usize).div_ceil(WG_SIZE)) else {
             return Ok(None);
         };
-        let out = self.device.alloc_storage(plan.n as usize, out_dtype)?;
+        let out = self
+            .device
+            .alloc_storage((plan.n as usize).max(capacity), out_dtype)?;
         if plan.n > 0 {
             let push = Push::default()
                 .u(plan.n)

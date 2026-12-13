@@ -140,6 +140,8 @@ pub(crate) struct Allocator {
     pub(crate) reserved: [u64; 2],
     /// The largest block the device takes (its maxBufferSize and maxStorageBufferRange).
     max_block: u64,
+    /// Blocks have buffer device addresses (the cooperative matrix kernels' decode functions use them).
+    device_address: bool,
 }
 
 fn round_up(v: u64, to: u64) -> u64 {
@@ -158,9 +160,15 @@ fn size_class(size: u64) -> u64 {
 }
 
 impl Allocator {
-    pub(crate) fn new(types: [u32; 2], host_visible: [bool; 2], max_block: u64) -> Self {
+    pub(crate) fn new(
+        types: [u32; 2],
+        host_visible: [bool; 2],
+        max_block: u64,
+        device_address: bool,
+    ) -> Self {
         Self {
             max_block,
+            device_address,
             types,
             host_visible,
             pools: [Vec::new(), Vec::new()],
@@ -178,13 +186,15 @@ impl Allocator {
         size: u64,
         dedicated: bool,
     ) -> Result<Arc<Block>, vk::Result> {
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if self.device_address {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            )
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a valid device and create info; the buffer is destroyed on every error path
         // below.
@@ -192,9 +202,14 @@ impl Allocator {
         // SAFETY: the buffer was just created on this device.
         let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
         let type_index = self.types[kind as usize];
-        let alloc = vk::MemoryAllocateInfo::default()
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(type_index);
+        if self.device_address {
+            alloc = alloc.push_next(&mut flags);
+        }
         // SAFETY: the type index was chosen from this device's memory types for a buffer of this
         // usage.
         let memory = match unsafe { dev.allocate_memory(&alloc, None) } {

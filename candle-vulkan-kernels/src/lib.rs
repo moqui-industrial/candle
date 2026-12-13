@@ -40,6 +40,10 @@ pub const NEEDS_MEMORY_MODEL: u32 = 2048;
 pub const NEEDS_BF16: u32 = 4096;
 /// The variant has cooperative matrices of bf16 (`shaderBFloat16CooperativeMatrix`).
 pub const NEEDS_BF16_COOPMAT: u32 = 8192;
+/// The variant uses NVIDIA's cooperative matrices of workgroup scope (`VK_NV_cooperative_matrix2`, with its
+/// workgroup scope, flexible dimensions, reductions, conversions, per-element operations, tensor addressing and block
+/// loads) and buffer device addresses (`bufferDeviceAddress`).
+pub const NEEDS_COOPMAT2: u32 = 16384;
 
 /// One compiled variant.
 #[derive(Debug)]

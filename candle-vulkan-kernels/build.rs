@@ -27,6 +27,7 @@ const NEEDS_COOPMAT: u32 = 1024;
 const NEEDS_MEMORY_MODEL: u32 = 2048;
 const NEEDS_BF16: u32 = 4096;
 const NEEDS_BF16_COOPMAT: u32 = 8192;
+const NEEDS_COOPMAT2: u32 = 16384;
 
 /// The typed kinds: (name, the shaders' K_ constant).
 const KINDS: &[(&str, &str)] = &[
@@ -83,6 +84,24 @@ void main() {
 }
 ",
     ),
+    (
+        "GL_NV_cooperative_matrix2",
+        "#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(binding = 0) buffer B { float16_t b[]; };
+void main() {
+    tensorLayoutNV<2> t = createTensorLayoutNV(2);
+    t = setTensorLayoutDimensionNV(t, 16, 16);
+    coopmat<float16_t, gl_ScopeWorkgroup, 16, 16, gl_MatrixUseA> m;
+    coopMatLoadTensorNV(m, b, 0, sliceTensorLayoutNV(t, 0, 16, 0, 16));
+    b[0] = m[0];
+}
+",
+    ),
 ];
 
 struct Variant {
@@ -92,6 +111,8 @@ struct Variant {
     exts: u32,
     /// The optional GLSL extensions it needs ([`OPTIONAL_EXTENSIONS`]).
     requires: Vec<&'static str>,
+    /// Compiled for Vulkan 1.3 (SPIR-V 1.6), as GL_NV_cooperative_matrix2 needs; else for Vulkan 1.2.
+    vulkan13: bool,
 }
 
 impl Variant {
@@ -102,12 +123,18 @@ impl Variant {
             defines: Vec::new(),
             exts: 0,
             requires: Vec::new(),
+            vulkan13: false,
         }
     }
 
     fn requires(mut self, ext: &'static str) -> Self {
         debug_assert!(OPTIONAL_EXTENSIONS.iter().any(|(e, _)| *e == ext));
         self.requires.push(ext);
+        self
+    }
+
+    fn vulkan13(mut self) -> Self {
+        self.vulkan13 = true;
         self
     }
 
@@ -356,6 +383,12 @@ fn variants() -> Vec<Variant> {
     ] {
         v.push(Variant::new(name.into(), source).define(define));
     }
+    // qk_norm_rope with its angles given (their cos and sin).
+    v.push(
+        Variant::new("qk_norm_rope_cs_f32".into(), "fused/norm_rope.comp")
+            .define("QK_NORM_ROPE")
+            .define("COS_SIN"),
+    );
     // A KV cache of f32, f16 or e4m3: its writes, and attention over it.
     for (cache, kind, exts) in [
         ("f32", "K_F32", 0),
@@ -379,6 +412,11 @@ fn variants() -> Vec<Variant> {
     v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));
     // Attention of a prompt's queries, flash attention's way.
     v.push(Variant::new("sdpa_flash_f32".into(), "sdpa_flash.comp"));
+    // The same on cooperative matrices of f16.
+    v.push(
+        Variant::new("sdpa_flash_cm_f32".into(), "sdpa_flash_cm.comp")
+            .requires("GL_KHR_cooperative_matrix"),
+    );
     // Quantized products, ported from ggml-vulkan (src/shaders/ggml): for each GGML type, the matrix-vector product of
     // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
     // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
@@ -407,6 +445,13 @@ fn variants() -> Vec<Variant> {
         };
         v.push(quant(format!("qmv_{t}"), mv));
         v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
+        // The same with a residual added as the result is stored (ggml's MUL_MAT_ADD).
+        v.push(quant(format!("qmv_add_{t}"), mv).define("FUSE_ADD"));
+        v.push(
+            quant(format!("qmv_sg_add_{t}"), mv)
+                .define("USE_SUBGROUP_ADD=1")
+                .define("FUSE_ADD"),
+        );
         v.push(quant(format!("qmv_id_{t}"), mv).define("MUL_MAT_ID=1"));
         v.push(
             quant(format!("qmv_id_sg_{t}"), mv)
@@ -427,6 +472,22 @@ fn variants() -> Vec<Variant> {
                 .define("MUL_MAT_ID")
                 .requires("GL_KHR_cooperative_matrix"),
         );
+        // NVIDIA's cooperative matrices of workgroup scope (ggml's mul_mm_cm2), the weight decoded as it loads, on
+        // f16 input rows, accumulated in f16 as ggml's f16acc variants are (clamped to f16's range at the end): on
+        // GeForce cards an f16 accumulator runs at twice an f32 one's rate.
+        for (name, id) in [("qmm_cm2", false), ("qmm_id_cm2", true)] {
+            let mut k = Variant::new(format!("{name}_{t}"), "ggml/mul_mm_cm2.comp")
+                .define(format!("{define}=1"))
+                .define("FLOAT_TYPE=float16_t")
+                .define("ACC_TYPE=float16_t")
+                .define("ACC_TYPE_MAX=float16_t(65504.0)")
+                .requires("GL_NV_cooperative_matrix2")
+                .vulkan13();
+            if id {
+                k = k.define("MUL_MAT_ID");
+            }
+            v.push(k);
+        }
     }
     v.extend(conv_variants());
     for k in v.iter_mut() {
@@ -522,9 +583,17 @@ fn compiles(glslc: &Path, out_dir: &Path, ext: &str, probe: &str) -> bool {
     if std::fs::write(&src, probe).is_err() {
         return false;
     }
+    // GL_NV_cooperative_matrix2 for Vulkan 1.3's SPIR-V, the only one its variants are compiled for; every other
+    // extension for the base target, Vulkan 1.2, as its variants are, so that a glslc that compiles it only for 1.3
+    // does not keep variants it cannot build.
+    let target = if ext == "GL_NV_cooperative_matrix2" {
+        "--target-env=vulkan1.3"
+    } else {
+        "--target-env=vulkan1.2"
+    };
     Command::new(glslc)
         .arg("-fshader-stage=compute")
-        .arg("--target-env=vulkan1.2")
+        .arg(target)
         .arg(&src)
         .arg("-o")
         .arg(out_dir.join(format!("probe_{ext}.spv")))
@@ -536,10 +605,14 @@ fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<
     let out = out_dir.join(format!("{}.spv", k.name));
     let mut cmd = Command::new(glslc);
     cmd.arg("-fshader-stage=compute")
-        .arg("--target-env=vulkan1.2")
-        .arg("-O")
+        .arg(if k.vulkan13 {
+            "--target-env=vulkan1.3"
+        } else {
+            "--target-env=vulkan1.2"
+        })
         .arg("-I")
         .arg(src_dir);
+    cmd.arg("-O");
     for d in &k.defines {
         cmd.arg(format!("-D{d}"));
     }
@@ -701,6 +774,10 @@ fn needs_of(caps: &[u32]) -> Result<u32, String> {
             5118 => NEEDS_BF16_COOPMAT,      // BFloat16CooperativeMatrixKHR
             5345 => NEEDS_MEMORY_MODEL,      // VulkanMemoryModel
             6022 => NEEDS_COOPMAT,           // CooperativeMatrixKHR
+            // PhysicalStorageBufferAddresses (the decode functions' block pointers), and the capabilities of
+            // VK_NV_cooperative_matrix2: its reductions, conversions, per-element operations, tensor addressing and
+            // block loads, and SPV_NV_tensor_addressing's.
+            5347 | 5430..=5434 | 5439 => NEEDS_COOPMAT2,
             other => return Err(format!("the SPIR-V capability {other} has no device check")),
         };
     }

@@ -538,7 +538,7 @@ fn seeded_random_numbers_repeat() -> Result<()> {
     Ok(())
 }
 
-/// index_select and gather with each kind of id (u8, u32, i64), on 8-, 16-, 32- and 64-bit values.
+/// index_select and gather with each kind of id (u8, u32, i32, i64), on 8-, 16-, 32- and 64-bit values.
 #[test]
 fn ids_of_every_kind() -> Result<()> {
     let device = dev()?;
@@ -555,30 +555,29 @@ fn ids_of_every_kind() -> Result<()> {
     for vdtype in [DType::U8, DType::F16, DType::F32, DType::I64] {
         let c = src.to_dtype(vdtype)?;
         let g = c.to_device(&device)?;
-        for idtype in [DType::U8, DType::U32, DType::I64] {
-            let sc = sel.to_dtype(idtype)?;
-            let sg = sc.to_device(&device)?;
+        for idtype in [DType::U8, DType::U32, DType::I32, DType::I64] {
+            // The CPU's reference with u32 ids where it takes no i32 ones.
+            let cpu_ids = if idtype == DType::I32 {
+                DType::U32
+            } else {
+                idtype
+            };
+            let sc = sel.to_dtype(cpu_ids)?;
+            let sg = sel.to_dtype(idtype)?.to_device(&device)?;
             agree(&c.index_select(&sc, 0)?, &g.index_select(&sg, 0)?, 0.)?;
-            let s1 = sc.narrow(0, 0, 4)?.to_dtype(idtype)?;
+            let s1 = sc.narrow(0, 0, 4)?;
             // The CPU needs a contiguous source; the device copies a strided one first.
             agree(
                 &c.t()?.contiguous()?.index_select(&s1, 1)?,
-                &g.t()?.index_select(&s1.to_device(&device)?, 1)?,
+                &g.t()?.index_select(&sg.narrow(0, 0, 4)?, 1)?,
                 0.,
             )?;
-            let gc = gat.to_dtype(idtype)?;
+            let gc = gat.to_dtype(cpu_ids)?;
+            let gg = gat.to_dtype(idtype)?.to_device(&device)?;
             // The same values through a transposed (strided) source on the device.
             let g_strided = g.t()?.contiguous()?.t()?;
-            agree(
-                &c.gather(&gc, 1)?,
-                &g_strided.gather(&gc.to_device(&device)?, 1)?,
-                0.,
-            )?;
-            agree(
-                &c.gather(&gc, 1)?,
-                &g.gather(&gc.to_device(&device)?, 1)?,
-                0.,
-            )?;
+            agree(&c.gather(&gc, 1)?, &g_strided.gather(&gg, 1)?, 0.)?;
+            agree(&c.gather(&gc, 1)?, &g.gather(&gg, 1)?, 0.)?;
         }
     }
     // Every case ran its kernel, none on the CPU.
@@ -610,6 +609,12 @@ fn out_of_range_ids_give_zero() -> Result<()> {
         .gather(&ids.to_device(&device)?, 1)?
         .to_vec2::<f32>()?;
     assert_eq!(out, [[1., 0., 3.]]);
+    // A negative i32 id is read as a u32, so out of range too.
+    let ids = Tensor::new(&[2i32, -1], &Device::Cpu)?;
+    let out = g
+        .index_select(&ids.to_device(&device)?, 0)?
+        .to_vec2::<f32>()?;
+    assert_eq!(out, [[7., 8., 9.], [0., 0., 0.]]);
     let ids = Tensor::new(&[255u8, 1], &Device::Cpu)?;
     agree(
         &c.index_select(&ids, 0)?,

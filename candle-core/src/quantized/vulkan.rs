@@ -206,7 +206,8 @@ impl QVulkanStorage {
         }
     }
 
-    /// The rows `ids` names (u32 on this device, contiguous) of the `(rows, hidden)` tensor, dequantized to f32.
+    /// The rows `ids` names (u32 on this device, contiguous; i32 ids read as u32, a negative one out of range) of the
+    /// `(rows, hidden)` tensor, dequantized to f32.
     pub fn embedding(
         &self,
         ids: &VulkanStorage,
@@ -222,7 +223,7 @@ impl QVulkanStorage {
                 picked.to_dtype(&Layout::contiguous((count, hidden)), DType::F32)
             }
             Data::Device(s) => {
-                if ids_l.is_contiguous() && ids.dtype() == DType::U32 {
+                if ids_l.is_contiguous() && matches!(ids.dtype(), DType::U32 | DType::I32) {
                     if let Some(out) = s.qrows(
                         self.dtype,
                         (rows, hidden),
@@ -247,12 +248,36 @@ impl QVulkanStorage {
     ) -> Result<VulkanStorage> {
         note_fallback("qembedding");
         let ids = ids.to_cpu_storage()?;
-        let ids = match ids_l.contiguous_offsets() {
-            Some((a, b)) => ids.as_slice::<u32>()?[a..b].to_vec(),
-            None => crate::bail!("qembedding: ids are not contiguous"),
+        let ids = match (ids_l.contiguous_offsets(), &ids) {
+            // i32 ids read as u32, as on the device
+            (Some((a, b)), crate::CpuStorage::I32(v)) => {
+                v[a..b].iter().map(|&i| i as u32).collect()
+            }
+            (Some((a, b)), _) => ids.as_slice::<u32>()?[a..b].to_vec(),
+            (None, _) => crate::bail!("qembedding: ids are not contiguous"),
         };
         let cpu = self.host()?.embedding(&ids, rows, hidden)?;
         self.device.storage_from_cpu_storage_owned(cpu)
+    }
+
+    /// [`Self::fwd`] with `r` (f32, contiguous, the result's shape) added as the result is stored, for a few rows of
+    /// x (a decode step) of a type with kernels: None where it does not apply.
+    pub fn fwd_add(
+        &self,
+        self_shape: &Shape,
+        x: &VulkanStorage,
+        x_l: &Layout,
+        r: &VulkanStorage,
+        r_l: &Layout,
+    ) -> Result<Option<VulkanStorage>> {
+        let (n, k) = self_shape.dims2()?;
+        let Data::Device(s) = &self.data else {
+            return Ok(None);
+        };
+        if x_l.dims().last() != Some(&k) || x.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        s.qmatmul_add(self.dtype, (n, k), x, x_l, r, r_l)
     }
 
     /// `x @ self.T` for the `(n, k)` tensor: the result in x's dtype and shape, its last dim `n`. None where it has no

@@ -274,6 +274,30 @@ fn attention_of(
     close(&q, &q_want, "qk_norm_rope q")?;
     close(&kr, &k_want, "qk_norm_rope k")?;
 
+    // The same with the angles given (their cos and sin, from the CPU), the queries with their gates and without (on
+    // the CPU and Vulkan, which have it).
+    if device.is_cpu() || device.is_vulkan() {
+        use candle_nn::fused::qk_norm_rope_cos_sin;
+        let cpu = &Device::Cpu;
+        let pos = Tensor::arange(pos0 as u32, (pos0 + t) as u32, cpu)?.to_dtype(DType::F32)?;
+        let angle = pos
+            .unsqueeze(1)?
+            .broadcast_mul(&inv.to_device(cpu)?.unsqueeze(0)?)?;
+        let (c, s) = (
+            angle.cos()?.to_device(device)?,
+            angle.sin()?.to_device(device)?,
+        );
+        let (q2, k2) = qk_norm_rope_cos_sin(&qg, &k, &qn, &kn, &c, &s, h, hk, eps)?;
+        close(&q2, &q_want, "qk_norm_rope_cos_sin q")?;
+        close(&k2, &k_want, "qk_norm_rope_cos_sin k")?;
+        let plain = qg
+            .reshape((t, h, 2 * d))?
+            .narrow(2, 0, d)?
+            .reshape((t, h * d))?;
+        let (q3, _) = qk_norm_rope_cos_sin(&plain, &k, &qn, &kn, &c, &s, h, hk, eps)?;
+        close(&q3, &q_want, "qk_norm_rope_cos_sin q without gates")?;
+    }
+
     // A cache with pos0 earlier positions, then this step's rows written in.
     // Positions past the prompt hold garbage the attention must not read: NaN.
     let cache =

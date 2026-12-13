@@ -160,7 +160,7 @@ impl VulkanStorage {
             return Ok(Some(out));
         }
         let done = if m <= MAT_VEC_MAX_ROWS {
-            self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out)?
+            self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out, None)?
         } else {
             self.qmat_mat(t, (m, n, k), &xf, x_off, &out)?
         };
@@ -174,7 +174,57 @@ impl VulkanStorage {
         Ok(Some(out.to_dtype(&Layout::contiguous((m, n)), x.dtype)?))
     }
 
-    /// ggml's mul_mat_vec: `m` rows of x (at most [`MAT_VEC_MAX_ROWS`]) against every row of the weight.
+    /// `x @ w.T + r` for the quantized `w` (`self`: blocks of `dtype`, `n` rows of `k`), `x` (at most
+    /// [`MAT_VEC_MAX_ROWS`] rows of `k`, any layout) and `r` (f32, contiguous, x's rows of `n`) in one dispatch: the
+    /// residual added as the product is stored (ggml's MUL_MAT_ADD), f32. None where it has no kernel for the case.
+    pub(crate) fn qmatmul_add(
+        &self,
+        dtype: GgmlDType,
+        (n, k): (usize, usize),
+        x: &Self,
+        x_l: &Layout,
+        r: &Self,
+        r_l: &Layout,
+    ) -> Result<Option<Self>> {
+        let Some(t) = type_name(dtype) else {
+            return Ok(None);
+        };
+        if k == 0 || !k.is_multiple_of(dtype.block_size()) || n == 0 {
+            return Ok(None);
+        }
+        let m = x_l.shape().elem_count() / k;
+        let Some(r_off) = r_l.contiguous_offsets().map(|(o, _)| o) else {
+            return Ok(None);
+        };
+        if m == 0
+            || m > MAT_VEC_MAX_ROWS
+            || r.dtype != DType::F32
+            || r_l.shape().elem_count() != m * n
+            || ![
+                m * n,
+                m * k,
+                n * k,
+                x_l.start_offset() + m * k,
+                r_off + m * n,
+            ]
+            .iter()
+            .all(|v| u32::try_from(*v).is_ok())
+        {
+            return Ok(None);
+        }
+        let Some((xf, x_off)) = x.as_f32_rows(x_l)? else {
+            return Ok(None);
+        };
+        let out = self.device.alloc_storage(m * n, DType::F32)?;
+        if !self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out, Some((r, r_off)))? {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// ggml's mul_mat_vec: `m` rows of x (at most [`MAT_VEC_MAX_ROWS`]) against every row of the weight, with the
+    /// residual `add` (its storage and offset, laid out as the result) added where given.
+    #[allow(clippy::too_many_arguments)]
     fn qmat_vec(
         &self,
         dtype: GgmlDType,
@@ -183,18 +233,20 @@ impl VulkanStorage {
         x: &Self,
         x_off: usize,
         out: &Self,
+        add: Option<(&Self, usize)>,
     ) -> Result<bool> {
         let inner = self.inner();
         let caps = &inner.caps;
         let block = mat_vec_block(inner.info.vendor_id, caps.subgroup_size, dtype, n, k);
-        let kernel = match inner.kernel(&format!("qmv_sg_{t}")) {
+        let fused = if add.is_some() { "_add" } else { "" };
+        let kernel = match inner.kernel(&format!("qmv_sg{fused}_{t}")) {
             Some(kn)
                 if block.is_multiple_of(caps.subgroup_size)
                     && block <= caps.max_subgroup_workgroup =>
             {
                 kn
             }
-            _ => match inner.kernel(&format!("qmv_{t}")) {
+            _ => match inner.kernel(&format!("qmv{fused}_{t}")) {
                 Some(kn) => kn,
                 None => return Ok(false),
             },
@@ -215,13 +267,22 @@ impl VulkanStorage {
             .u(1) // ne12
             .u(1) // broadcast2
             .u(1); // broadcast3
-        inner.dispatch_with(
-            kernel,
-            &[block, rows, m as u32],
-            &[&self.buffer, &x.buffer, &out.buffer],
-            &push.0,
-            [gx, 1, gz],
-        )?;
+        match add {
+            Some((r, r_off)) => inner.dispatch_with(
+                kernel,
+                &[block, rows, m as u32],
+                &[&self.buffer, &x.buffer, &r.buffer, &out.buffer],
+                &push.u(r_off as u32).0,
+                [gx, 1, gz],
+            )?,
+            None => inner.dispatch_with(
+                kernel,
+                &[block, rows, m as u32],
+                &[&self.buffer, &x.buffer, &out.buffer],
+                &push.0,
+                [gx, 1, gz],
+            )?,
+        }
         Ok(true)
     }
 
@@ -234,6 +295,9 @@ impl VulkanStorage {
         x_off: usize,
         out: &Self,
     ) -> Result<bool> {
+        if self.qmat_mat_cm2(t, (m, n, k), x, x_off, out)? {
+            return Ok(true);
+        }
         let inner = self.inner();
         let caps = &inner.caps;
         let usable = |tile: &Tile, coopmat: bool| {
@@ -300,6 +364,70 @@ impl VulkanStorage {
             kernel,
             &specs,
             &[&self.buffer, &x.buffer, &out.buffer],
+            &push.0,
+            [gx as u32, gy as u32, 1],
+        )?;
+        Ok(true)
+    }
+
+    /// [`Self::qmat_mat`] on NVIDIA's workgroup-scope cooperative matrices (ggml's mul_mm_cm2), x cast to f16 first,
+    /// for the K-quants with K under [`CM2_MAX_K`]: false otherwise, or where the device or the build has no such
+    /// kernel. On the RTX 5070 Ti, with a 512-token prompt of Qwen3-4B's shapes, this kernel's f16 accumulator beat the
+    /// KHR kernel's f32 one by 10% to 25% there (Q4_K 4096 by 2560 in 107-119 us against 131-148, 9728 by 2560 in
+    /// 275-319 against 308-348, Q6_K 1024 by 2560 in 45-59 against 62-66); it ran level or slower at a K of 4096 and
+    /// more (2560 by 9728 in 363 against 317), and on the 32-value types (Q8_0 2560 by 2560 in 94 against 81).
+    fn qmat_mat_cm2(
+        &self,
+        t: &str,
+        (m, n, k): (usize, usize, usize),
+        x: &Self,
+        x_off: usize,
+        out: &Self,
+    ) -> Result<bool> {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        if !cm2_on(caps) || k >= CM2_MAX_K || !t.ends_with("_k") {
+            return Ok(false);
+        }
+        let Some(kernel) = inner.kernel(&format!("qmm_cm2_{t}")) else {
+            return Ok(false);
+        };
+        let tile = cm2_tile(n, m, caps.shader_cores);
+        let gx = n.div_ceil(tile.bm as usize);
+        let gy = m.div_ceil(tile.bn as usize);
+        // x as f16 rows, as many as whole tiles of BN, so that every tile takes the kernel's fast path: the rows past
+        // m are not written, and reach only columns of the result that are not stored.
+        let padded = gy * tile.bn as usize;
+        if gx > caps.max_groups_x as usize
+            || gy > MAX_GROUPS_Y
+            || u32::try_from(padded * k).is_err()
+            || !cm2_fits(caps, &tile, t, false)
+        {
+            return Ok(false);
+        }
+        let Some(x16) = x.unary_native_into(
+            &Layout::contiguous_with_offset((m, k), x_off),
+            0,
+            0.0,
+            0.0,
+            DType::F16,
+            padded * k,
+        )?
+        else {
+            return Ok(false);
+        };
+        let push = Push::default()
+            .u(n as u32) // M: the weight's rows
+            .u(m as u32) // N: x's rows
+            .u(k as u32)
+            .u(0) // b_off
+            .u(k as u32) // stride_b
+            .u(n as u32) // stride_d
+            .u(padded as u32);
+        inner.dispatch_with(
+            kernel,
+            &tile.specs(),
+            &[&self.buffer, &x16.buffer, &out.buffer],
             &push.0,
             [gx as u32, gy as u32, 1],
         )?;
@@ -401,6 +529,9 @@ impl VulkanStorage {
         }
         let inner = self.inner();
         let caps = &inner.caps;
+        if let Some(out) = self.qmoe_mm_cm2(t, (n, k), x, x_l, groups, per_choice)? {
+            return Ok(Some(out));
+        }
         let usable = |tile: &Tile, coopmat: bool| {
             tile.is_valid(coopmat)
                 && tile.shared_bytes(coopmat) <= caps.max_shared
@@ -482,6 +613,75 @@ impl VulkanStorage {
             &[
                 &self.buffer,
                 &xf.buffer,
+                &out.buffer,
+                &groups.tiles.buffer,
+                &rows.buffer,
+            ],
+            &push.0,
+            [gx as u32, ntiles as u32, 1],
+        )?;
+        Ok(Some(out))
+    }
+
+    /// [`Self::qmoe_mm`] on NVIDIA's workgroup-scope cooperative matrices (ggml's mul_mm_cm2's id form), x cast to f16
+    /// first: None where the device or the build has no such kernel. The checks of `qmoe_mm` are made.
+    fn qmoe_mm_cm2(
+        &self,
+        t: &str,
+        (n, k): (usize, usize),
+        x: &Self,
+        x_l: &Layout,
+        groups: &MoeTiles,
+        per_choice: bool,
+    ) -> Result<Option<Self>> {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        if !cm2_on(caps) || caps.max_bindings < 5 {
+            return Ok(None);
+        }
+        let Some(kernel) = inner.kernel(&format!("qmm_id_cm2_{t}")) else {
+            return Ok(None);
+        };
+        let tile = Cm2Tile {
+            bm: 128,
+            bn: MOE_TILE_COLS as u32,
+            bk: 32,
+            smaller: false,
+        };
+        let pairs = groups.tokens * groups.topk;
+        let ntiles = groups.ntiles;
+        let gx = n.div_ceil(tile.bm as usize);
+        if gx > caps.max_groups_x as usize
+            || ntiles > MAX_GROUPS_Y
+            || !cm2_fits(caps, &tile, t, true)
+        {
+            return Ok(None);
+        }
+        let out = self.device.alloc_storage(pairs * n, DType::F32)?;
+        if ntiles == 0 || n == 0 {
+            return Ok(Some(out));
+        }
+        use crate::backend::BackendStorage;
+        let x16 = x.to_dtype(x_l, DType::F16)?;
+        let rows = if per_choice {
+            &groups.rows_choice
+        } else {
+            &groups.rows_token
+        };
+        let push = Push::default()
+            .u(n as u32) // M: an expert's rows
+            .u(pairs as u32) // N
+            .u(k as u32)
+            .u(0) // b_off
+            .u(k as u32) // stride_b
+            .u(n as u32) // stride_d
+            .u(0); // padded_n: B's rows come by the tiles' map
+        inner.dispatch_with(
+            kernel,
+            &tile.specs(),
+            &[
+                &self.buffer,
+                &x16.buffer,
                 &out.buffer,
                 &groups.tiles.buffer,
                 &rows.buffer,
@@ -598,6 +798,81 @@ impl VulkanStorage {
 /// an id names no expert.
 /// The columns of a tile of the experts' grouped product: the pairs of one expert it takes at most.
 const MOE_TILE_COLS: usize = 32;
+
+/// A tile of mul_mm_cm2.comp: its specialization constants but the workgroup's size, 256.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cm2Tile {
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    /// Narrower matrices for a last tile along N of a half or a quarter of BN.
+    smaller: bool,
+}
+
+impl Cm2Tile {
+    fn specs(&self) -> [u32; 5] {
+        [256, self.bm, self.bn, self.bk, self.smaller as u32]
+    }
+}
+
+/// Whether the quantized prompt products take the workgroup-scope kernels, which accumulate in f16: only where
+/// `CANDLE_VULKAN_COOPMAT2=1` turned them on when the device opened (`Caps::coopmat2`).
+fn cm2_on(caps: &super::device::Caps) -> bool {
+    caps.coopmat2
+}
+
+/// Whether mul_mm_cm2's shared memory for `tile` and type `t` (Q4_K's and Q5_K's scales a tile, the id form's rows,
+/// IQ4's table) fits beside what the workgroup-scope matrices keep of it.
+fn cm2_fits(caps: &super::device::Caps, tile: &Cm2Tile, t: &str, id: bool) -> bool {
+    let scales = if matches!(t, "q4_k" | "q5_k") {
+        8 * 8 * (tile.bm as usize + 2)
+    } else {
+        0
+    };
+    let rows = if id { 8 * tile.bn as usize } else { 0 };
+    let table = 64;
+    scales + rows + table + caps.coopmat2_reserved_shared as usize <= caps.max_shared as usize
+}
+
+/// The K from which a dense quantized product takes the KHR kernel rather than the workgroup-scope one
+/// ([`VulkanStorage::qmat_mat_cm2`]).
+const CM2_MAX_K: usize = 4096;
+
+/// ggml's tile for a workgroup-scope product of a weight of `m` rows and `n` rows of input on a device of `cores`
+/// streaming multiprocessors (0 where not known): its small (32 by 64, K 128), medium (128 by 128) or large (128 by
+/// 256, K 64) tile, the large where the medium's would be more than the device runs at once, by ggml's cm2 selector.
+fn cm2_tile(m: usize, n: usize, cores: u32) -> Cm2Tile {
+    let small = Cm2Tile {
+        bm: 32,
+        bn: 64,
+        bk: 128,
+        smaller: false,
+    };
+    let medium = Cm2Tile {
+        bm: 128,
+        bn: 128,
+        bk: 64,
+        smaller: true,
+    };
+    let large = Cm2Tile {
+        bm: 128,
+        bn: 256,
+        bk: 64,
+        smaller: true,
+    };
+    let cores = if cores == 0 { 64 } else { cores as usize };
+    let tiles = |t: &Cm2Tile| m.div_ceil(t.bm as usize) * n.div_ceil(t.bn as usize);
+    let (tiles_l, tiles_m) = (tiles(&large), tiles(&medium));
+    let prefer_large =
+        tiles_m > cores || tiles_l > cores || (tiles_l <= cores / 3 && tiles_m > cores / 2);
+    if n > medium.bn as usize && prefer_large {
+        large
+    } else if m > small.bm as usize && n > small.bn as usize {
+        medium
+    } else {
+        small
+    }
+}
 
 /// A routing's (token, choice) pairs grouped by the expert they chose, on the device, for the grouped products of a
 /// layer's experts (`QTensor::moe_mmq_forward_grouped`): made once from the routing read to the host, and used for each

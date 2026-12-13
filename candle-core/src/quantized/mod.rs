@@ -910,11 +910,14 @@ impl QTensor {
         let mut out_shape = ids.dims().to_vec();
         out_shape.push(hidden);
         let device = self.device();
-        let ids = ids
-            .to_device(&device)?
-            .to_dtype(DType::U32)?
-            .flatten_all()?
-            .contiguous()?;
+        let ids = ids.to_device(&device)?;
+        // Vulkan's lookups take i32 ids as they are (read as u32), which it has no cast of.
+        let ids = if device.is_vulkan() && ids.dtype() == DType::I32 {
+            ids
+        } else {
+            ids.to_dtype(DType::U32)?
+        };
+        let ids = ids.flatten_all()?.contiguous()?;
         let storage = match &self.storage {
             QStorage::Cpu(storage) => {
                 let ids = ids.to_vec1::<u32>()?;
@@ -1937,6 +1940,72 @@ impl crate::CustomOp1 for QTensor {
         let cpu = storage.to_cpu_storage()?;
         let (out, shape) = self.cpu_fwd(&cpu, layout)?;
         Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
+    }
+}
+
+impl QMatMul {
+    /// `forward(xs) + residual`, `residual` of the result's shape: on Vulkan, for a few rows of f32 input (a decode
+    /// step), in one dispatch, the residual added as the product is stored; otherwise the product, then the sum.
+    pub fn forward_add(&self, xs: &Tensor, residual: &Tensor) -> Result<Tensor> {
+        if let Self::QTensor(t) = self {
+            if xs.device().is_vulkan()
+                && xs.dtype() == DType::F32
+                && residual.dtype() == DType::F32
+                && xs.rank() >= 2
+            {
+                let mut dims = xs.dims().to_vec();
+                dims.pop();
+                dims.push(t.shape().dims2()?.0);
+                if residual.dims() == dims.as_slice() {
+                    let op = QMatMulAdd(t.clone());
+                    return xs.apply_op2_no_bwd(&residual.contiguous()?, &op);
+                }
+            }
+        }
+        crate::Module::forward(self, xs)? + residual
+    }
+}
+
+/// [`QMatMul::forward_add`]'s op: the quantized product of its first operand, plus its second.
+struct QMatMulAdd(std::sync::Arc<QTensor>);
+
+impl crate::CustomOp2 for QMatMulAdd {
+    fn name(&self) -> &'static str {
+        "qmatmul-add"
+    }
+
+    fn cpu_fwd(
+        &self,
+        x: &crate::CpuStorage,
+        x_l: &crate::Layout,
+        r: &crate::CpuStorage,
+        r_l: &crate::Layout,
+    ) -> Result<(crate::CpuStorage, Shape)> {
+        use crate::backend::BackendStorage;
+        let (y, shape) = crate::CustomOp1::cpu_fwd(self.0.as_ref(), x, x_l)?;
+        let sum = y.binary_impl::<crate::op::Add>(r, &crate::Layout::contiguous(&shape), r_l)?;
+        Ok((sum, shape))
+    }
+
+    fn vulkan_fwd(
+        &self,
+        x: &crate::VulkanStorage,
+        x_l: &crate::Layout,
+        r: &crate::VulkanStorage,
+        r_l: &crate::Layout,
+    ) -> Result<(crate::VulkanStorage, Shape)> {
+        use crate::backend::BackendStorage;
+        let mut shape = x_l.dims().to_vec();
+        shape.pop();
+        shape.push(self.0.shape().dims2()?.0);
+        if let QStorage::Vulkan(q) = &self.0.storage {
+            if let Some(out) = q.fwd_add(&self.0.shape, x, x_l, r, r_l)? {
+                return Ok((out, Shape::from(shape)));
+            }
+        }
+        let (y, shape) = crate::CustomOp1::vulkan_fwd(self.0.as_ref(), x, x_l)?;
+        let sum = y.binary_impl::<crate::op::Add>(r, &crate::Layout::contiguous(&shape), r_l)?;
+        Ok((sum, shape))
     }
 }
 

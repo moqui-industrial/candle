@@ -20,6 +20,27 @@ fn pseudo_random(shape: &[usize], seed: u64, scale: f32) -> Result<Tensor> {
     Tensor::from_vec(v, shape, &Device::Cpu)
 }
 
+/// `got` against `want_f32` within `tol` of the larger of 1 and `want`'s magnitude, element by element.
+fn agree_within(want_f32: &Tensor, got: &Tensor, tol: f64, what: &str) -> Result<()> {
+    let want = want_f32
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    let got = got
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    assert_eq!(want.len(), got.len(), "{what}");
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!(
+            (w - g).abs() <= tol * w.abs().max(1.0),
+            "{what}: element {i}: want {w}, vulkan {g}"
+        );
+    }
+    Ok(())
+}
+
 /// The device's result against the CPU's in f32 on the same (rounded) inputs, rounded once to the
 /// dtype; the device computes in f32 and rounds once.
 fn agree(want_f32: &Tensor, got: &Tensor, what: &str) -> Result<()> {
@@ -359,6 +380,10 @@ fn sdpa_of_a_decode_step_agrees() -> Result<()> {
 fn sdpa_of_a_prompt_agrees() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
+    let cooperative = match &device {
+        Device::Vulkan(d) => d.cooperative_matrices(),
+        _ => false,
+    };
     // (batch, query heads, key/value heads, queries, key width, value width, earlier positions, causal)
     for (b, hq, hkv, sq, d, dv, pos0, causal) in [
         (1, 32, 8, 70, 128, 128, 0, true),
@@ -367,6 +392,12 @@ fn sdpa_of_a_prompt_agrees() -> Result<()> {
         (1, 16, 2, 33, 256, 256, 9, true),
         (1, 8, 8, 17, 64, 128, 0, false),
         (1, 6, 3, 1, 128, 128, 30, true),
+        // eight query heads to a key head, and five to seven (no divisor of 32: the cooperative kernel's alone), heads
+        // of 80 and 96
+        (1, 32, 4, 37, 128, 128, 0, true),
+        (1, 10, 2, 21, 80, 80, 3, true),
+        (1, 6, 1, 18, 96, 96, 0, true),
+        (1, 7, 1, 33, 64, 64, 5, true),
     ] {
         let skv = pos0 + sq;
         let cap = skv + 7;
@@ -401,9 +432,14 @@ fn sdpa_of_a_prompt_agrees() -> Result<()> {
         let what =
             format!("sdpa_prefill b {b} hq {hq} hkv {hkv} sq {sq} d {d} dv {dv} after {pos0}");
         match got {
-            Some(got) => agree(&want, &got, &what)?,
-            // Heads of 256 only where the device's shared memory holds tiles of 32 rows (64 KiB: RADV, lavapipe).
-            None => assert!(d > 128, "{what}: not covered"),
+            // Within f16's rounding: on cooperative matrices q, k and v are rounded to f16 (as ggml's are).
+            Some(got) => agree_within(&want, &got, 3e-3, &what)?,
+            // Heads of 256 only where the device's shared memory holds tiles of 32 rows (64 KiB: RADV, lavapipe); five
+            // to seven query heads to a key head only on cooperative matrices.
+            None => assert!(
+                d > 128 || (32 % (hq / hkv) != 0 && !cooperative),
+                "{what}: not covered"
+            ),
         }
     }
     // Not covered: three query heads to a key head (no divisor of 32), and f16.
@@ -455,16 +491,20 @@ fn sdpa_prefill_time() -> Result<()> {
             &(|| plain().map(|_| ())) as &dyn Fn() -> Result<()>,
         ),
     ] {
-        run()?;
-        device.synchronize()?;
+        // Half a second of it first, so that the GPU's clocks are up.
+        let warm = std::time::Instant::now();
+        while warm.elapsed().as_millis() < 500 {
+            run()?;
+            device.synchronize()?;
+        }
         let started = std::time::Instant::now();
-        for _ in 0..20 {
+        for _ in 0..50 {
             run()?;
         }
         device.synchronize()?;
         println!(
-            "{name}: {sq} queries after {pos0}: {:.2} ms",
-            started.elapsed().as_secs_f64() * 1e3 / 20.0
+            "{name}: {sq} queries after {pos0}: {:.3} ms",
+            started.elapsed().as_secs_f64() * 1e3 / 50.0
         );
     }
     Ok(())
