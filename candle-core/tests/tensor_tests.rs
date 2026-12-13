@@ -2251,6 +2251,16 @@ fn transfers_cuda_to_device() -> Result<()> {
     Ok(())
 }
 
+/// Whether a CUDA device has the e4m3 casts, which cast.cu builds for compute capability 8.0 and later only.
+#[cfg(feature = "cuda")]
+fn cuda_has_fp8_casts(device: &Device) -> bool {
+    device
+        .as_cuda_device()
+        .ok()
+        .and_then(|d| d.cuda_stream().context().compute_capability().ok())
+        .is_some_and(|(major, _)| major >= 8)
+}
+
 /// Floats cast to an integer on CUDA as on the CPU (Rust's `as`): NaN to 0, out of range clamped, truncated toward
 /// zero. A float to i16 or u8 kept the low bits of an i32 conversion (40000.0 as i16 was -25536, 300.0 as u8 was 44).
 #[cfg(feature = "cuda")]
@@ -2294,7 +2304,9 @@ fn cuda_float_to_integer_casts_saturate_as_the_cpu() -> Result<()> {
         (DType::F8E4M3, &[DType::I16, DType::U8, DType::I32]),
     ];
     for (from, tos) in pairs {
-        if from == DType::BF16 && !device.supports_bf16() {
+        if (from == DType::BF16 && !device.supports_bf16())
+            || (from == DType::F8E4M3 && !cuda_has_fp8_casts(&device))
+        {
             continue;
         }
         // the same source values on both devices, rounded to `from` on the CPU
@@ -2748,8 +2760,12 @@ fn zero_sized_preserves_validation_errors(device: &Device) -> Result<()> {
         assert_eq!(empty_i16.to_dtype(DType::F32)?.dims(), &[2, 0]);
         assert_eq!(a.to_dtype(DType::I16)?.dtype(), DType::I16);
         assert_eq!(a.to_dtype(DType::I32)?.dtype(), DType::I32);
-        let empty_f8 = Tensor::zeros((2, 0), DType::F8E4M3, device)?;
-        assert_eq!(empty_f8.to_dtype(DType::I32)?.dims(), &[2, 0]);
+        // the e4m3 casts are built for compute capability 8.0 and later only (cast.cu)
+        #[cfg(feature = "cuda")]
+        if cuda_has_fp8_casts(device) {
+            let empty_f8 = Tensor::zeros((2, 0), DType::F8E4M3, device)?;
+            assert_eq!(empty_f8.to_dtype(DType::I32)?.dims(), &[2, 0]);
+        }
         let empty_i64_4d = Tensor::zeros((0, 3, 4, 4), DType::I64, device)?;
         assert!(empty_i64_4d.avg_pool2d(2).is_err());
         assert!(empty_i64_4d.upsample_nearest2d(8, 8).is_err());
