@@ -86,20 +86,42 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// The bytes of the tensor's data, its element count and byte size checked: the dims come from the file.
+    fn size_in_bytes(&self) -> Result<usize> {
+        let tensor_elems = self.shape.elem_count_checked()?;
+        let block_size = self.ggml_dtype.block_size();
+        if !tensor_elems.is_multiple_of(block_size) {
+            crate::bail!(
+                "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+            )
+        }
+        (tensor_elems / block_size)
+            .checked_mul(self.ggml_dtype.type_size())
+            .ok_or_else(|| crate::Error::TensorSizeOverflow {
+                shape: self.shape.clone(),
+                dtype: format!("{:?}", self.ggml_dtype),
+            })
+    }
+
     pub fn read<R: std::io::Seek + std::io::Read>(
         &self,
         reader: &mut R,
         tensor_data_offset: u64,
         device: &Device,
     ) -> Result<QTensor> {
-        let tensor_elems = self.shape.elem_count();
+        let tensor_elems = self.shape.elem_count_checked()?;
         let block_size = self.ggml_dtype.block_size();
         if !tensor_elems.is_multiple_of(block_size) {
             crate::bail!(
             "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
         )
         }
-        let size_in_bytes = tensor_elems / block_size * self.ggml_dtype.type_size();
+        let size_in_bytes = (tensor_elems / block_size)
+            .checked_mul(self.ggml_dtype.type_size())
+            .ok_or_else(|| crate::Error::TensorSizeOverflow {
+                shape: self.shape.clone(),
+                dtype: format!("{:?}", self.ggml_dtype),
+            })?;
         let tensor_start = tensor_data_offset.saturating_add(self.offset);
         let file_size = reader.seek(std::io::SeekFrom::End(0))?;
         let remaining = file_size.saturating_sub(tensor_start);
@@ -563,6 +585,9 @@ impl Content {
             let value_type = reader.read_u32::<LittleEndian>()?;
             let value_type = ValueType::from_u32(value_type)?;
             let value = Value::read(reader, value_type, &magic, 0, file_size)?;
+            if metadata.contains_key(&key) {
+                crate::bail!("gguf: duplicate metadata key '{key}'")
+            }
             metadata.insert(key, value);
         }
         let mut tensor_infos = HashMap::new();
@@ -577,14 +602,25 @@ impl Content {
 
             let mut dimensions: Vec<usize> = match magic {
                 VersionedMagic::GgufV1 => {
-                    let mut dimensions = vec![0; n_dimensions as usize];
+                    let mut dimensions = vec![0u32; n_dimensions as usize];
                     reader.read_u32_into::<LittleEndian>(&mut dimensions)?;
+                    // u32 always fits in usize (usize is >= 32 bits).
                     dimensions.into_iter().map(|c| c as usize).collect()
                 }
                 VersionedMagic::GgufV2 | VersionedMagic::GgufV3 => {
-                    let mut dimensions = vec![0; n_dimensions as usize];
+                    let mut dimensions = vec![0u64; n_dimensions as usize];
                     reader.read_u64_into::<LittleEndian>(&mut dimensions)?;
-                    dimensions.into_iter().map(|c| c as usize).collect()
+                    dimensions
+                        .into_iter()
+                        .map(|c| {
+                            usize::try_from(c).map_err(|_| {
+                                crate::Error::Msg(format!(
+                                    "gguf: tensor '{tensor_name}' dimension {c} \
+                                     exceeds the address space"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
                 }
             };
 
@@ -592,6 +628,9 @@ impl Content {
             let ggml_dtype = reader.read_u32::<LittleEndian>()?;
             let ggml_dtype = GgmlDType::from_u32(ggml_dtype)?;
             let offset = reader.read_u64::<LittleEndian>()?;
+            if tensor_infos.contains_key(&tensor_name) {
+                crate::bail!("gguf: duplicate tensor name '{tensor_name}'")
+            }
             tensor_infos.insert(
                 tensor_name,
                 TensorInfo {
@@ -602,16 +641,23 @@ impl Content {
             );
         }
         let position = reader.stream_position()?;
-        let alignment = match metadata.get("general.alignment") {
-            Some(Value::U8(v)) => *v as u64,
-            Some(Value::U16(v)) => *v as u64,
-            Some(Value::U32(v)) => *v as u64,
-            Some(Value::I8(v)) if *v >= 0 => *v as u64,
-            Some(Value::I16(v)) if *v >= 0 => *v as u64,
-            Some(Value::I32(v)) if *v >= 0 => *v as u64,
-            _ => DEFAULT_ALIGNMENT,
-        };
+        let alignment = alignment(metadata.get("general.alignment"));
+        check_alignment(alignment)?;
         let tensor_data_offset = position.div_ceil(alignment) * alignment;
+        // Every tensor's element count and byte size fit, and its data lies within the file, so code that reads
+        // `tensor_infos` itself (not through `TensorInfo::read`) can trust them.
+        for (name, info) in tensor_infos.iter() {
+            let size = info.size_in_bytes()? as u64;
+            let end = tensor_data_offset
+                .checked_add(info.offset)
+                .and_then(|start| start.checked_add(size));
+            if !end.is_some_and(|end| end <= file_size) {
+                crate::bail!(
+                    "gguf: tensor '{name}' of {size} bytes at offset {} is past the end of the file ({file_size} bytes)",
+                    info.offset
+                )
+            }
+        }
         Ok(Self {
             magic,
             metadata,
@@ -668,6 +714,35 @@ impl Content {
     }
 }
 
+/// The largest `general.alignment` read or written: far past any real file's (32), and small enough that the padding
+/// up to it is no great allocation.
+const MAX_ALIGNMENT: u64 = 1 << 20;
+
+/// `general.alignment` comes from untrusted metadata. [`alignment`] takes any unsigned value as it is and falls back to
+/// 32 for a negative one or another type (u64 among them), so a zero would reach `div_ceil(0)` and panic. Per the GGUF
+/// spec it is a non-zero multiple of 8 (not necessarily a power of two), which the reader and the writer both hold to,
+/// up to [`MAX_ALIGNMENT`].
+fn check_alignment(alignment: u64) -> Result<()> {
+    if alignment == 0 || !alignment.is_multiple_of(8) || alignment > MAX_ALIGNMENT {
+        crate::bail!(
+            "gguf: invalid general.alignment {alignment}, must be a non-zero multiple of 8 up to {MAX_ALIGNMENT}"
+        )
+    }
+    Ok(())
+}
+
+fn alignment(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::U8(v)) => *v as u64,
+        Some(Value::U16(v)) => *v as u64,
+        Some(Value::U32(v)) => *v as u64,
+        Some(Value::I8(v)) if *v >= 0 => *v as u64,
+        Some(Value::I16(v)) if *v >= 0 => *v as u64,
+        Some(Value::I32(v)) if *v >= 0 => *v as u64,
+        _ => DEFAULT_ALIGNMENT,
+    }
+}
+
 fn write_string<W: std::io::Write>(w: &mut W, str: &str) -> Result<()> {
     let bytes = str.as_bytes();
     w.write_u64::<LittleEndian>(bytes.len() as u64)?;
@@ -680,6 +755,14 @@ pub fn write<W: std::io::Seek + std::io::Write>(
     metadata: &[(&str, &Value)],
     tensors: &[(&str, &QTensor)],
 ) -> Result<()> {
+    let alignment = alignment(
+        metadata
+            .iter()
+            .find(|(name, _)| *name == "general.alignment")
+            .map(|(_, value)| *value),
+    );
+    check_alignment(alignment)?;
+    let alignment = alignment as usize;
     w.write_u32::<LittleEndian>(0x46554747)?;
     w.write_u32::<LittleEndian>(2)?; // version 2.
     w.write_u64::<LittleEndian>(tensors.len() as u64)?;
@@ -702,11 +785,11 @@ pub fn write<W: std::io::Seek + std::io::Write>(
         w.write_u64::<LittleEndian>(offset as u64)?;
         offsets.push(offset);
         let size_in_bytes = tensor.storage_size_in_bytes();
-        let padding = 31 - (31 + size_in_bytes) % 32;
+        let padding = size_in_bytes.next_multiple_of(alignment) - size_in_bytes;
         offset += size_in_bytes + padding;
     }
     let pos = w.stream_position()? as usize;
-    let padding = 31 - (31 + pos) % 32;
+    let padding = pos.next_multiple_of(alignment) - pos;
     w.write_all(&vec![0u8; padding])?;
     let tensor_start_pos = w.stream_position()? as usize;
     for (offset, (_name, tensor)) in offsets.iter().zip(tensors.iter()) {
@@ -719,8 +802,71 @@ pub fn write<W: std::io::Seek + std::io::Write>(
         let data = tensor.data()?;
         let size_in_bytes = data.len();
         w.write_all(&data)?;
-        let padding = 31 - (31 + size_in_bytes) % 32;
+        let padding = size_in_bytes.next_multiple_of(alignment) - size_in_bytes;
         w.write_all(&vec![0u8; padding])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Regression test for the silent `elem_count` overflow reported in #3816.
+    ///
+    /// A tensor info declaring attacker-controlled dimensions whose product
+    /// exceeds `usize` (here `usize::MAX x usize::MAX`) used to wrap to 0 in
+    /// release builds, making the loader accept a zero-byte buffer and hand
+    /// back a `Tensor` claiming an impossible shape. After the fix the loader
+    /// rejects the shape up front instead of corrupting the tensor.
+    #[test]
+    fn gguf_rejects_overflowing_shape() {
+        let info = TensorInfo {
+            // Any dtype works; the overflow check runs before block math.
+            ggml_dtype: GgmlDType::F32,
+            shape: crate::Shape::from(vec![usize::MAX, usize::MAX]),
+            offset: 0,
+        };
+        let mut reader = Cursor::new(Vec::<u8>::new());
+        let device = Device::Cpu;
+        let err = info
+            .read(&mut reader, 0, &device)
+            .expect_err("loader must reject a shape whose element count overflows usize");
+        // Assert the specific overflow variant, not just any error.
+        assert!(
+            matches!(err, crate::Error::ShapeElementCountOverflow { .. }),
+            "expected ShapeElementCountOverflow, got {err}"
+        );
+    }
+
+    /// The element count itself fits in `usize`, but multiplying it by the
+    /// dtype's byte size would wrap. F32 has a 4-byte type size and a 1-byte
+    /// block size; a single dimension of `usize::MAX / 4 + 1` gives a valid
+    /// element count whose unchecked `* 4` wraps to 0. The loader must reject
+    /// this at the byte-size step rather than allocating 0 bytes for a tensor
+    /// that claims a large element count.
+    ///
+    /// The dimension is chosen so the unchecked product wraps all the way to 0
+    /// (not merely to a non-zero remainder); this makes the regression test
+    /// faithful to the reported defect and to release builds, where the
+    /// subsequent file-length check would otherwise still catch the empty
+    /// reader and mask a missing overflow guard.
+    #[test]
+    fn gguf_rejects_overflowing_byte_size() {
+        let info = TensorInfo {
+            ggml_dtype: GgmlDType::F32,
+            shape: crate::Shape::from(vec![usize::MAX / 4 + 1]),
+            offset: 0,
+        };
+        let mut reader = Cursor::new(Vec::<u8>::new());
+        let result = info.read(&mut reader, 0, &Device::Cpu);
+        let err = result.expect_err("loader must reject a tensor whose byte size overflows usize");
+        // Assert the specific overflow variant, not just any error — a plain
+        // file-length failure would also make `is_err()` pass.
+        assert!(
+            matches!(err, crate::Error::TensorSizeOverflow { .. }),
+            "expected TensorSizeOverflow, got {err}"
+        );
+    }
 }

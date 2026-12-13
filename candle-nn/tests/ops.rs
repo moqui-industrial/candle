@@ -4,7 +4,7 @@ extern crate intel_mkl_src;
 #[cfg(feature = "accelerate")]
 extern crate accelerate_src;
 
-use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
+use candle::{test_device, test_utils::to_vec3_round, DType, Device, IndexOp, Result, Tensor};
 
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
@@ -49,6 +49,28 @@ fn softmax(device: &Device) -> Result<()> {
             [[0.2, 0.1, 0.7], [0.4444, 0.1111, 0.4444]]
         ]
     );
+    Ok(())
+}
+
+fn softmax_last_dim_half(device: &Device) -> Result<()> {
+    // The fused kernel evaluates the half types in f32 and rounds once at the
+    // store, so it must match the f32 fused softmax of the same inputs to
+    // within one half-precision ulp of a value in [0, 1].
+    let x = Tensor::randn(0f32, 3.0, (8, 64), device)?;
+    for (dtype, tol) in [(DType::BF16, 4e-3f32), (DType::F16, 5e-4)] {
+        let xh = x.to_dtype(dtype)?;
+        let y = candle_nn::ops::softmax_last_dim(&xh)?.to_dtype(DType::F32)?;
+        let y_ref = candle_nn::ops::softmax_last_dim(&xh.to_dtype(DType::F32)?)?;
+        let d = (y - y_ref)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(
+            d <= tol,
+            "{dtype:?} softmax_last_dim: max abs diff {d} > {tol}"
+        );
+    }
     Ok(())
 }
 
@@ -137,6 +159,87 @@ fn rms_norm_large_magnitude(device: &Device) -> Result<()> {
         "rms_norm and rms_norm_slow disagree: max |Δ| = {diff}"
     );
     Ok(())
+}
+
+fn rms_norm_half_bits(tensor: &Tensor, dtype: candle::DType) -> Result<Vec<u16>> {
+    let tensor = tensor.flatten_all()?;
+    match dtype {
+        candle::DType::F16 => Ok(tensor
+            .to_vec1::<half::f16>()?
+            .into_iter()
+            .map(|value| value.to_bits())
+            .collect()),
+        candle::DType::BF16 => Ok(tensor
+            .to_vec1::<half::bf16>()?
+            .into_iter()
+            .map(|value| value.to_bits())
+            .collect()),
+        _ => unreachable!("expected a 16-bit float dtype"),
+    }
+}
+
+fn rms_norm_half_precision_cpu(
+    dtype: candle::DType,
+    x_values: [f32; 4],
+    alpha_values: [f32; 4],
+    expected_bits: [u16; 4],
+) -> Result<()> {
+    let device = Device::Cpu;
+    for rows in [1usize, 33] {
+        let mut input_data = Vec::with_capacity(rows * 4 + 2);
+        input_data.push(-123.0);
+        for _ in 0..rows {
+            input_data.extend_from_slice(&x_values);
+        }
+        input_data.push(456.0);
+        let input = Tensor::from_vec(input_data, (rows * 4 + 2,), &device)?
+            .to_dtype(dtype)?
+            .i(1..1 + rows * 4)?
+            .reshape((rows, 4))?;
+
+        let mut alpha_data = Vec::with_capacity(6);
+        alpha_data.push(-789.0);
+        alpha_data.extend_from_slice(&alpha_values);
+        alpha_data.push(987.0);
+        let alpha = Tensor::from_vec(alpha_data, (6,), &device)?
+            .to_dtype(dtype)?
+            .i(1..5)?;
+
+        let output = candle_nn::ops::rms_norm(&input, &alpha, 1e-6)?;
+        let slow = candle_nn::ops::rms_norm_slow(&input, &alpha, 1e-6)?;
+        let output_bits = rms_norm_half_bits(&output, dtype)?;
+        assert_eq!(
+            output_bits,
+            rms_norm_half_bits(&slow, dtype)?,
+            "rms_norm and rms_norm_slow differ for {dtype:?} with {rows} rows"
+        );
+        assert_eq!(
+            output_bits,
+            expected_bits.repeat(rows),
+            "unexpected {dtype:?} rms_norm bits with {rows} rows"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rms_norm_f16_scale_precision_cpu() -> Result<()> {
+    rms_norm_half_precision_cpu(
+        candle::DType::F16,
+        [8.0, 3.0, 0.0625, 0.5],
+        [7.675_781_3, 1.0, 1.0, 1.0],
+        [0x4b2c, 0x399c, 0x237a, 0x2f7a],
+    )
+}
+
+#[test]
+fn rms_norm_bf16_scale_precision_cpu() -> Result<()> {
+    rms_norm_half_precision_cpu(
+        candle::DType::BF16,
+        [2.0, 3.0, 16.0, 1.5],
+        [0.625, 1.0, 1.0, 1.0],
+        [0x3e1c, 0x3ebb, 0x3ff9, 0x3e3b],
+    )
 }
 
 fn layer_norm(device: &Device) -> Result<()> {
@@ -369,6 +472,17 @@ test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
 test_device!(rope, rope_cpu, rope_gpu, rope_metal);
 test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
 test_device!(softmax, softmax_cpu, softmax_gpu, softmax_metal);
+// Not registered on Metal: its softmax kernel still takes exp in the half
+// type, so it does not meet the one-ulp bound.
+#[test]
+fn softmax_last_dim_half_cpu() -> Result<()> {
+    softmax_last_dim_half(&Device::Cpu)
+}
+#[cfg(feature = "cuda")]
+#[test]
+fn softmax_last_dim_half_gpu() -> Result<()> {
+    softmax_last_dim_half(&Device::new_cuda(0)?)
+}
 test_device!(rms_norm, rms_norm_cpu, rms_norm_gpu, rms_norm_metal);
 test_device!(rms_norml, rms_norml_cpu, rms_norml_gpu, rms_norml_metal);
 test_device!(

@@ -386,9 +386,49 @@ impl candle::CustomOp1 for SoftmaxLastDim {
             Ok((storage, Shape::from_dims(dims)))
         }
 
+        // The half types run in f32 and round once at the store, matching the
+        // CUDA kernel; f32 and f64 are their own accumulators.
+        fn softmax_half<
+            T: candle::WithDType + num_traits::AsPrimitive<f32> + num_traits::FromPrimitive,
+        >(
+            src: &[T],
+            layout: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            let src = match layout.contiguous_offsets() {
+                None => candle::bail!("input has to be contiguous"),
+                Some((o1, o2)) => &src[o1..o2],
+            };
+            let el_count = layout.shape().elem_count();
+            let dims = layout.shape().dims();
+            let dim_m1 = dims[dims.len() - 1];
+            let mut dst = vec![T::zero(); el_count];
+            src.par_chunks(dim_m1)
+                .zip(dst.par_chunks_mut(dim_m1))
+                .for_each_init(
+                    || vec![0f32; dim_m1],
+                    |exp, (src, dst)| {
+                        let mut max = f32::NEG_INFINITY;
+                        for s in src.iter() {
+                            max = max.max(s.as_());
+                        }
+                        let mut sum_exp = 0f32;
+                        for (s, e) in src.iter().zip(exp.iter_mut()) {
+                            *e = (s.as_() - max).exp();
+                            sum_exp += *e;
+                        }
+                        let inv = 1f32 / sum_exp;
+                        for (e, d) in exp.iter().zip(dst.iter_mut()) {
+                            *d = T::from_f32(*e * inv).unwrap();
+                        }
+                    },
+                );
+            let storage = candle::WithDType::to_cpu_storage_owned(dst);
+            Ok((storage, Shape::from_dims(dims)))
+        }
+
         match storage {
-            CpuStorage::BF16(slice) => softmax::<half::bf16>(slice, layout),
-            CpuStorage::F16(slice) => softmax::<half::f16>(slice, layout),
+            CpuStorage::BF16(slice) => softmax_half::<half::bf16>(slice, layout),
+            CpuStorage::F16(slice) => softmax_half::<half::f16>(slice, layout),
             CpuStorage::F32(slice) => softmax::<f32>(slice, layout),
             CpuStorage::F64(slice) => softmax::<f64>(slice, layout),
             _ => candle::bail!("unsupported dtype for softmax {:?}", storage),
@@ -584,9 +624,10 @@ impl candle::CustomOp2 for RmsNorm {
                     })
                     .sum::<f32>();
                 let m = (sum2 / n as f32 + eps).sqrt();
-                let m = T::from_f32(m).unwrap_or_else(T::nan);
                 for ((d, s), alpha) in dst.iter_mut().zip(src.iter()).zip(alpha) {
-                    *d = *s / m * *alpha
+                    // Match rms_norm_slow: round the normalized value before weighting.
+                    let normalized = T::from_f32(s.as_() / m).unwrap_or_else(T::nan);
+                    *d = normalized * *alpha
                 }
             }
 

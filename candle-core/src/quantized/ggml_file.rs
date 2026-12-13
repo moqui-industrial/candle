@@ -5,6 +5,19 @@ use crate::{Device, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::collections::HashMap;
 
+// GGML tensors carry at most GGML_MAX_DIMS (4) dimensions, see ggml.h. Values
+// read from an untrusted file are validated against this before being used as
+// an allocation length, mirroring the GGUF caps in huggingface/candle#3533.
+const GGML_MAX_DIMS: u32 = 4;
+
+// `file_size` is the byte length captured once up front so length-prefixed
+// fields read from the file can be rejected before they drive an allocation,
+// without seeking to the end and back on every read.
+fn remaining_bytes<R: std::io::Seek>(reader: &mut R, file_size: u64) -> Result<u64> {
+    let cur = reader.stream_position()?;
+    Ok(file_size.saturating_sub(cur))
+}
+
 // https://github.com/ggerganov/llama.cpp/blob/468ea24fb4633a0d681f7ac84089566c1c6190cb/llama.h#L37
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Magic {
@@ -103,11 +116,26 @@ pub struct Vocab {
 }
 
 impl Vocab {
-    fn read<R: std::io::Read>(reader: &mut R, n_vocab: usize) -> Result<Self> {
+    fn read<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        n_vocab: usize,
+        file_size: u64,
+    ) -> Result<Self> {
         // https://github.com/ggerganov/llama.cpp/blob/468ea24fb4633a0d681f7ac84089566c1c6190cb/llama.cpp#L556
+        // Every entry is at least 8 bytes on disk (u32 length + f32 score), so a
+        // n_vocab larger than remaining/8 cannot be backed by the file. Reject it
+        // before reserving, so a crafted header can't request a huge allocation.
+        let remaining = remaining_bytes(reader, file_size)?;
+        if n_vocab as u64 > remaining / 8 {
+            crate::bail!("ggml: vocab size {n_vocab} exceeds remaining file bytes {remaining}")
+        }
         let mut token_score_pairs = Vec::with_capacity(n_vocab);
         for _index in 0..n_vocab {
             let len = reader.read_u32::<LittleEndian>()? as usize;
+            let remaining = remaining_bytes(reader, file_size)?;
+            if len as u64 > remaining {
+                crate::bail!("ggml: token length {len} exceeds remaining file bytes {remaining}")
+            }
             let mut word = vec![0u8; len];
             reader.read_exact(&mut word)?;
             let score = reader.read_f32::<LittleEndian>()?;
@@ -123,9 +151,41 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
-    let raw_data_ptr = raw_data.as_ptr();
-    let n_blocks = size_in_bytes / std::mem::size_of::<T>();
-    let data = unsafe { std::slice::from_raw_parts(raw_data_ptr as *const T, n_blocks) };
+    let elem_size = std::mem::size_of::<T>();
+    let n_blocks = size_in_bytes / elem_size;
+    let n_bytes = n_blocks * elem_size;
+    // `qtensor_from_ggml` is public and safe, and `raw_data` is a byte slice whose
+    // length is unrelated to `size_in_bytes`, so a short buffer would make the
+    // `from_raw_parts` below read out of bounds.
+    if raw_data.len() < n_bytes {
+        crate::bail!(
+            "ggml tensor is truncated, {n_bytes} bytes are needed but only {} are available",
+            raw_data.len()
+        )
+    }
+    // A `&[u8]` only guarantees 1-byte alignment while `&[T]` needs
+    // `align_of::<T>()`, so the source cannot simply be reinterpreted. Note that
+    // this cannot be asserted away either: the alignment a `Vec<u8>` ends up with
+    // is up to the allocator, not the caller, so rejecting an unaligned buffer
+    // would reject valid data. Borrow when it happens to be aligned, copy when not.
+    let aligned: Vec<T>;
+    let data: &[T] = if n_blocks == 0 {
+        &[]
+    } else if (raw_data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        // SAFETY: the pointer is aligned for `T` and `n_bytes` bytes are readable.
+        unsafe { std::slice::from_raw_parts(raw_data.as_ptr().cast::<T>(), n_blocks) }
+    } else {
+        let mut v = Vec::<T>::with_capacity(n_blocks);
+        // SAFETY: `Vec<T>` allocates with `align_of::<T>()` and room for `n_bytes`,
+        // the source has `n_bytes` readable bytes, and the ggml block types are
+        // plain data, which `GgmlType::zeros` already relies on.
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw_data.as_ptr(), v.as_mut_ptr().cast::<u8>(), n_bytes);
+            v.set_len(n_blocks);
+        }
+        aligned = v;
+        &aligned
+    };
     let data: QStorage = match device {
         Device::Cpu => QStorage::from_blocks(data.to_vec()),
         Device::Metal(metal) => super::metal::load_quantized(metal, data)?,
@@ -146,14 +206,20 @@ pub fn qtensor_from_ggml(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
-    let tensor_elems = dims.iter().product::<usize>();
+    let shape = crate::Shape::from(dims.as_slice());
+    let tensor_elems = shape.elem_count_checked()?;
     let block_size = ggml_dtype.block_size();
     if tensor_elems % block_size != 0 {
         crate::bail!(
             "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
         )
     }
-    let size_in_bytes = tensor_elems / block_size * ggml_dtype.type_size();
+    let size_in_bytes = (tensor_elems / block_size)
+        .checked_mul(ggml_dtype.type_size())
+        .ok_or_else(|| crate::Error::TensorSizeOverflow {
+            shape: shape.clone(),
+            dtype: format!("{:?}", ggml_dtype),
+        })?;
 
     match ggml_dtype {
         GgmlDType::F32 => from_raw_data::<f32>(raw_data, size_in_bytes, dims, device),
@@ -203,8 +269,12 @@ fn read_one_tensor<R: std::io::Seek + std::io::Read>(
     reader: &mut R,
     magic: VersionedMagic,
     device: &Device,
+    file_size: u64,
 ) -> Result<(String, super::QTensor)> {
     let n_dims = reader.read_u32::<LittleEndian>()?;
+    if n_dims > GGML_MAX_DIMS {
+        crate::bail!("ggml: tensor n_dims {n_dims} exceeds max {GGML_MAX_DIMS}")
+    }
     let name_len = reader.read_u32::<LittleEndian>()?;
     let ggml_dtype = reader.read_u32::<LittleEndian>()?;
     let ggml_dtype = GgmlDType::from_u32(ggml_dtype)?;
@@ -213,6 +283,10 @@ fn read_one_tensor<R: std::io::Seek + std::io::Read>(
     // The dimensions are stored in reverse order, see for example:
     // https://github.com/ggerganov/llama.cpp/blob/b5ffb2849d23afe73647f68eec7b68187af09be6/convert.py#L969
     dims.reverse();
+    let remaining = remaining_bytes(reader, file_size)?;
+    if name_len as u64 > remaining {
+        crate::bail!("ggml: tensor name length {name_len} exceeds remaining file bytes {remaining}")
+    }
     let mut name = vec![0u8; name_len as usize];
     reader.read_exact(&mut name)?;
     let name = String::from_utf8_lossy(&name).into_owned();
@@ -222,8 +296,27 @@ fn read_one_tensor<R: std::io::Seek + std::io::Read>(
         reader.seek(std::io::SeekFrom::Current(((32 - pos % 32) % 32) as i64))?;
     }
     let dims = dims.iter().map(|&u| u as usize).collect::<Vec<_>>();
-    let tensor_elems = dims.iter().product::<usize>();
-    let size_in_bytes = tensor_elems * ggml_dtype.type_size() / ggml_dtype.block_size();
+    let shape = crate::Shape::from(dims.as_slice());
+    let tensor_elems = shape.elem_count_checked()?;
+    let type_size = ggml_dtype.type_size();
+    let block_size = ggml_dtype.block_size();
+    if tensor_elems % block_size != 0 {
+        crate::bail!(
+            "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+        )
+    }
+    let size_in_bytes = (tensor_elems / block_size)
+        .checked_mul(type_size)
+        .ok_or_else(|| crate::Error::TensorSizeOverflow {
+            shape: shape.clone(),
+            dtype: format!("{:?}", ggml_dtype),
+        })?;
+    // Validate against the file before allocating so a crafted size can't force
+    // a huge up-front allocation.
+    let remaining = remaining_bytes(reader, file_size)?;
+    if size_in_bytes as u64 > remaining {
+        crate::bail!("ggml: tensor needs {size_in_bytes} bytes, only {remaining} remaining in file")
+    }
     // TODO: Mmap version to avoid copying the data around?
     let mut raw_data = vec![0u8; size_in_bytes];
     reader.read_exact(&mut raw_data)?;
@@ -251,11 +344,11 @@ impl Content {
         reader.seek(std::io::SeekFrom::Start(0))?;
         let magic = VersionedMagic::read(reader)?;
         let hparams = HParams::read(reader)?;
-        let vocab = Vocab::read(reader, hparams.n_vocab as usize)?;
+        let vocab = Vocab::read(reader, hparams.n_vocab as usize, last_position)?;
         let mut tensors = HashMap::new();
 
         while reader.stream_position()? != last_position {
-            let (name, tensor) = read_one_tensor(reader, magic, device)?;
+            let (name, tensor) = read_one_tensor(reader, magic, device, last_position)?;
             tensors.insert(name, tensor);
         }
         let device = device.clone();
