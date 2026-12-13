@@ -251,29 +251,38 @@ unsafe fn vec_dot_q4_0_q8_0_kernel<const HW: bool>(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) fn vec_dot_q5_0_q8_0(xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+pub(crate) fn vec_dot_q5_0_q8_0(n: usize, xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
     if has_dotprod() {
-        unsafe { vec_dot_q5_0_q8_0_sdot(xs, ys) }
+        unsafe { vec_dot_q5_0_q8_0_sdot(n, xs, ys) }
     } else {
-        unsafe { vec_dot_q5_0_q8_0_kernel::<false>(xs, ys) }
+        unsafe { vec_dot_q5_0_q8_0_kernel::<false>(n, xs, ys) }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q5_0_q8_0_sdot(xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
-    vec_dot_q5_0_q8_0_kernel::<true>(xs, ys)
+unsafe fn vec_dot_q5_0_q8_0_sdot(n: usize, xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+    vec_dot_q5_0_q8_0_kernel::<true>(n, xs, ys)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn vec_dot_q5_0_q8_0_kernel<const HW: bool>(xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+unsafe fn vec_dot_q5_0_q8_0_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ5_0],
+    ys: &[BlockQ8_0],
+) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK8_0),
+        "vec_dot_q5_0_q8_0: {n} is not divisible by {QK8_0}"
+    );
+    let nb = n / QK8_0;
     let masks = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
     let low_mask = vdupq_n_u8(0x0f);
     let high_bit = vdupq_n_u8(0x10);
     let zero_point = vdupq_n_s8(16);
     let mut sum = 0f32;
-    for (x, y) in xs.iter().zip(ys) {
+    for (x, y) in xs[..nb].iter().zip(&ys[..nb]) {
         let packed = vld1q_u8(x.qs.as_ptr());
         let flags_lo = vcombine_u8(vdup_n_u8(x.qh[0]), vdup_n_u8(x.qh[1]));
         let flags_hi = vcombine_u8(vdup_n_u8(x.qh[2]), vdup_n_u8(x.qh[3]));
@@ -4829,6 +4838,41 @@ unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
     vst1q_f32(out.as_mut_ptr(), vacc_0);
     vst1q_f32(out.as_mut_ptr().add(4), vacc_1);
     out
+}
+
+/// `vec_dot_8_q4k_q8k`, or its NEON form for `HW = false`: one call per group of columns, so
+/// the SDOT form keeps its own `#[target_feature]` function. `HW` needs DotProd.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn vec_dot_8_q4k_q8k_on<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
+    if HW {
+        vec_dot_8_q4k_q8k(n, xs, ys)
+    } else {
+        vec_dot_8_q4k_q8k_kernel::<false>(n, xs, ys)
+    }
+}
+
+/// `store_q4kx8_4x8`, or its NEON form for `HW = false`, as `vec_dot_8_q4k_q8k_on`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn store_q4kx8_4x8_on<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    if HW {
+        store_q4kx8_4x8(dst, n, row, col, lhs, rhs, k_in_blocks)
+    } else {
+        store_q4kx8_4x8_kernel::<false>(dst, n, row, col, lhs, rhs, k_in_blocks)
+    }
 }
 
 /// A 4x8 tile of Q4_K for a CPU with DotProd and no I8MM: four rows' Q8_K blocks (`lhs`,

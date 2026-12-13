@@ -170,8 +170,8 @@ fn plain_kernels_neon_forms() {
     );
     check_plain::<BlockQ5_0>(
         "q5_0",
-        |x, y| unsafe { vec_dot_q5_0_q8_0_kernel::<false>(x, y) },
-        vec_dot_q5_0_q8_0,
+        |x, y| unsafe { vec_dot_q5_0_q8_0_kernel::<false>(K, x, y) },
+        |x, y| vec_dot_q5_0_q8_0(K, x, y),
     );
     check_plain::<BlockQ8_0>(
         "q8_0",
@@ -549,4 +549,85 @@ fn packed_tiles_neon_forms() {
         store_q4kx8_4x8,
         dot,
     );
+}
+
+// The DotProd Q4_K tile at a row and column inside a wider output: it writes its 4x8 block
+// there, with the output's row stride, and nothing else.
+#[test]
+fn q4kx8_tile_writes_its_block_only() {
+    let (n, row0, col0) = (16, 4, 8);
+    let q4k = weights::<BlockQ4K>(60, 8);
+    let packed = pack_to_q4kx8(&q4k, 8);
+    let lhs = values(61, 4 * K);
+    let rows: Vec<Vec<BlockQ8K>> = (0..4).map(|r| quantize(&lhs[r * K..(r + 1) * K])).collect();
+    let flat: Vec<BlockQ8K> = rows.iter().flatten().cloned().collect();
+    let per_row = K / QK_K;
+    let mut forms = vec![false];
+    if has_dotprod() {
+        forms.push(true);
+    }
+    let mut outs = Vec::new();
+    for hw in forms {
+        let mut dst = vec![f32::NAN; 8 * n];
+        unsafe {
+            let f: Tile<BlockQ8K, BlockQ4Kx8> = if hw {
+                store_q4kx8_4x8
+            } else {
+                store_q4kx8_4x8_kernel::<false>
+            };
+            f(dst.as_mut_ptr(), n, row0, col0, &flat, &packed, per_row);
+        }
+        for (i, &v) in dst.iter().enumerate() {
+            let (r, c) = (i / n, i % n);
+            if (row0..row0 + 4).contains(&r) && (col0..col0 + 8).contains(&c) {
+                let want =
+                    BlockQ4K::vec_dot_unopt(K, row(&q4k, c - col0, per_row), &rows[r - row0]);
+                assert_close("q4kx8 tile at (4, 8)", &[v], &[want]);
+            } else {
+                assert!(
+                    v.is_nan(),
+                    "q4kx8 tile wrote outside its block at ({r}, {c})"
+                );
+            }
+        }
+        outs.push(dst);
+    }
+    if let [neon, hw] = &outs[..] {
+        let bits = |d: &[f32]| d.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(hw),
+            bits(neon),
+            "q4kx8 tile: instruction and NEON forms differ"
+        );
+    }
+}
+
+// matmul_q4k_x8's driver in its NEON form: the gemv (m = 1), rows as gemvs (m = 3), and tiles
+// with a gemv tail (m = 9) over two groups of columns (n = 16).
+#[test]
+fn q4kx8_matmul_driver_neon_form() {
+    use crate::quantized::k_quants::matmul_q4k_x8_on;
+    let n = 16;
+    let per_row = K / QK_K;
+    let q4k = weights::<BlockQ4K>(62, n);
+    let packed = pack_to_q4kx8(&q4k, n);
+    for m in [1usize, 3, 9] {
+        let lhs = values(63 + m as u64, m * K);
+        let want: Vec<f32> = (0..m)
+            .flat_map(|r| {
+                let y: Vec<BlockQ8K> = quantize(&lhs[r * K..(r + 1) * K]);
+                (0..n)
+                    .map(|c| BlockQ4K::vec_dot_unopt(K, row(&q4k, c, per_row), &y))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut got = vec![f32::NAN; m * n];
+        unsafe { matmul_q4k_x8_on::<false>((m, K, n), &lhs, &packed, &mut got).unwrap() };
+        assert_close(&format!("q4kx8 matmul m={m}"), &got, &want);
+        if has_dotprod() {
+            let mut got_hw = vec![f32::NAN; m * n];
+            unsafe { matmul_q4k_x8_on::<true>((m, K, n), &lhs, &packed, &mut got_hw).unwrap() };
+            assert_same_bits(&format!("q4kx8 matmul m={m}"), &got_hw, &got);
+        }
+    }
 }

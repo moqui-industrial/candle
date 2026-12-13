@@ -419,7 +419,7 @@ impl GgmlType for BlockQ5_0 {
             "vec_dot_q5_0_q8_0: {n}, nb is not divisible by 2"
         );
         #[cfg(target_arch = "aarch64")]
-        return super::neon::vec_dot_q5_0_q8_0(xs, ys);
+        return super::neon::vec_dot_q5_0_q8_0(n, xs, ys);
         #[cfg(not(target_arch = "aarch64"))]
         Self::vec_dot_unopt(n, xs, ys)
     }
@@ -2592,12 +2592,24 @@ pub fn matmul<T: GgmlType>(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub(crate) fn matmul_q4k_x8(
+    mkn: (usize, usize, usize),
+    lhs: &[f32],
+    repacked: &[BlockQ4Kx8],
+    dst: &mut [f32],
+) -> crate::Result<()> {
+    unsafe { matmul_q4k_x8_on::<true>(mkn, lhs, repacked, dst) }
+}
+
+/// `matmul_q4k_x8` with its kernels' SDOT forms (`HW`, which needs DotProd) or their NEON forms,
+/// which the tests run on any arm64 CPU.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn matmul_q4k_x8_on<const HW: bool>(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
     repacked: &[BlockQ4Kx8],
     dst: &mut [f32],
 ) -> crate::Result<()> {
-    use crate::quantized::neon::vec_dot_8_q4k_q8k;
+    use crate::quantized::neon::{store_q4kx8_4x8_on, vec_dot_8_q4k_q8k_on};
     debug_assert!(n.is_multiple_of(8));
     let k_in_blocks = k / QK_K;
     let n_groups = n / 8;
@@ -2646,7 +2658,7 @@ pub(crate) fn matmul_q4k_x8(
                             k_in_blocks,
                         )
                     };
-                    let results = vec_dot_8_q4k_q8k(k, xs, lhs_row);
+                    let results = unsafe { vec_dot_8_q4k_q8k_on::<HW>(k, xs, lhs_row) };
                     unsafe {
                         std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
                     }
@@ -2659,7 +2671,6 @@ pub(crate) fn matmul_q4k_x8(
         // last m % 4 rows as gemvs
         let m_tiled = m & !3;
         if m_tiled > 0 {
-            use crate::quantized::neon::store_q4kx8_4x8;
             let lhs_ptr = lhs_b.as_ptr() as usize;
             let dst_ptr = dst.as_mut_ptr() as usize;
             pool.execute_chunked((m_tiled / 4) * n_groups, |range| {
@@ -2683,7 +2694,15 @@ pub(crate) fn matmul_q4k_x8(
                     let (row, col) = (row_group * 4, col_group * 8);
                     let dst_ptr = dst_ptr as *mut f32;
                     unsafe {
-                        store_q4kx8_4x8(dst_ptr, n, row, col, lhs_tile, rhs_tile, k_in_blocks)
+                        store_q4kx8_4x8_on::<HW>(
+                            dst_ptr,
+                            n,
+                            row,
+                            col,
+                            lhs_tile,
+                            rhs_tile,
+                            k_in_blocks,
+                        )
                     };
                 }
             });
@@ -2706,7 +2725,7 @@ pub(crate) fn matmul_q4k_x8(
                             k_in_blocks,
                         )
                     };
-                    let results = vec_dot_8_q4k_q8k(k, xs, lhs_row);
+                    let results = unsafe { vec_dot_8_q4k_q8k_on::<HW>(k, xs, lhs_row) };
                     unsafe {
                         std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
                     }
