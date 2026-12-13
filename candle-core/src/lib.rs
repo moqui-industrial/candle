@@ -47,6 +47,10 @@
 //! - [candle-transformers](https://docs.rs/candle-transformers/). Candle implementation of many published transformer models.
 //!
 
+// Android's std keeps thread locals without the `#[thread_local]` attribute, and clippy then
+// asks for a `const` initializer that every one here already has.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
 #[cfg(feature = "accelerate")]
 mod accelerate;
 pub mod backend;
