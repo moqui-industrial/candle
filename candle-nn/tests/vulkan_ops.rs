@@ -22,6 +22,27 @@ fn pseudo_random(shape: &[usize], seed: u64, scale: f32) -> Result<Tensor> {
 
 /// The device's result against the CPU's in f32 on the same (rounded) inputs, rounded once to the
 /// dtype; the device computes in f32 and rounds once.
+/// `got` against `want_f32` within `tol` of the larger of 1 and `want`'s magnitude, element by element.
+fn agree_within(want_f32: &Tensor, got: &Tensor, tol: f64, what: &str) -> Result<()> {
+    let want = want_f32
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    let got = got
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    assert_eq!(want.len(), got.len(), "{what}");
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!(
+            (w - g).abs() <= tol * w.abs().max(1.0),
+            "{what}: element {i}: want {w}, vulkan {g}"
+        );
+    }
+    Ok(())
+}
+
 fn agree(want_f32: &Tensor, got: &Tensor, what: &str) -> Result<()> {
     let dtype = got.dtype();
     let want = want_f32
@@ -401,7 +422,8 @@ fn sdpa_of_a_prompt_agrees() -> Result<()> {
         let what =
             format!("sdpa_prefill b {b} hq {hq} hkv {hkv} sq {sq} d {d} dv {dv} after {pos0}");
         match got {
-            Some(got) => agree(&want, &got, &what)?,
+            // Within f16's rounding: on cooperative matrices q, k and v are rounded to f16 (as ggml's are).
+            Some(got) => agree_within(&want, &got, 3e-3, &what)?,
             // Heads of 256 only where the device's shared memory holds tiles of 32 rows (64 KiB: RADV, lavapipe).
             None => assert!(d > 128, "{what}: not covered"),
         }
@@ -455,16 +477,20 @@ fn sdpa_prefill_time() -> Result<()> {
             &(|| plain().map(|_| ())) as &dyn Fn() -> Result<()>,
         ),
     ] {
-        run()?;
-        device.synchronize()?;
+        // Half a second of it first, so that the GPU's clocks are up.
+        let warm = std::time::Instant::now();
+        while warm.elapsed().as_millis() < 500 {
+            run()?;
+            device.synchronize()?;
+        }
         let started = std::time::Instant::now();
-        for _ in 0..20 {
+        for _ in 0..50 {
             run()?;
         }
         device.synchronize()?;
         println!(
-            "{name}: {sq} queries after {pos0}: {:.2} ms",
-            started.elapsed().as_secs_f64() * 1e3 / 20.0
+            "{name}: {sq} queries after {pos0}: {:.3} ms",
+            started.elapsed().as_secs_f64() * 1e3 / 50.0
         );
     }
     Ok(())

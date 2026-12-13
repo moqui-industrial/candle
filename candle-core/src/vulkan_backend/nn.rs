@@ -451,6 +451,106 @@ impl VulkanStorage {
         }
         let inner = self.inner();
         let caps = &inner.caps;
+        let push = Push::default()
+            .u(b as u32)
+            .u(hq as u32)
+            .u(hkv as u32)
+            .u(sq as u32)
+            .u(skv as u32)
+            .u(diag as u32)
+            .f(scale)
+            .u(q_off)
+            .u(k_l.start_offset() as u32)
+            .u(ks[0] as u32)
+            .u(ks[1] as u32)
+            .u(ks[2] as u32)
+            .u(v_l.start_offset() as u32)
+            .u(vstr[0] as u32)
+            .u(vstr[1] as u32)
+            .u(vstr[2] as u32);
+        // On cooperative matrices of f16 (16 by 16 by 16) where the device has them, for heads of up to 128 in steps
+        // of 16 and up to 8 query heads to a key head: a subgroup a query head of 16 positions, 4 or G subgroups a
+        // workgroup, keys 16 at a time (Qwen3-4B's heads, 512 queries, on the RTX 5070 Ti: 0.13 ms against 0.16 at 32
+        // keys and 0.19 at 64, and the f32 kernel's 0.35). q is cast to f16 first, with rows to spare past its end for
+        // a last tile's loads (their results are not stored).
+        if let (Some([16, 16, 16]), Some(kernel)) =
+            (caps.coopmat_f16, inner.kernel("sdpa_flash_cm_f32"))
+        {
+            let nsg = g.max(4);
+            let bc = 16usize;
+            let sgs = caps.subgroup_size as usize;
+            let block = nsg * sgs;
+            let per_wg = 16 * (nsg / g);
+            let shared = 2 * bc * (d.max(dv) + 8)
+                + 6 * nsg * 16 * bc
+                + 4 * nsg * 16 * (sgs / 16)
+                + 12 * nsg * 16
+                + 4 * 256;
+            let tiles = sq.div_ceil(per_wg);
+            let vec4 = [
+                k_l.start_offset(),
+                ks[0],
+                ks[1],
+                ks[2],
+                v_l.start_offset(),
+                vstr[0],
+                vstr[1],
+                vstr[2],
+            ]
+            .iter()
+            .all(|v| v.is_multiple_of(4));
+            if d.is_multiple_of(16)
+                && dv.is_multiple_of(16)
+                && d <= 128
+                && dv <= 128
+                && g <= 8
+                && nsg.is_multiple_of(g)
+                && (16..=64).contains(&sgs)
+                && bc.is_multiple_of(sgs / 16)
+                && shared <= caps.max_shared as usize
+                && block as u32
+                    <= caps
+                        .max_workgroup_invocations
+                        .min(caps.max_workgroup_size_x)
+                && block as u32 <= caps.max_subgroup_workgroup
+                && tiles <= caps.max_groups_x as usize
+                && hkv <= 65535
+                && b <= 65535
+                && fits(b * hq * sq * d + per_wg * d)
+            {
+                let Some(q16) = self.unary_native_into(
+                    q_l,
+                    0,
+                    0.0,
+                    0.0,
+                    DType::F16,
+                    b * hq * sq * d + per_wg * d,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let mut push = push.clone();
+                push.0[7] = 0; // q_off: q16 starts at 0
+                let out = self.device.alloc_storage(b * hq * sq * dv, DType::F32)?;
+                inner.dispatch_with(
+                    kernel,
+                    &[
+                        block as u32,
+                        nsg as u32,
+                        bc as u32,
+                        d as u32,
+                        dv as u32,
+                        g as u32,
+                        vec4 as u32,
+                        sgs as u32,
+                    ],
+                    &[&q16.buffer, &k.buffer, &v.buffer, &out.buffer],
+                    &push.0,
+                    [tiles as u32, hkv as u32, b as u32],
+                )?;
+                return Ok(Some(out));
+            }
+        }
         let Some(kernel) = inner.kernel("sdpa_flash_f32") else {
             return Ok(None);
         };
@@ -489,23 +589,6 @@ impl VulkanStorage {
             return Ok(None);
         }
         let out = self.device.alloc_storage(b * hq * sq * dv, DType::F32)?;
-        let push = Push::default()
-            .u(b as u32)
-            .u(hq as u32)
-            .u(hkv as u32)
-            .u(sq as u32)
-            .u(skv as u32)
-            .u(diag as u32)
-            .f(scale)
-            .u(q_off)
-            .u(k_l.start_offset() as u32)
-            .u(ks[0] as u32)
-            .u(ks[1] as u32)
-            .u(ks[2] as u32)
-            .u(v_l.start_offset() as u32)
-            .u(vstr[0] as u32)
-            .u(vstr[1] as u32)
-            .u(vstr[2] as u32);
         let specs = [
             block as u32,
             rows as u32,

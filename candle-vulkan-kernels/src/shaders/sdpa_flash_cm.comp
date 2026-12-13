@@ -1,0 +1,236 @@
+#version 450
+// sdpa_flash.comp's attention of a prompt's queries on cooperative matrices of f16 (VK_KHR_cooperative_matrix, 16 by
+// 16 by 16, accumulated in f32), after ggml-vulkan's flash_attn_cm1.comp (llama.cpp, MIT; see LICENSE-ggml): the same
+// operands and results as sdpa_flash.comp, but q comes as f16 (q16, (b, hq, sq, D), contiguous, with 16 rows to spare
+// past its end) and k and v are rounded to f16 on their way into shared memory.
+//
+// A workgroup of NSG subgroups takes one key head and NSG / G blocks of 16 positions of its G query heads: subgroup s
+// the 16 positions from t0 + 16 (s / G) of query head G kvh + s % G, its queries held as matrices in registers. For
+// each BC keys (in shared memory, for every subgroup): S = Q K^T, then each subgroup's rows' running maximum, sum and
+// weights P, then O = O alpha + P V with O in accumulators. An accumulator's elements are scaled by their row's alpha:
+// which row and column each element is at is read once from a matrix loaded from known values, as the KHR extension
+// leaves the layout to the implementation. The loops over an accumulator's elements are unrolled: indexed in a loop,
+// the accumulators went to memory (one variant took 2.75 ms for Qwen3-4B's 512-query attention on the RTX 5070 Ti,
+// against 0.14 unrolled).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+// The subgroups of a workgroup (its size over the subgroup's), a multiple of G.
+layout(constant_id = 1) const uint NSG = 4;
+layout(constant_id = 2) const uint BC = 32;
+layout(constant_id = 3) const uint D = 128;
+layout(constant_id = 4) const uint DV = 128;
+layout(constant_id = 5) const uint G = 4;
+// k's and v's rows start at multiples of 4 values, and their dims are 4 apart: they load as vec4.
+layout(constant_id = 6) const bool VEC4 = false;
+layout(constant_id = 7) const uint SG = 32;
+
+// A row's keys are split among the subgroup's invocations PARTS ways (an invocation a row and part).
+const uint PARTS = SG / 16;
+const uint KPP = BC / PARTS;
+// Row strides of the keys and values in shared memory, in f16 values: 8 past the width, so that the rows of a matrix
+// load start in other banks.
+const uint KVST = (D > DV ? D : DV) + 8;
+
+layout(push_constant) uniform Params {
+    uint b;
+    uint hq;
+    uint hkv;
+    uint sq;
+    uint skv;
+    uint diag;
+    float scale;
+    uint q_off;
+    uint k_off;
+    uint ks0;
+    uint ks1;
+    uint ks2;
+    uint v_off;
+    uint vs0;
+    uint vs1;
+    uint vs2;
+} p;
+
+layout(binding = 0) readonly buffer Q { float16_t q[]; };
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 1) readonly buffer K4 { vec4 k4[]; };
+layout(binding = 2) readonly buffer V { float v[]; };
+layout(binding = 2) readonly buffer V4 { vec4 v4[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+
+#define LOWEST (-1e30)
+
+shared float16_t kv_s[BC * KVST];
+shared float s_s[NSG * 16 * BC];
+shared float16_t p_s[NSG * 16 * BC];
+shared float red_s[NSG * 16 * PARTS];
+shared float m_s[NSG * 16];
+shared float l_s[NSG * 16];
+shared float alpha_s[NSG * 16];
+// r * 16 + c at row r and column c of a 16 by 16 matrix: where an accumulator's elements are.
+shared float where_s[256];
+
+// Rows `rows` of BC from key j0 of a key or value head (`base`, rows `stride` apart, `width` wide) into kv_s as f16,
+// zeros past the last key.
+#define LOAD_KV(src, src4, base, stride, width)                                                                       \
+    if (VEC4) {                                                                                                         \
+        for (uint i = tid; i < BC * (width / 4); i += nt) {                                                             \
+            const uint c = i / (width / 4);                                                                             \
+            const uint e = (i % (width / 4)) * 4;                                                                       \
+            const vec4 x = j0 + c < keys ? src4[(base + (j0 + c) * stride + e) / 4] : vec4(0.0);                        \
+            kv_s[c * KVST + e] = float16_t(x.x);                                                                        \
+            kv_s[c * KVST + e + 1] = float16_t(x.y);                                                                    \
+            kv_s[c * KVST + e + 2] = float16_t(x.z);                                                                    \
+            kv_s[c * KVST + e + 3] = float16_t(x.w);                                                                    \
+        }                                                                                                               \
+    } else {                                                                                                            \
+        for (uint i = tid; i < BC * width; i += nt) {                                                                   \
+            const uint c = i / width;                                                                                   \
+            const uint e = i % width;                                                                                   \
+            kv_s[c * KVST + e] = float16_t(j0 + c < keys ? src[base + (j0 + c) * stride + e] : 0.0);                    \
+        }                                                                                                               \
+    }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nt = gl_WorkGroupSize.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint per_wg = 16 * (NSG / G);
+    const uint t0 = gl_WorkGroupID.x * per_wg;
+    const uint kvh = gl_WorkGroupID.y;
+    const uint bi = gl_WorkGroupID.z;
+    // This subgroup's head and first position.
+    const uint h = kvh * G + sg % G;
+    const uint ts = t0 + 16 * (sg / G);
+    for (uint r = tid; r < NSG * 16; r += nt) {
+        m_s[r] = LOWEST;
+        l_s[r] = 0.0;
+    }
+    for (uint i = tid; i < 256; i += nt) {
+        where_s[i] = float(i);
+    }
+    barrier();
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> where;
+    coopMatLoad(where, where_s, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    const uint qrow = p.q_off + ((bi * p.hq + h) * p.sq + ts) * D;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qf[D / 16];
+    [[unroll]] for (uint d = 0; d < D / 16; d++) {
+        coopMatLoad(qf[d], q, qrow + d * 16, D, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[DV / 16];
+    [[unroll]] for (uint d = 0; d < DV / 16; d++) {
+        acc[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    // The keys the workgroup's last position sees.
+    const uint last = min(t0 + per_wg, p.sq) - 1;
+    const uint keys = min(p.skv, last + p.diag + 1);
+    const uint kb = p.k_off + bi * p.ks0 + kvh * p.ks1;
+    const uint vb = p.v_off + bi * p.vs0 + kvh * p.vs1;
+    // This invocation's row of the subgroup's 16 and its part of the row's keys.
+    const uint row = lane % 16;
+    const uint part = lane / 16;
+    const uint srow = sg * 16 + row;
+    const uint t = ts + row;
+    for (uint j0 = 0; j0 < keys; j0 += BC) {
+        barrier();
+        LOAD_KV(k, k4, kb, p.ks2, D)
+        barrier();
+        // This subgroup's scores, BC keys of its 16 rows.
+        [[unroll]] for (uint c = 0; c < BC / 16; c++) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint d = 0; d < D / 16; d++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kf;
+                coopMatLoad(kf, kv_s, c * 16 * KVST + d * 16, KVST, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(qf[d], kf, s);
+            }
+            coopMatStore(s, s_s, sg * 16 * BC + c * 16, BC, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // The row's running maximum and sum, and its weights for this block's values, masked where a key is past the
+        // row's position or the last key: each invocation its part of the keys, the parts met in red_s.
+        float mx = LOWEST;
+        [[unroll]] for (uint i = 0; i < KPP; i++) {
+            const uint c = part * KPP + i;
+            const uint j = j0 + c;
+            const bool seen = j < keys && j <= t + p.diag;
+            const float sc = s_s[srow * BC + c] * p.scale;
+            s_s[srow * BC + c] = seen ? sc : LOWEST;
+            mx = max(mx, seen ? sc : LOWEST);
+        }
+        red_s[srow * PARTS + part] = mx;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        const float m_old = m_s[srow];
+        float m_new = m_old;
+        [[unroll]] for (uint i = 0; i < PARTS; i++) {
+            m_new = max(m_new, red_s[srow * PARTS + i]);
+        }
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < KPP; i++) {
+            const uint c = part * KPP + i;
+            const float sc = s_s[srow * BC + c];
+            const float pr = sc > LOWEST ? exp(sc - m_new) : 0.0;
+            p_s[srow * BC + c] = float16_t(pr);
+            sum += pr;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        red_s[srow * PARTS + part] = sum;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        if (part == 0) {
+            float total = 0.0;
+            [[unroll]] for (uint i = 0; i < PARTS; i++) {
+                total += red_s[srow * PARTS + i];
+            }
+            const float alpha = exp(m_old - m_new);
+            l_s[srow] = l_s[srow] * alpha + total;
+            m_s[srow] = m_new;
+            alpha_s[srow] = alpha;
+        }
+        barrier();
+        LOAD_KV(v, v4, vb, p.vs2, DV)
+        barrier();
+        [[unroll]] for (uint d = 0; d < DV / 16; d++) {
+            [[unroll]] for (uint e = 0; e < acc[d].length(); e++) {
+                acc[d][e] *= alpha_s[sg * 16 + uint(where[e]) / 16];
+            }
+        }
+        [[unroll]] for (uint c = 0; c < BC / 16; c++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pf;
+            coopMatLoad(pf, p_s, sg * 16 * BC + c * 16, BC, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0; d < DV / 16; d++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vf;
+                coopMatLoad(vf, kv_s, c * 16 * KVST + d * 16, KVST, gl_CooperativeMatrixLayoutRowMajor);
+                acc[d] = coopMatMulAdd(pf, vf, acc[d]);
+            }
+        }
+    }
+    // The output, each row over its sum: whole when the subgroup's 16 positions are all in the prompt, else element
+    // by element.
+    const uint orow = ((bi * p.hq + h) * p.sq + ts) * DV;
+    [[unroll]] for (uint d = 0; d < DV / 16; d++) {
+        [[unroll]] for (uint e = 0; e < acc[d].length(); e++) {
+            acc[d][e] /= l_s[sg * 16 + uint(where[e]) / 16];
+        }
+        if (ts + 16 <= p.sq) {
+            coopMatStore(acc[d], o, orow + d * 16, DV, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            [[unroll]] for (uint e = 0; e < acc[d].length(); e++) {
+                const uint at = uint(where[e]);
+                if (ts + at / 16 < p.sq) {
+                    o[orow + (at / 16) * DV + d * 16 + at % 16] = acc[d][e];
+                }
+            }
+        }
+    }
+}
