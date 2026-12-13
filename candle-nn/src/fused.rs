@@ -1385,6 +1385,198 @@ impl candle::CustomOp2 for QkNormRope {
     }
 }
 
+/// [`qk_norm_rope`] with each token's angles given: per-head RMS norms (weights `q_norm`, `k_norm` `(head_dim,)`, `eps`)
+/// of the queries in `q` `(T, heads * head_dim)` (or `(T, heads * 2 * head_dim)`, each head's query then its gate) and
+/// of `k` `(T, kv_heads * head_dim)`, then GPT-NeoX rotary embedding over each head's first `rot` dims, token `t`'s pair
+/// `i` turned by `cos[t][i]` and `sin[t][i]` (`cos` and `sin` `(T, rot / 2)`), as a decoder layer whose angles were
+/// computed for it (a batch's padded positions) has them. Returns `q` `(T, heads, head_dim)` and `k` `(T, kv_heads,
+/// head_dim)`. On the CPU and Vulkan.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_cos_sin(
+    q: &Tensor,
+    k: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let (t, w) = q.dims2()?;
+    let (kt, kw) = k.dims2()?;
+    let (ct, half) = cos.dims2()?;
+    if heads == 0
+        || kv_heads == 0
+        || kt != t
+        || ct != t
+        || sin.dims2()? != (t, half)
+        || !kw.is_multiple_of(kv_heads)
+    {
+        candle::bail!(
+            "qk_norm_rope_cos_sin: q {:?}, k {:?}, cos {:?} and sin {:?} do not fit {heads} and {kv_heads} heads",
+            q.shape(),
+            k.shape(),
+            cos.shape(),
+            sin.shape()
+        )
+    }
+    let d = kw / kv_heads;
+    let rot = 2 * half;
+    if (w != heads * d && w != heads * 2 * d)
+        || rot > d
+        || d > 1024
+        || q_norm.dims1()? != d
+        || k_norm.dims1()? != d
+    {
+        candle::bail!(
+            "qk_norm_rope_cos_sin: q {:?}, k {:?} and angles of {rot} dims do not fit heads of {d}",
+            q.shape(),
+            k.shape()
+        )
+    }
+    let op = QkNormRopeCosSin {
+        shape: AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        },
+        t,
+        qs: w / heads,
+        eps,
+        q_norm: q_norm.contiguous()?,
+        k_norm: k_norm.contiguous()?,
+        cos: cos.contiguous()?,
+        sin: sin.contiguous()?,
+    };
+    let both = q.contiguous()?.apply_op2_no_bwd(&k.contiguous()?, &op)?;
+    let q = both.narrow(0, 0, t * heads * d)?.reshape((t, heads, d))?;
+    let k = both
+        .narrow(0, t * heads * d, t * kv_heads * d)?
+        .reshape((t, kv_heads, d))?;
+    Ok((q, k))
+}
+
+struct QkNormRopeCosSin {
+    shape: AttentionShape,
+    t: usize,
+    /// A query head's values in q: head_dim, or twice it with its gate.
+    qs: usize,
+    eps: f32,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl candle::CustomOp2 for QkNormRopeCosSin {
+    fn name(&self) -> &'static str {
+        "qk-norm-rope-cos-sin"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (q, k) = (
+            cpu(s1, l1, "qk_norm_rope_cos_sin")?,
+            cpu(s2, l2, "qk_norm_rope_cos_sin")?,
+        );
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        } = self.shape;
+        let (qn, kn) = (self.q_norm.to_vec1::<f32>()?, self.k_norm.to_vec1::<f32>()?);
+        let (cos, sin) = (
+            self.cos.flatten_all()?.to_vec1::<f32>()?,
+            self.sin.flatten_all()?.to_vec1::<f32>()?,
+        );
+        let (t, qs, half, eps) = (self.t, self.qs, rot / 2, self.eps);
+        let one = |x: &[f32], w: &[f32], ti: usize, dst: &mut [f32]| {
+            let inv_rms = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
+            for ((o, x), w) in dst.iter_mut().zip(x).zip(w) {
+                *o = x * inv_rms * w;
+            }
+            for i in 0..half {
+                let (c, s) = (cos[ti * half + i], sin[ti * half + i]);
+                let (a, b) = (dst[i], dst[i + half]);
+                dst[i] = a * c - b * s;
+                dst[i + half] = a * s + b * c;
+            }
+        };
+        let mut out = vec![0f32; t * (heads + kv_heads) * d];
+        let (qo, ko) = out.split_at_mut(t * heads * d);
+        for (r, dst) in qo.chunks_exact_mut(d).enumerate() {
+            let at = r * qs;
+            one(&q[at..at + d], &qn, r / heads, dst);
+        }
+        for (r, dst) in ko.chunks_exact_mut(d).enumerate() {
+            let at = r * d;
+            one(&k[at..at + d], &kn, r / kv_heads, dst);
+        }
+        let n = out.len();
+        Ok((CpuStorage::F32(out), Shape::from(n)))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim,
+            rot,
+        } = self.shape;
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (c_s, c_l) = self.cos.storage_and_layout();
+        let (s_s, s_l) = self.sin.storage_and_layout();
+        use crate::ops::vulkan::held;
+        if let (Some(qn), Some(kn), Some(c), Some(s)) =
+            (held(&qn_s), held(&kn_s), held(&c_s), held(&s_s))
+        {
+            let shape = candle::vulkan::HeadsShape {
+                t: self.t,
+                heads,
+                kv_heads,
+                head_dim,
+                rot,
+                pos0: 0,
+            };
+            let out = s1.qk_norm_rope_cos_sin(
+                l1,
+                (s2, l2),
+                (qn, qn_l),
+                (kn, kn_l),
+                (c, c_l),
+                (s, s_l),
+                shape,
+                self.qs,
+                self.eps,
+            )?;
+            if let Some(out) = out {
+                let n = self.t * (heads + kv_heads) * head_dim;
+                return Ok((out, Shape::from(n)));
+            }
+        }
+        drop((qn_s, kn_s, c_s, s_s));
+        crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+            self.cpu_fwd(&c[0], l1, &c[1], l2)
+        })
+    }
+}
+
 /// Writes keys `k` and values `v` `(T, kv_heads, head_dim)` at positions `pos0..` of `cache` `(2, kv_heads, cap,
 /// head_dim)` (keys, then values), in place.
 pub fn kv_write(cache: &Tensor, k: &Tensor, v: &Tensor, pos0: usize) -> Result<()> {

@@ -370,6 +370,12 @@ fn variants() -> Vec<Variant> {
     ] {
         v.push(Variant::new(name.into(), source).define(define));
     }
+    // qk_norm_rope with its angles given (their cos and sin).
+    v.push(
+        Variant::new("qk_norm_rope_cs_f32".into(), "fused/norm_rope.comp")
+            .define("QK_NORM_ROPE")
+            .define("COS_SIN"),
+    );
     // A KV cache of f32, f16 or e4m3: its writes, and attention over it.
     for (cache, kind, exts) in [
         ("f32", "K_F32", 0),

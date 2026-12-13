@@ -2,7 +2,9 @@
 // Per-head RMS norms, then GPT-NeoX rotary embedding over each head's first `rot` dims (pairs i and i + rot / 2), ported
 // from the fork's Metal `fused.metal`; a workgroup a head (a row of `d`, at most 1024). Contiguous f32.
 // - QK_NORM_ROPE (candle-nn's `fused::qk_norm_rope`): qg (T, H, 2D), each head's query then its gate, and k (T, Hk, D)
-//   into q (T, H, D) and then k (T, Hk, D) in one output, the queries' heads first; token t at position pos0 + t.
+//   into q (T, H, D) and then k (T, Hk, D) in one output, the queries' heads first; token t at position pos0 + t. With
+//   COS_SIN (`fused::qk_norm_rope_cos_sin`), the queries (T, H, QS) take QS values a head (D, or 2D with gates) and
+//   token t's angles are given: their cos and sin, rows of rot / 2.
 // - QSA_QUERY (`fused::qsa_query`): rows of q (T * heads, dim), row b at position pos0 + b / heads.
 // - QSA_POOL (`fused::qsa_pool`, in place): each block of `block` rows of `rows` (its positions' raw keys) averaged,
 //   normed and rotated to its first position, into row b0 + i of `blocks`.
@@ -25,6 +27,8 @@ layout(push_constant) uniform Params {
     uint hk; // QK_NORM_ROPE: Hk
     uint k_off; // QK_NORM_ROPE: k's offset; QSA_POOL: the blocks'
     uint kw_off; // QK_NORM_ROPE: the key norm's weight
+    uint qs; // QK_NORM_ROPE: a query head's values in x (2D with its gate; COS_SIN: D or 2D)
+    uint sin_off; // COS_SIN: sin's offset (cos's is inv_off)
 } p;
 
 layout(binding = 0) readonly buffer X { float x[]; };
@@ -32,8 +36,14 @@ layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer K { float k[]; };
 layout(binding = 2) readonly buffer QW { float qw[]; };
 layout(binding = 3) readonly buffer KW { float kw[]; };
+#if defined(COS_SIN)
+layout(binding = 4) readonly buffer C { float cos_t[]; };
+layout(binding = 5) readonly buffer S { float sin_t[]; };
+layout(binding = 6) writeonly buffer Y { float y[]; };
+#else
 layout(binding = 4) readonly buffer F { float inv_freq[]; };
 layout(binding = 5) writeonly buffer Y { float y[]; };
+#endif
 #else
 layout(binding = 1) readonly buffer QW { float qw[]; };
 layout(binding = 2) readonly buffer F { float inv_freq[]; };
@@ -66,7 +76,13 @@ void norm_rope(float sum2, uint w_base, bool keys, uint pos, uint y_base) {
         if (j < p.rot) {
             const uint i = j < half_rot ? j : j - half_rot;
             float s, c;
+#if defined(COS_SIN)
+            // pos is the token: its row of angles
+            c = cos_t[p.inv_off + pos * half_rot + i];
+            s = sin_t[p.sin_off + pos * half_rot + i];
+#else
             sincos_precise(float(pos) * inv_freq[p.inv_off + i], s, c);
+#endif
             v = j < half_rot ? row[j] * c - row[j + half_rot] * s : row[j - half_rot] * s + row[j] * c;
         }
         y[y_base + j] = v;
@@ -85,7 +101,7 @@ void main() {
     const uint nq = p.t * p.h;
     const bool keys = b >= nq;
     const uint r = keys ? b - nq : b;
-    const uint src = keys ? p.k_off + r * p.d : p.x_off + r * 2 * p.d;
+    const uint src = keys ? p.k_off + r * p.d : p.x_off + r * p.qs;
     for (uint j = tid; j < p.d; j += nt) {
         const float v = keys ? k[src + j] : x[src + j];
         row[j] = v;
