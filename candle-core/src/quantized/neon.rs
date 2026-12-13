@@ -1,5 +1,7 @@
 #![allow(clippy::needless_range_loop)]
 
+#[cfg(target_arch = "aarch64")]
+use super::k_quants::BlockQ5_0;
 use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, QK8_0, QK_K,
 };
@@ -20,58 +22,89 @@ use core::arch::arm::*;
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
 
-#[inline]
-#[target_feature(enable = "dotprod")]
-unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    let mut acc: int32x4_t = vdupq_n_s32(0);
-    core::arch::asm!(
-        "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
-        acc = inout(vreg) acc,
-        a = in(vreg) a,
-        b = in(vreg) b,
-        options(nostack, nomem),
-    );
-    acc
+// SDOT (FEAT_DotProd) and SMMLA (FEAT_I8MM) are not in every arm64 CPU: Cortex-A53, A72 and A73
+// lack both, and an instruction a CPU lacks is a SIGILL. So each kernel that uses them is
+// written once over a `const HW: bool`: with `true` it issues the instruction, and is reached only
+// through a `#[target_feature]` wrapper behind a runtime check (`has_dotprod`, or `i8mm` from
+// `crate::cpu::features`); with `false` it runs the same arithmetic in plain NEON. The NEON forms
+// below give the instructions' exact integer results, lane by lane, so both instantiations of a
+// kernel give the same result, and the tests run the NEON one on any arm64 CPU.
+
+/// Whether SDOT can run: known at build time (Apple's targets), else as the CPU reports.
+#[inline(always)]
+pub(crate) fn has_dotprod() -> bool {
+    cfg!(target_feature = "dotprod") || crate::cpu::features::get().dotprod
 }
 
-/// Two SDOT ops into one accumulator
-#[inline]
-#[target_feature(enable = "dotprod")]
-unsafe fn vdotq_s32_pair(a0: int8x16_t, b0: int8x16_t, a1: int8x16_t, b1: int8x16_t) -> int32x4_t {
-    let mut acc: int32x4_t = vdupq_n_s32(0);
-    core::arch::asm!(
-        "sdot {acc:v}.4s, {a0:v}.16b, {b0:v}.16b",
-        "sdot {acc:v}.4s, {a1:v}.16b, {b1:v}.16b",
-        acc = inout(vreg) acc,
-        a0 = in(vreg) a0,
-        b0 = in(vreg) b0,
-        a1 = in(vreg) a1,
-        b1 = in(vreg) b1,
-        options(nostack, nomem),
-    );
-    acc
+/// Whether SMMLA can run. The kernels that use it use SDOT too.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn has_i8mm() -> bool {
+    has_dotprod() && (cfg!(target_feature = "i8mm") || crate::cpu::features::get().i8mm)
 }
 
-/// Accumulating SDOT: acc += dot4(a, b) for each lane.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "dotprod")]
-unsafe fn sdot_acc(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+unsafe fn sdot_hw(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut out = acc;
     core::arch::asm!(
         "sdot {out:v}.4s, {a:v}.16b, {b:v}.16b",
         out = inout(vreg) out,
-        a   = in(vreg) a,
-        b   = in(vreg) b,
+        a = in(vreg) a,
+        b = in(vreg) b,
         options(nostack, nomem),
     );
     out
 }
 
+/// SDOT in plain NEON: lane i gains the dot product of bytes 4i..4i+4 of `a` and `b`. Each
+/// product fits an i16 (at most 128 * 128) and the pairwise adds widen, so this is exact.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn sdot_laneq_s32<const LANE: i32>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    sdot_acc(
+pub(crate) unsafe fn sdot_neon(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    let lo = vpaddlq_s16(vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+    let hi = vpaddlq_s16(vmull_high_s8(a, b));
+    vaddq_s32(acc, vpaddq_s32(lo, hi))
+}
+
+/// Accumulating SDOT: acc += dot4(a, b) for each lane.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot_acc<const HW: bool>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    if HW {
+        sdot_hw(acc, a, b)
+    } else {
+        sdot_neon(acc, a, b)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vdotq_s32<const HW: bool>(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    sdot_acc::<HW>(vdupq_n_s32(0), a, b)
+}
+
+/// Two SDOT ops into one accumulator.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vdotq_s32_pair<const HW: bool>(
+    a0: int8x16_t,
+    b0: int8x16_t,
+    a1: int8x16_t,
+    b1: int8x16_t,
+) -> int32x4_t {
+    sdot_acc::<HW>(sdot_acc::<HW>(vdupq_n_s32(0), a0, b0), a1, b1)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot_laneq_s32<const LANE: i32, const HW: bool>(
+    acc: int32x4_t,
+    a: int8x16_t,
+    b: int8x16_t,
+) -> int32x4_t {
+    sdot_acc::<HW>(
         acc,
         a,
         vreinterpretq_s8_s32(vdupq_laneq_s32::<LANE>(vreinterpretq_s32_s8(b))),
@@ -81,7 +114,7 @@ unsafe fn sdot_laneq_s32<const LANE: i32>(acc: int32x4_t, a: int8x16_t, b: int8x
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "i8mm")]
-unsafe fn smmla_s32(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+unsafe fn smmla_hw(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut out = acc;
     core::arch::asm!(
         "smmla {out:v}.4s, {a:v}.16b, {b:v}.16b",
@@ -91,6 +124,30 @@ unsafe fn smmla_s32(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         options(nostack, nomem),
     );
     out
+}
+
+/// SMMLA in plain NEON: `a` and `b` are 2x8 row-major i8 matrices, and the lanes of `acc`
+/// gain a·bᵀ as [a0·b0, a0·b1, a1·b0, a1·b1]. Exact, as `sdot_neon` is.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn smmla_neon(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    let (a0, a1) = (vget_low_s8(a), vget_high_s8(a));
+    let (b0, b1) = (vget_low_s8(b), vget_high_s8(b));
+    let p00 = vpaddlq_s16(vmull_s8(a0, b0));
+    let p01 = vpaddlq_s16(vmull_s8(a0, b1));
+    let p10 = vpaddlq_s16(vmull_s8(a1, b0));
+    let p11 = vpaddlq_s16(vmull_s8(a1, b1));
+    vaddq_s32(acc, vpaddq_s32(vpaddq_s32(p00, p01), vpaddq_s32(p10, p11)))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn smmla_s32<const HW: bool>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    if HW {
+        smmla_hw(acc, a, b)
+    } else {
+        smmla_neon(acc, a, b)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -129,8 +186,29 @@ unsafe fn merge_signed_max(
     )
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q4_0_q8_0_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q4_0_q8_0_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q4_0_q8_0_sdot(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) -> f32 {
+    vec_dot_q4_0_q8_0_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q4_0_q8_0_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4_0],
+    ys: &[BlockQ8_0],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK8_0),
         "vec_dot_q4_0_q8_0: {n} is not divisible by {QK8_0}"
@@ -159,8 +237,8 @@ pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) ->
             let v1_0l = vld1q_s8(y0.qs.as_ptr());
             let v1_0h = vld1q_s8(y0.qs.as_ptr().add(16));
 
-            let pl0 = vdotq_s32(v0_0ls, v1_0l);
-            let ph0 = vdotq_s32(v0_0hs, v1_0h);
+            let pl0 = vdotq_s32::<HW>(v0_0ls, v1_0l);
+            let ph0 = vdotq_s32::<HW>(v0_0hs, v1_0h);
             sumv0 = vmlaq_n_f32(
                 sumv0,
                 vcvtq_f32_s32(vaddq_s32(pl0, ph0)),
@@ -171,8 +249,84 @@ pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) ->
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn vec_dot_q5_0_q8_0(n: usize, xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q5_0_q8_0_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q5_0_q8_0_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q5_0_q8_0_sdot(n: usize, xs: &[BlockQ5_0], ys: &[BlockQ8_0]) -> f32 {
+    vec_dot_q5_0_q8_0_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q5_0_q8_0_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ5_0],
+    ys: &[BlockQ8_0],
+) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK8_0),
+        "vec_dot_q5_0_q8_0: {n} is not divisible by {QK8_0}"
+    );
+    let nb = n / QK8_0;
+    let masks = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+    let low_mask = vdupq_n_u8(0x0f);
+    let high_bit = vdupq_n_u8(0x10);
+    let zero_point = vdupq_n_s8(16);
+    let mut sum = 0f32;
+    for (x, y) in xs[..nb].iter().zip(&ys[..nb]) {
+        let packed = vld1q_u8(x.qs.as_ptr());
+        let flags_lo = vcombine_u8(vdup_n_u8(x.qh[0]), vdup_n_u8(x.qh[1]));
+        let flags_hi = vcombine_u8(vdup_n_u8(x.qh[2]), vdup_n_u8(x.qh[3]));
+        let lo = vorrq_u8(
+            vandq_u8(packed, low_mask),
+            vandq_u8(vtstq_u8(flags_lo, masks), high_bit),
+        );
+        let hi = vorrq_u8(
+            vshrq_n_u8(packed, 4),
+            vandq_u8(vtstq_u8(flags_hi, masks), high_bit),
+        );
+        let lo = vsubq_s8(vreinterpretq_s8_u8(lo), zero_point);
+        let hi = vsubq_s8(vreinterpretq_s8_u8(hi), zero_point);
+        let ylo = vld1q_s8(y.qs.as_ptr());
+        let yhi = vld1q_s8(y.qs.as_ptr().add(16));
+        let dot = vaddvq_s32(vdotq_s32_pair::<HW>(lo, ylo, hi, yhi));
+        sum += dot as f32 * x.d.to_f32() * y.d.to_f32();
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q8_0_q8_0_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q8_0_q8_0_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q8_0_q8_0_sdot(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) -> f32 {
+    vec_dot_q8_0_q8_0_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q8_0_q8_0_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK8_0),
         "vec_dot_q8_0_q8_0: {n} is not divisible by {QK8_0}"
@@ -191,8 +345,8 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
             let y0_0 = vld1q_s8(y0.qs.as_ptr());
             let y0_1 = vld1q_s8(y0.qs.as_ptr().add(16));
 
-            let p0 = vdotq_s32(x0_0, y0_0);
-            let p1 = vdotq_s32(x0_1, y0_1);
+            let p0 = vdotq_s32::<HW>(x0_0, y0_0);
+            let p1 = vdotq_s32::<HW>(x0_1, y0_1);
 
             sumv0 = vmlaq_n_f32(
                 sumv0,
@@ -257,8 +411,39 @@ pub(crate) fn quantize_q8_0(xs: &[f32], ys: &mut [BlockQ8_0]) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_4_q8_0_q8_0(
+    n: usize,
+    xs0: &[BlockQ8_0],
+    xs1: &[BlockQ8_0],
+    xs2: &[BlockQ8_0],
+    xs3: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+) -> (f32, f32, f32, f32) {
+    if has_dotprod() {
+        unsafe { vec_dot_4_q8_0_q8_0_sdot(n, xs0, xs1, xs2, xs3, ys) }
+    } else {
+        unsafe { vec_dot_4_q8_0_q8_0_kernel::<false>(n, xs0, xs1, xs2, xs3, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_4_q8_0_q8_0_sdot(
+    n: usize,
+    xs0: &[BlockQ8_0],
+    xs1: &[BlockQ8_0],
+    xs2: &[BlockQ8_0],
+    xs3: &[BlockQ8_0],
+    ys: &[BlockQ8_0],
+) -> (f32, f32, f32, f32) {
+    vec_dot_4_q8_0_q8_0_kernel::<true>(n, xs0, xs1, xs2, xs3, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q8_0_q8_0_kernel<const HW: bool>(
     n: usize,
     xs0: &[BlockQ8_0],
     xs1: &[BlockQ8_0],
@@ -287,25 +472,25 @@ pub(crate) fn vec_dot_4_q8_0_q8_0(
             let x3 = &xs3[i];
             // Each column uses 2 SDOTs fused into one accumulator via vdotq_s32_pair.
             // All 4 columns share y0/y1 and have independent accumulators.
-            let p0 = vdotq_s32_pair(
+            let p0 = vdotq_s32_pair::<HW>(
                 vld1q_s8(x0.qs.as_ptr()),
                 y0,
                 vld1q_s8(x0.qs.as_ptr().add(16)),
                 y1,
             );
-            let p1 = vdotq_s32_pair(
+            let p1 = vdotq_s32_pair::<HW>(
                 vld1q_s8(x1.qs.as_ptr()),
                 y0,
                 vld1q_s8(x1.qs.as_ptr().add(16)),
                 y1,
             );
-            let p2 = vdotq_s32_pair(
+            let p2 = vdotq_s32_pair::<HW>(
                 vld1q_s8(x2.qs.as_ptr()),
                 y0,
                 vld1q_s8(x2.qs.as_ptr().add(16)),
                 y1,
             );
-            let p3 = vdotq_s32_pair(
+            let p3 = vdotq_s32_pair::<HW>(
                 vld1q_s8(x3.qs.as_ptr()),
                 y0,
                 vld1q_s8(x3.qs.as_ptr().add(16)),
@@ -363,6 +548,16 @@ fn quantize_q8_0x4_interleaved<const BLOCK_LEN: usize>(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_4_q4_0x4_q8_0_4x4(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
+    vec_dot_4_q4_0x4_q8_0_4x4_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q4_0x4_q8_0_4x4_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4_0x4],
+    ys: &[BlockQ8_0],
+) -> [f32; 4] {
     debug_assert!(n.is_multiple_of(QK8_0));
     let mut out = [0f32; 4];
     let high_mask = vdupq_n_u8(0xf0);
@@ -381,7 +576,7 @@ unsafe fn vec_dot_4_q4_0x4_q8_0_4x4(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_
 
         macro_rules! dot_lane {
             ($lane:literal, $b:expr, $a:expr) => {{
-                ret = sdot_laneq_s32::<$lane>(ret, $b, $a);
+                ret = sdot_laneq_s32::<$lane, HW>(ret, $b, $a);
             }};
         }
 
@@ -440,6 +635,16 @@ unsafe fn vec_dot_4_q4_0x4_q8_0_4x4(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_4_q4_0x4_q8_0_4x8(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
+    vec_dot_4_q4_0x4_q8_0_4x8_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q4_0x4_q8_0_4x8_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4_0x4],
+    ys: &[BlockQ8_0],
+) -> [f32; 4] {
     debug_assert!(n.is_multiple_of(QK8_0));
     let mut out = [0f32; 4];
     let high_mask = vdupq_n_u8(0xf0);
@@ -459,42 +664,42 @@ unsafe fn vec_dot_4_q4_0x4_q8_0_4x8(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_
         let mut ret0 = vdupq_n_s32(0);
         let mut ret1 = vdupq_n_s32(0);
 
-        ret0 = sdot_acc(
+        ret0 = sdot_acc::<HW>(
             ret0,
             vreinterpretq_s8_u8(vshlq_n_u8(vreinterpretq_u8_s8(b0), 4)),
             a0,
         );
-        ret1 = sdot_acc(
+        ret1 = sdot_acc::<HW>(
             ret1,
             vreinterpretq_s8_u8(vshlq_n_u8(vreinterpretq_u8_s8(b1), 4)),
             a0,
         );
-        ret0 = sdot_acc(
+        ret0 = sdot_acc::<HW>(
             ret0,
             vreinterpretq_s8_u8(vshlq_n_u8(vreinterpretq_u8_s8(b2), 4)),
             a1,
         );
-        ret1 = sdot_acc(
+        ret1 = sdot_acc::<HW>(
             ret1,
             vreinterpretq_s8_u8(vshlq_n_u8(vreinterpretq_u8_s8(b3), 4)),
             a1,
         );
-        ret0 = sdot_acc(
+        ret0 = sdot_acc::<HW>(
             ret0,
             vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_s8(b0), high_mask)),
             a2,
         );
-        ret1 = sdot_acc(
+        ret1 = sdot_acc::<HW>(
             ret1,
             vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_s8(b1), high_mask)),
             a2,
         );
-        ret0 = sdot_acc(
+        ret0 = sdot_acc::<HW>(
             ret0,
             vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_s8(b2), high_mask)),
             a3,
         );
-        ret1 = sdot_acc(
+        ret1 = sdot_acc::<HW>(
             ret1,
             vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_s8(b3), high_mask)),
             a3,
@@ -513,10 +718,11 @@ unsafe fn vec_dot_4_q4_0x4_q8_0_4x8(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "dotprod")]
 fn vec_dot_4_q4_0x4_q8_0(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
     unsafe {
-        if crate::cpu::features::get().i8mm {
+        if has_i8mm() {
             vec_dot_4_q4_0x4_q8_0_4x8(n, xs, ys)
         } else {
             vec_dot_4_q4_0x4_q8_0_4x4(n, xs, ys)
@@ -525,6 +731,7 @@ fn vec_dot_4_q4_0x4_q8_0(n: usize, xs: &[BlockQ4_0x4], ys: &[BlockQ8_0]) -> [f32
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 fn matmul_q4_0_x4_gemv(
     (_m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -594,6 +801,20 @@ unsafe fn store_q4_0x4_4x4(
     rhs: &[BlockQ4_0x4],
     k_in_blocks: usize,
 ) {
+    store_q4_0x4_4x4_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q4_0x4_4x4_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8_0x4],
+    rhs: &[BlockQ4_0x4],
+    k_in_blocks: usize,
+) {
     let mut sum0 = vdupq_n_f32(0.);
     let mut sum1 = vdupq_n_f32(0.);
     let mut sum2 = vdupq_n_f32(0.);
@@ -624,10 +845,10 @@ unsafe fn store_q4_0x4_4x4(
 
         macro_rules! dot_rows {
             ($xv:expr, $yv:expr) => {{
-                ret0 = sdot_laneq_s32::<0>(ret0, $xv, $yv);
-                ret1 = sdot_laneq_s32::<1>(ret1, $xv, $yv);
-                ret2 = sdot_laneq_s32::<2>(ret2, $xv, $yv);
-                ret3 = sdot_laneq_s32::<3>(ret3, $xv, $yv);
+                ret0 = sdot_laneq_s32::<0, HW>(ret0, $xv, $yv);
+                ret1 = sdot_laneq_s32::<1, HW>(ret1, $xv, $yv);
+                ret2 = sdot_laneq_s32::<2, HW>(ret2, $xv, $yv);
+                ret3 = sdot_laneq_s32::<3, HW>(ret3, $xv, $yv);
             }};
         }
 
@@ -755,6 +976,20 @@ unsafe fn store_q4_0x4_4x4_i8mm(
     rhs: &[BlockQ4_0x4],
     k_in_blocks: usize,
 ) {
+    store_q4_0x4_4x4_i8mm_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q4_0x4_4x4_i8mm_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8_0x4],
+    rhs: &[BlockQ4_0x4],
+    k_in_blocks: usize,
+) {
     let high_mask = vdupq_n_u8(0xf0);
     let mut sum0 = vdupq_n_f32(0.);
     let mut sum1 = vdupq_n_f32(0.);
@@ -797,17 +1032,17 @@ unsafe fn store_q4_0x4_4x4_i8mm(
 
             let a01 = vld1q_s8(y.qs.as_ptr().add(q8_lo_offset));
             let a23 = vld1q_s8(y.qs.as_ptr().add(q8_lo_offset + 16));
-            acc00 = smmla_s32(acc00, a01, q4lo_01);
-            acc01 = smmla_s32(acc01, a01, q4lo_23);
-            acc10 = smmla_s32(acc10, a23, q4lo_01);
-            acc11 = smmla_s32(acc11, a23, q4lo_23);
+            acc00 = smmla_s32::<HW>(acc00, a01, q4lo_01);
+            acc01 = smmla_s32::<HW>(acc01, a01, q4lo_23);
+            acc10 = smmla_s32::<HW>(acc10, a23, q4lo_01);
+            acc11 = smmla_s32::<HW>(acc11, a23, q4lo_23);
 
             let a01 = vld1q_s8(y.qs.as_ptr().add(q8_hi_offset));
             let a23 = vld1q_s8(y.qs.as_ptr().add(q8_hi_offset + 16));
-            acc00 = smmla_s32(acc00, a01, q4hi_01);
-            acc01 = smmla_s32(acc01, a01, q4hi_23);
-            acc10 = smmla_s32(acc10, a23, q4hi_01);
-            acc11 = smmla_s32(acc11, a23, q4hi_23);
+            acc00 = smmla_s32::<HW>(acc00, a01, q4hi_01);
+            acc01 = smmla_s32::<HW>(acc01, a01, q4hi_23);
+            acc10 = smmla_s32::<HW>(acc10, a23, q4hi_01);
+            acc11 = smmla_s32::<HW>(acc11, a23, q4hi_23);
         }
 
         let row0 = vcombine_s32(vget_low_s32(acc00), vget_low_s32(acc01));
@@ -976,6 +1211,20 @@ unsafe fn store_q4kx8_4x8_i8mm(
     rhs: &[BlockQ4Kx8],
     k_in_blocks: usize,
 ) {
+    store_q4kx8_4x8_i8mm_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q4kx8_4x8_i8mm_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8Kx4],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
     let m4b = vdupq_n_u8(0x0f);
     let mut acc_f32 = [vdupq_n_f32(0.); 8];
 
@@ -1026,10 +1275,10 @@ unsafe fn store_q4kx8_4x8_i8mm(
                 for i in 0..4 {
                     let qs_lo = vreinterpretq_s8_u8(vandq_u8(qs[i], m4b));
                     let qs_hi = vreinterpretq_s8_u8(vshrq_n_u8(qs[i], 4));
-                    acc_0 = smmla_s32(acc_0, qs_lo, q8s[0][i]);
-                    acc_2 = smmla_s32(acc_2, qs_lo, q8s[1][i]);
-                    acc_1 = smmla_s32(acc_1, qs_hi, q8s[0][i + 4]);
-                    acc_3 = smmla_s32(acc_3, qs_hi, q8s[1][i + 4]);
+                    acc_0 = smmla_s32::<HW>(acc_0, qs_lo, q8s[0][i]);
+                    acc_2 = smmla_s32::<HW>(acc_2, qs_lo, q8s[1][i]);
+                    acc_1 = smmla_s32::<HW>(acc_1, qs_hi, q8s[0][i + 4]);
+                    acc_3 = smmla_s32::<HW>(acc_3, qs_hi, q8s[1][i + 4]);
                 }
 
                 let scale_offset = cp * 2;
@@ -1206,6 +1455,20 @@ unsafe fn store_q5kx8_4x8(
     rhs: &[BlockQ5Kx8],
     k_in_blocks: usize,
 ) {
+    store_q5kx8_4x8_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q5kx8_4x8_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8Kx4],
+    rhs: &[BlockQ5Kx8],
+    k_in_blocks: usize,
+) {
     let m4b = vdupq_n_u8(0x0f);
     let mone = vdupq_n_u8(1);
     let mtwo = vdupq_n_u8(2);
@@ -1322,15 +1585,15 @@ unsafe fn store_q5kx8_4x8(
                 let q5_0123_hi =
                     vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5_0123, 4), hbit_hi_0123));
 
-                acc_lo[0] = sdot_laneq_s32::<0>(acc_lo[0], q5_0123_lo, q8_blk0);
-                acc_lo[1] = sdot_laneq_s32::<1>(acc_lo[1], q5_0123_lo, q8_blk0);
-                acc_lo[2] = sdot_laneq_s32::<2>(acc_lo[2], q5_0123_lo, q8_blk0);
-                acc_lo[3] = sdot_laneq_s32::<3>(acc_lo[3], q5_0123_lo, q8_blk0);
+                acc_lo[0] = sdot_laneq_s32::<0, HW>(acc_lo[0], q5_0123_lo, q8_blk0);
+                acc_lo[1] = sdot_laneq_s32::<1, HW>(acc_lo[1], q5_0123_lo, q8_blk0);
+                acc_lo[2] = sdot_laneq_s32::<2, HW>(acc_lo[2], q5_0123_lo, q8_blk0);
+                acc_lo[3] = sdot_laneq_s32::<3, HW>(acc_lo[3], q5_0123_lo, q8_blk0);
 
-                acc_hi[0] = sdot_laneq_s32::<0>(acc_hi[0], q5_0123_hi, q8_blk1);
-                acc_hi[1] = sdot_laneq_s32::<1>(acc_hi[1], q5_0123_hi, q8_blk1);
-                acc_hi[2] = sdot_laneq_s32::<2>(acc_hi[2], q5_0123_hi, q8_blk1);
-                acc_hi[3] = sdot_laneq_s32::<3>(acc_hi[3], q5_0123_hi, q8_blk1);
+                acc_hi[0] = sdot_laneq_s32::<0, HW>(acc_hi[0], q5_0123_hi, q8_blk1);
+                acc_hi[1] = sdot_laneq_s32::<1, HW>(acc_hi[1], q5_0123_hi, q8_blk1);
+                acc_hi[2] = sdot_laneq_s32::<2, HW>(acc_hi[2], q5_0123_hi, q8_blk1);
+                acc_hi[3] = sdot_laneq_s32::<3, HW>(acc_hi[3], q5_0123_hi, q8_blk1);
 
                 let q5_4567_lo = vreinterpretq_s8_u8(vorrq_u8(
                     vandq_u8(q5_4567, m4b),
@@ -1339,15 +1602,15 @@ unsafe fn store_q5kx8_4x8(
                 let q5_4567_hi =
                     vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5_4567, 4), hbit_hi_4567));
 
-                acc_lo[4] = sdot_laneq_s32::<0>(acc_lo[4], q5_4567_lo, q8_blk0);
-                acc_lo[5] = sdot_laneq_s32::<1>(acc_lo[5], q5_4567_lo, q8_blk0);
-                acc_lo[6] = sdot_laneq_s32::<2>(acc_lo[6], q5_4567_lo, q8_blk0);
-                acc_lo[7] = sdot_laneq_s32::<3>(acc_lo[7], q5_4567_lo, q8_blk0);
+                acc_lo[4] = sdot_laneq_s32::<0, HW>(acc_lo[4], q5_4567_lo, q8_blk0);
+                acc_lo[5] = sdot_laneq_s32::<1, HW>(acc_lo[5], q5_4567_lo, q8_blk0);
+                acc_lo[6] = sdot_laneq_s32::<2, HW>(acc_lo[6], q5_4567_lo, q8_blk0);
+                acc_lo[7] = sdot_laneq_s32::<3, HW>(acc_lo[7], q5_4567_lo, q8_blk0);
 
-                acc_hi[4] = sdot_laneq_s32::<0>(acc_hi[4], q5_4567_hi, q8_blk1);
-                acc_hi[5] = sdot_laneq_s32::<1>(acc_hi[5], q5_4567_hi, q8_blk1);
-                acc_hi[6] = sdot_laneq_s32::<2>(acc_hi[6], q5_4567_hi, q8_blk1);
-                acc_hi[7] = sdot_laneq_s32::<3>(acc_hi[7], q5_4567_hi, q8_blk1);
+                acc_hi[4] = sdot_laneq_s32::<0, HW>(acc_hi[4], q5_4567_hi, q8_blk1);
+                acc_hi[5] = sdot_laneq_s32::<1, HW>(acc_hi[5], q5_4567_hi, q8_blk1);
+                acc_hi[6] = sdot_laneq_s32::<2, HW>(acc_hi[6], q5_4567_hi, q8_blk1);
+                acc_hi[7] = sdot_laneq_s32::<3, HW>(acc_hi[7], q5_4567_hi, q8_blk1);
             }
 
             let sc_0123_lo = vget_low_s16(q5sb_scales[0]);
@@ -1407,6 +1670,20 @@ unsafe fn store_q5kx8_4x8(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "i8mm")]
 unsafe fn store_q5kx8_4x8_i8mm(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8Kx4],
+    rhs: &[BlockQ5Kx8],
+    k_in_blocks: usize,
+) {
+    store_q5kx8_4x8_i8mm_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q5kx8_4x8_i8mm_kernel<const HW: bool>(
     dst: *mut f32,
     n: usize,
     row: usize,
@@ -1480,10 +1757,10 @@ unsafe fn store_q5kx8_4x8_i8mm(
                         vreinterpretq_s8_u8(vorrq_u8(vandq_u8(qs[i], m4b), vshlq_n_u8(hbit_lo, 4)));
                     let qs_hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(qs[i], 4), hbit_hi));
 
-                    acc_0 = smmla_s32(acc_0, qs_lo, q8s[0][i]);
-                    acc_2 = smmla_s32(acc_2, qs_lo, q8s[1][i]);
-                    acc_1 = smmla_s32(acc_1, qs_hi, q8s[0][i + 4]);
-                    acc_3 = smmla_s32(acc_3, qs_hi, q8s[1][i + 4]);
+                    acc_0 = smmla_s32::<HW>(acc_0, qs_lo, q8s[0][i]);
+                    acc_2 = smmla_s32::<HW>(acc_2, qs_lo, q8s[1][i]);
+                    acc_1 = smmla_s32::<HW>(acc_1, qs_hi, q8s[0][i + 4]);
+                    acc_3 = smmla_s32::<HW>(acc_3, qs_hi, q8s[1][i + 4]);
                 }
 
                 let scale_offset = cp * 2;
@@ -1576,6 +1853,16 @@ unsafe fn store_q5kx8_4x8_i8mm(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_8_q5kx8_q8k_8x4(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
+    vec_dot_8_q5kx8_q8k_8x4_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q5kx8_q8k_8x4_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ5Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
     debug_assert!(n.is_multiple_of(QK_K));
     let mut out = [0f32; 8];
     let m4b = vdupq_n_u8(0x0f);
@@ -1627,36 +1914,36 @@ unsafe fn vec_dot_8_q5kx8_q8k_8x4(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) 
                     let q5_hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5_col, 4), hbit_hi));
                     match i {
                         0 => {
-                            acc_lo[c] = sdot_laneq_s32::<0>(acc_lo[c], q5_lo, q8_qs[0]);
-                            acc_hi[c] = sdot_laneq_s32::<0>(acc_hi[c], q5_hi, q8_qs[2]);
+                            acc_lo[c] = sdot_laneq_s32::<0, HW>(acc_lo[c], q5_lo, q8_qs[0]);
+                            acc_hi[c] = sdot_laneq_s32::<0, HW>(acc_hi[c], q5_hi, q8_qs[2]);
                         }
                         1 => {
-                            acc_lo[c] = sdot_laneq_s32::<1>(acc_lo[c], q5_lo, q8_qs[0]);
-                            acc_hi[c] = sdot_laneq_s32::<1>(acc_hi[c], q5_hi, q8_qs[2]);
+                            acc_lo[c] = sdot_laneq_s32::<1, HW>(acc_lo[c], q5_lo, q8_qs[0]);
+                            acc_hi[c] = sdot_laneq_s32::<1, HW>(acc_hi[c], q5_hi, q8_qs[2]);
                         }
                         2 => {
-                            acc_lo[c] = sdot_laneq_s32::<2>(acc_lo[c], q5_lo, q8_qs[0]);
-                            acc_hi[c] = sdot_laneq_s32::<2>(acc_hi[c], q5_hi, q8_qs[2]);
+                            acc_lo[c] = sdot_laneq_s32::<2, HW>(acc_lo[c], q5_lo, q8_qs[0]);
+                            acc_hi[c] = sdot_laneq_s32::<2, HW>(acc_hi[c], q5_hi, q8_qs[2]);
                         }
                         3 => {
-                            acc_lo[c] = sdot_laneq_s32::<3>(acc_lo[c], q5_lo, q8_qs[0]);
-                            acc_hi[c] = sdot_laneq_s32::<3>(acc_hi[c], q5_hi, q8_qs[2]);
+                            acc_lo[c] = sdot_laneq_s32::<3, HW>(acc_lo[c], q5_lo, q8_qs[0]);
+                            acc_hi[c] = sdot_laneq_s32::<3, HW>(acc_hi[c], q5_hi, q8_qs[2]);
                         }
                         4 => {
-                            acc_lo[c] = sdot_laneq_s32::<0>(acc_lo[c], q5_lo, q8_qs[1]);
-                            acc_hi[c] = sdot_laneq_s32::<0>(acc_hi[c], q5_hi, q8_qs[3]);
+                            acc_lo[c] = sdot_laneq_s32::<0, HW>(acc_lo[c], q5_lo, q8_qs[1]);
+                            acc_hi[c] = sdot_laneq_s32::<0, HW>(acc_hi[c], q5_hi, q8_qs[3]);
                         }
                         5 => {
-                            acc_lo[c] = sdot_laneq_s32::<1>(acc_lo[c], q5_lo, q8_qs[1]);
-                            acc_hi[c] = sdot_laneq_s32::<1>(acc_hi[c], q5_hi, q8_qs[3]);
+                            acc_lo[c] = sdot_laneq_s32::<1, HW>(acc_lo[c], q5_lo, q8_qs[1]);
+                            acc_hi[c] = sdot_laneq_s32::<1, HW>(acc_hi[c], q5_hi, q8_qs[3]);
                         }
                         6 => {
-                            acc_lo[c] = sdot_laneq_s32::<2>(acc_lo[c], q5_lo, q8_qs[1]);
-                            acc_hi[c] = sdot_laneq_s32::<2>(acc_hi[c], q5_hi, q8_qs[3]);
+                            acc_lo[c] = sdot_laneq_s32::<2, HW>(acc_lo[c], q5_lo, q8_qs[1]);
+                            acc_hi[c] = sdot_laneq_s32::<2, HW>(acc_hi[c], q5_hi, q8_qs[3]);
                         }
                         _ => {
-                            acc_lo[c] = sdot_laneq_s32::<3>(acc_lo[c], q5_lo, q8_qs[1]);
-                            acc_hi[c] = sdot_laneq_s32::<3>(acc_hi[c], q5_hi, q8_qs[3]);
+                            acc_lo[c] = sdot_laneq_s32::<3, HW>(acc_lo[c], q5_lo, q8_qs[1]);
+                            acc_hi[c] = sdot_laneq_s32::<3, HW>(acc_hi[c], q5_hi, q8_qs[3]);
                         }
                     }
                 }
@@ -1691,8 +1978,18 @@ unsafe fn vec_dot_8_q5kx8_q8k_8x4(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) 
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "i8mm")]
+#[target_feature(enable = "dotprod,i8mm")]
 unsafe fn vec_dot_8_q5kx8_q8k_8x8(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
+    vec_dot_8_q5kx8_q8k_8x8_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q5kx8_q8k_8x8_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ5Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
     debug_assert!(n.is_multiple_of(QK_K));
     let mut out = [0f32; 8];
     let m4b = vdupq_n_u8(0x0f);
@@ -1748,8 +2045,8 @@ unsafe fn vec_dot_8_q5kx8_q8k_8x8(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) 
                     qh[cp][i] = vshrq_n_u8(qh[cp][i], 2);
                     let q5_lo = vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(q5_col, m4b), hbit_lo, 4));
                     let q5_hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5_col, 4), hbit_hi));
-                    acc_lo[cp] = sdot_acc(acc_lo[cp], q5_lo, q8_qs[i]);
-                    acc_hi[cp] = sdot_acc(acc_hi[cp], q5_hi, q8_qs[i + 4]);
+                    acc_lo[cp] = sdot_acc::<HW>(acc_lo[cp], q5_lo, q8_qs[i]);
+                    acc_hi[cp] = sdot_acc::<HW>(acc_hi[cp], q5_hi, q8_qs[i + 4]);
                 }
             }
 
@@ -1794,10 +2091,11 @@ unsafe fn vec_dot_8_q5kx8_q8k_8x8(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) 
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "dotprod")]
 fn vec_dot_8_q5kx8_q8k(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
     unsafe {
-        if crate::cpu::features::get().i8mm {
+        if has_i8mm() {
             vec_dot_8_q5kx8_q8k_8x8(n, xs, ys)
         } else {
             vec_dot_8_q5kx8_q8k_8x4(n, xs, ys)
@@ -1806,6 +2104,7 @@ fn vec_dot_8_q5kx8_q8k(n: usize, xs: &[BlockQ5Kx8], ys: &[BlockQ8K]) -> [f32; 8]
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 fn matmul_q5k_x8_gemv(
     (_m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -1865,6 +2164,7 @@ fn matmul_q5k_x8_gemv(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 pub(crate) fn matmul_q5k_x8(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -1873,11 +2173,10 @@ pub(crate) fn matmul_q5k_x8(
 ) -> crate::Result<()> {
     debug_assert!(k.is_multiple_of(QK_K));
     debug_assert!(n.is_multiple_of(8));
-    let features = crate::cpu::features::get();
-    if features.dotprod && m == 1 {
+    if m == 1 {
         return matmul_q5k_x8_gemv((m, k, n), lhs, repacked, dst);
     }
-    let use_i8mm = features.i8mm;
+    let use_i8mm = has_i8mm();
     debug_assert!(m.is_multiple_of(4));
     let k_in_blocks = k / QK_K;
     let n_groups = n / 8;
@@ -1970,6 +2269,20 @@ unsafe fn store_q6kx8_4x8(
     rhs: &[BlockQ6Kx8],
     k_in_blocks: usize,
 ) {
+    store_q6kx8_4x8_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q6kx8_4x8_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8Kx4],
+    rhs: &[BlockQ6Kx8],
+    k_in_blocks: usize,
+) {
     let m4b = vdupq_n_u8(0x0f);
     let mask_lo = vdupq_n_u8(0x03);
     let mask_hi = vdupq_n_u8(0x30);
@@ -2052,15 +2365,15 @@ unsafe fn store_q6kx8_4x8(
                         m32s,
                     );
 
-                    acc_lo[0] = sdot_laneq_s32::<0>(acc_lo[0], q6_0123_lo, q8_l);
-                    acc_lo[1] = sdot_laneq_s32::<1>(acc_lo[1], q6_0123_lo, q8_l);
-                    acc_lo[2] = sdot_laneq_s32::<2>(acc_lo[2], q6_0123_lo, q8_l);
-                    acc_lo[3] = sdot_laneq_s32::<3>(acc_lo[3], q6_0123_lo, q8_l);
+                    acc_lo[0] = sdot_laneq_s32::<0, HW>(acc_lo[0], q6_0123_lo, q8_l);
+                    acc_lo[1] = sdot_laneq_s32::<1, HW>(acc_lo[1], q6_0123_lo, q8_l);
+                    acc_lo[2] = sdot_laneq_s32::<2, HW>(acc_lo[2], q6_0123_lo, q8_l);
+                    acc_lo[3] = sdot_laneq_s32::<3, HW>(acc_lo[3], q6_0123_lo, q8_l);
 
-                    acc_hi[0] = sdot_laneq_s32::<0>(acc_hi[0], q6_0123_hi, q8_h);
-                    acc_hi[1] = sdot_laneq_s32::<1>(acc_hi[1], q6_0123_hi, q8_h);
-                    acc_hi[2] = sdot_laneq_s32::<2>(acc_hi[2], q6_0123_hi, q8_h);
-                    acc_hi[3] = sdot_laneq_s32::<3>(acc_hi[3], q6_0123_hi, q8_h);
+                    acc_hi[0] = sdot_laneq_s32::<0, HW>(acc_hi[0], q6_0123_hi, q8_h);
+                    acc_hi[1] = sdot_laneq_s32::<1, HW>(acc_hi[1], q6_0123_hi, q8_h);
+                    acc_hi[2] = sdot_laneq_s32::<2, HW>(acc_hi[2], q6_0123_hi, q8_h);
+                    acc_hi[3] = sdot_laneq_s32::<3, HW>(acc_hi[3], q6_0123_hi, q8_h);
 
                     let q6_4567_lo = vsubq_s8(
                         vreinterpretq_s8_u8(vorrq_u8(
@@ -2074,15 +2387,15 @@ unsafe fn store_q6kx8_4x8(
                         m32s,
                     );
 
-                    acc_lo[4] = sdot_laneq_s32::<0>(acc_lo[4], q6_4567_lo, q8_l);
-                    acc_lo[5] = sdot_laneq_s32::<1>(acc_lo[5], q6_4567_lo, q8_l);
-                    acc_lo[6] = sdot_laneq_s32::<2>(acc_lo[6], q6_4567_lo, q8_l);
-                    acc_lo[7] = sdot_laneq_s32::<3>(acc_lo[7], q6_4567_lo, q8_l);
+                    acc_lo[4] = sdot_laneq_s32::<0, HW>(acc_lo[4], q6_4567_lo, q8_l);
+                    acc_lo[5] = sdot_laneq_s32::<1, HW>(acc_lo[5], q6_4567_lo, q8_l);
+                    acc_lo[6] = sdot_laneq_s32::<2, HW>(acc_lo[6], q6_4567_lo, q8_l);
+                    acc_lo[7] = sdot_laneq_s32::<3, HW>(acc_lo[7], q6_4567_lo, q8_l);
 
-                    acc_hi[4] = sdot_laneq_s32::<0>(acc_hi[4], q6_4567_hi, q8_h);
-                    acc_hi[5] = sdot_laneq_s32::<1>(acc_hi[5], q6_4567_hi, q8_h);
-                    acc_hi[6] = sdot_laneq_s32::<2>(acc_hi[6], q6_4567_hi, q8_h);
-                    acc_hi[7] = sdot_laneq_s32::<3>(acc_hi[7], q6_4567_hi, q8_h);
+                    acc_hi[4] = sdot_laneq_s32::<0, HW>(acc_hi[4], q6_4567_hi, q8_h);
+                    acc_hi[5] = sdot_laneq_s32::<1, HW>(acc_hi[5], q6_4567_hi, q8_h);
+                    acc_hi[6] = sdot_laneq_s32::<2, HW>(acc_hi[6], q6_4567_hi, q8_h);
+                    acc_hi[7] = sdot_laneq_s32::<3, HW>(acc_hi[7], q6_4567_hi, q8_h);
                 }
 
                 let scale_idx_l = half * 8 + sb;
@@ -2145,6 +2458,20 @@ unsafe fn store_q6kx8_4x8(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "i8mm")]
 unsafe fn store_q6kx8_4x8_i8mm(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8Kx4],
+    rhs: &[BlockQ6Kx8],
+    k_in_blocks: usize,
+) {
+    store_q6kx8_4x8_i8mm_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q6kx8_4x8_i8mm_kernel<const HW: bool>(
     dst: *mut f32,
     n: usize,
     row: usize,
@@ -2218,14 +2545,14 @@ unsafe fn store_q6kx8_4x8_i8mm(
                         m32s,
                     );
 
-                    let mut sb_acc_0l = smmla_s32(vdupq_n_s32(0), q6_l0, q8_l_01[0]);
-                    sb_acc_0l = smmla_s32(sb_acc_0l, q6_l1, q8_l_01[1]);
-                    let mut sb_acc_0h = smmla_s32(vdupq_n_s32(0), q6_h0, q8_h_01[0]);
-                    sb_acc_0h = smmla_s32(sb_acc_0h, q6_h1, q8_h_01[1]);
-                    let mut sb_acc_1l = smmla_s32(vdupq_n_s32(0), q6_l0, q8_l_23[0]);
-                    sb_acc_1l = smmla_s32(sb_acc_1l, q6_l1, q8_l_23[1]);
-                    let mut sb_acc_1h = smmla_s32(vdupq_n_s32(0), q6_h0, q8_h_23[0]);
-                    sb_acc_1h = smmla_s32(sb_acc_1h, q6_h1, q8_h_23[1]);
+                    let mut sb_acc_0l = smmla_s32::<HW>(vdupq_n_s32(0), q6_l0, q8_l_01[0]);
+                    sb_acc_0l = smmla_s32::<HW>(sb_acc_0l, q6_l1, q8_l_01[1]);
+                    let mut sb_acc_0h = smmla_s32::<HW>(vdupq_n_s32(0), q6_h0, q8_h_01[0]);
+                    sb_acc_0h = smmla_s32::<HW>(sb_acc_0h, q6_h1, q8_h_01[1]);
+                    let mut sb_acc_1l = smmla_s32::<HW>(vdupq_n_s32(0), q6_l0, q8_l_23[0]);
+                    sb_acc_1l = smmla_s32::<HW>(sb_acc_1l, q6_l1, q8_l_23[1]);
+                    let mut sb_acc_1h = smmla_s32::<HW>(vdupq_n_s32(0), q6_h0, q8_h_23[0]);
+                    sb_acc_1h = smmla_s32::<HW>(sb_acc_1h, q6_h1, q8_h_23[1]);
 
                     let scale_idx_l = half * 8 + sb;
                     let scale_idx_h = half * 8 + sb + 4;
@@ -2306,8 +2633,18 @@ unsafe fn load_i32x4(a: i32, b: i32, c: i32, d: i32) -> int32x4_t {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "i8mm")]
+#[target_feature(enable = "dotprod,i8mm")]
 unsafe fn vec_dot_8_q6kx8_q8k_8x8(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
+    vec_dot_8_q6kx8_q8k_8x8_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q6kx8_q8k_8x8_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ6Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
     debug_assert!(n.is_multiple_of(QK_K));
     let mut out = [0f32; 8];
     let m4b = vdupq_n_u8(0x0f);
@@ -2402,11 +2739,11 @@ unsafe fn vec_dot_8_q6kx8_q8k_8x8(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) 
                         vandq_u8(q6_qh[cp + 4], mask_hi),
                     ));
                     let mut sb_acc_l = vdupq_n_s32(0);
-                    sb_acc_l = sdot_acc(sb_acc_l, q6_l0, q8_l[0]);
-                    sb_acc_l = sdot_acc(sb_acc_l, q6_l1, q8_l[1]);
+                    sb_acc_l = sdot_acc::<HW>(sb_acc_l, q6_l0, q8_l[0]);
+                    sb_acc_l = sdot_acc::<HW>(sb_acc_l, q6_l1, q8_l[1]);
                     let mut sb_acc_h = vdupq_n_s32(0);
-                    sb_acc_h = sdot_acc(sb_acc_h, q6_h0, q8_h[0]);
-                    sb_acc_h = sdot_acc(sb_acc_h, q6_h1, q8_h[1]);
+                    sb_acc_h = sdot_acc::<HW>(sb_acc_h, q6_h0, q8_h[0]);
+                    sb_acc_h = sdot_acc::<HW>(sb_acc_h, q6_h1, q8_h[1]);
                     let sum_l = vpadd_s32(vget_low_s32(sb_acc_l), vget_high_s32(sb_acc_l));
                     let sum_h = vpadd_s32(vget_low_s32(sb_acc_h), vget_high_s32(sb_acc_h));
                     let scale_idx_l = half * 8 + sb;
@@ -2445,6 +2782,16 @@ unsafe fn vec_dot_8_q6kx8_q8k_8x8(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_8_q6kx8_q8k_8x4(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
+    vec_dot_8_q6kx8_q8k_8x4_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q6kx8_q8k_8x4_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ6Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
     debug_assert!(n.is_multiple_of(QK_K));
     let mut out = [0f32; 8];
     let m4b = vdupq_n_u8(0x0f);
@@ -2538,8 +2885,8 @@ unsafe fn vec_dot_8_q6kx8_q8k_8x4(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) 
                             vshrq_n_u8(q6_ql[idx], 4),
                             vandq_u8(q6_qh[idx], mask_hi),
                         ));
-                        sb_acc_l = sdot_acc(sb_acc_l, q6_l, q8_l[chunk]);
-                        sb_acc_h = sdot_acc(sb_acc_h, q6_h, q8_h[chunk]);
+                        sb_acc_l = sdot_acc::<HW>(sb_acc_l, q6_l, q8_l[chunk]);
+                        sb_acc_h = sdot_acc::<HW>(sb_acc_h, q6_h, q8_h[chunk]);
                     }
 
                     let scale_idx_l = half * 8 + sb;
@@ -2580,10 +2927,11 @@ unsafe fn vec_dot_8_q6kx8_q8k_8x4(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) 
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "dotprod")]
 pub(crate) fn vec_dot_8_q6kx8_q8k(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
     unsafe {
-        if crate::cpu::features::get().i8mm {
+        if has_i8mm() {
             vec_dot_8_q6kx8_q8k_8x8(n, xs, ys)
         } else {
             vec_dot_8_q6kx8_q8k_8x4(n, xs, ys)
@@ -2592,6 +2940,7 @@ pub(crate) fn vec_dot_8_q6kx8_q8k(n: usize, xs: &[BlockQ6Kx8], ys: &[BlockQ8K]) 
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 fn matmul_q6k_x8_gemv(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -2652,6 +3001,7 @@ fn matmul_q6k_x8_gemv(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 pub(crate) fn matmul_q6k_x8(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -2660,11 +3010,10 @@ pub(crate) fn matmul_q6k_x8(
 ) -> crate::Result<()> {
     debug_assert!(k.is_multiple_of(QK_K));
     debug_assert!(n.is_multiple_of(8));
-    let features = crate::cpu::features::get();
-    if features.dotprod && m == 1 {
+    if m == 1 {
         return matmul_q6k_x8_gemv((m, k, n), lhs, repacked, dst);
     }
-    let use_i8mm = features.i8mm;
+    let use_i8mm = has_i8mm();
     debug_assert!(m.is_multiple_of(4));
     let k_in_blocks = k / QK_K;
     let n_groups = n / 8;
@@ -2757,6 +3106,20 @@ unsafe fn store_q8_0x4_4x4(
     rhs: &[BlockQ8_0x4],
     k_in_blocks: usize,
 ) {
+    store_q8_0x4_4x4_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q8_0x4_4x4_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8_0x4],
+    rhs: &[BlockQ8_0x4],
+    k_in_blocks: usize,
+) {
     let mut sum0 = vdupq_n_f32(0.);
     let mut sum1 = vdupq_n_f32(0.);
     let mut sum2 = vdupq_n_f32(0.);
@@ -2786,10 +3149,10 @@ unsafe fn store_q8_0x4_4x4(
 
         macro_rules! dot_rows {
             ($xv:expr, $yv:expr) => {{
-                ret0 = sdot_laneq_s32::<0>(ret0, $xv, $yv);
-                ret1 = sdot_laneq_s32::<1>(ret1, $xv, $yv);
-                ret2 = sdot_laneq_s32::<2>(ret2, $xv, $yv);
-                ret3 = sdot_laneq_s32::<3>(ret3, $xv, $yv);
+                ret0 = sdot_laneq_s32::<0, HW>(ret0, $xv, $yv);
+                ret1 = sdot_laneq_s32::<1, HW>(ret1, $xv, $yv);
+                ret2 = sdot_laneq_s32::<2, HW>(ret2, $xv, $yv);
+                ret3 = sdot_laneq_s32::<3, HW>(ret3, $xv, $yv);
             }};
         }
 
@@ -2822,6 +3185,16 @@ unsafe fn store_q8_0x4_4x4(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_4_q8_0x4_q8_0_4x4(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
+    vec_dot_4_q8_0x4_q8_0_4x4_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q8_0x4_q8_0_4x4_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ8_0x4],
+    ys: &[BlockQ8_0],
+) -> [f32; 4] {
     debug_assert!(n.is_multiple_of(QK8_0));
     let mut out = [0f32; 4];
     let mut acc = vdupq_n_f32(0.);
@@ -2835,14 +3208,14 @@ unsafe fn vec_dot_4_q8_0x4_q8_0_4x4(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_
         let x1 = vld1q_s8_x4(x.qs.as_ptr().add(64));
         let mut ret = vdupq_n_s32(0);
 
-        ret = sdot_laneq_s32::<0>(ret, x0.0, y0);
-        ret = sdot_laneq_s32::<1>(ret, x0.1, y0);
-        ret = sdot_laneq_s32::<2>(ret, x0.2, y0);
-        ret = sdot_laneq_s32::<3>(ret, x0.3, y0);
-        ret = sdot_laneq_s32::<0>(ret, x1.0, y1);
-        ret = sdot_laneq_s32::<1>(ret, x1.1, y1);
-        ret = sdot_laneq_s32::<2>(ret, x1.2, y1);
-        ret = sdot_laneq_s32::<3>(ret, x1.3, y1);
+        ret = sdot_laneq_s32::<0, HW>(ret, x0.0, y0);
+        ret = sdot_laneq_s32::<1, HW>(ret, x0.1, y0);
+        ret = sdot_laneq_s32::<2, HW>(ret, x0.2, y0);
+        ret = sdot_laneq_s32::<3, HW>(ret, x0.3, y0);
+        ret = sdot_laneq_s32::<0, HW>(ret, x1.0, y1);
+        ret = sdot_laneq_s32::<1, HW>(ret, x1.1, y1);
+        ret = sdot_laneq_s32::<2, HW>(ret, x1.2, y1);
+        ret = sdot_laneq_s32::<3, HW>(ret, x1.3, y1);
 
         acc = vmlaq_f32(acc, vcvtq_f32_s32(ret), vmulq_f32(ad, bd));
     }
@@ -2854,6 +3227,16 @@ unsafe fn vec_dot_4_q8_0x4_q8_0_4x4(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn vec_dot_4_q8_0x4_q8_0_4x8(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
+    vec_dot_4_q8_0x4_q8_0_4x8_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q8_0x4_q8_0_4x8_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ8_0x4],
+    ys: &[BlockQ8_0],
+) -> [f32; 4] {
     debug_assert!(n.is_multiple_of(QK8_0));
     let mut out = [0f32; 4];
     let mut acc = vdupq_n_f32(0.);
@@ -2870,14 +3253,14 @@ unsafe fn vec_dot_4_q8_0x4_q8_0_4x8(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_
         let mut ret0 = vdupq_n_s32(0);
         let mut ret1 = vdupq_n_s32(0);
 
-        ret0 = sdot_acc(ret0, x0.0, a0);
-        ret1 = sdot_acc(ret1, x0.1, a0);
-        ret0 = sdot_acc(ret0, x0.2, a1);
-        ret1 = sdot_acc(ret1, x0.3, a1);
-        ret0 = sdot_acc(ret0, x1.0, a2);
-        ret1 = sdot_acc(ret1, x1.1, a2);
-        ret0 = sdot_acc(ret0, x1.2, a3);
-        ret1 = sdot_acc(ret1, x1.3, a3);
+        ret0 = sdot_acc::<HW>(ret0, x0.0, a0);
+        ret1 = sdot_acc::<HW>(ret1, x0.1, a0);
+        ret0 = sdot_acc::<HW>(ret0, x0.2, a1);
+        ret1 = sdot_acc::<HW>(ret1, x0.3, a1);
+        ret0 = sdot_acc::<HW>(ret0, x1.0, a2);
+        ret1 = sdot_acc::<HW>(ret1, x1.1, a2);
+        ret0 = sdot_acc::<HW>(ret0, x1.2, a3);
+        ret1 = sdot_acc::<HW>(ret1, x1.3, a3);
 
         let ret = vpaddq_s32(ret0, ret1);
         acc = vmlaq_f32(acc, vcvtq_f32_s32(ret), vmulq_f32(ad, bd));
@@ -2888,10 +3271,11 @@ unsafe fn vec_dot_4_q8_0x4_q8_0_4x8(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "dotprod")]
 pub(crate) fn vec_dot_4_q8_0x4_q8_0(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_0]) -> [f32; 4] {
     unsafe {
-        if crate::cpu::features::get().i8mm {
+        if has_i8mm() {
             vec_dot_4_q8_0x4_q8_0_4x8(n, xs, ys)
         } else {
             vec_dot_4_q8_0x4_q8_0_4x4(n, xs, ys)
@@ -2900,6 +3284,7 @@ pub(crate) fn vec_dot_4_q8_0x4_q8_0(n: usize, xs: &[BlockQ8_0x4], ys: &[BlockQ8_
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 fn matmul_q8_0_x4_gemv(
     (_m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -3046,6 +3431,20 @@ unsafe fn store_q8_0x4_4x4_i8mm(
     rhs: &[BlockQ8_0x4],
     k_in_blocks: usize,
 ) {
+    store_q8_0x4_4x4_i8mm_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q8_0x4_4x4_i8mm_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8_0x4],
+    rhs: &[BlockQ8_0x4],
+    k_in_blocks: usize,
+) {
     let mut sum0 = vdupq_n_f32(0.);
     let mut sum1 = vdupq_n_f32(0.);
     let mut sum2 = vdupq_n_f32(0.);
@@ -3080,10 +3479,10 @@ unsafe fn store_q8_0x4_4x4_i8mm(
             let b01 = vld1q_s8(x.qs.as_ptr().add(offset));
             let b23 = vld1q_s8(x.qs.as_ptr().add(offset + 16));
 
-            acc00 = smmla_s32(acc00, a01, b01);
-            acc01 = smmla_s32(acc01, a01, b23);
-            acc10 = smmla_s32(acc10, a23, b01);
-            acc11 = smmla_s32(acc11, a23, b23);
+            acc00 = smmla_s32::<HW>(acc00, a01, b01);
+            acc01 = smmla_s32::<HW>(acc01, a01, b23);
+            acc10 = smmla_s32::<HW>(acc10, a23, b01);
+            acc11 = smmla_s32::<HW>(acc11, a23, b23);
         }
 
         let row0 = vcombine_s32(vget_low_s32(acc00), vget_low_s32(acc01));
@@ -3177,8 +3576,29 @@ pub(crate) fn matmul_q8_0_x4_i8mm(
     })
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q8k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q8k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q8k_q8k_sdot(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q8k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q8k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ8K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q8k_q8k: {n} is not divisible by {QK_K}"
@@ -3193,7 +3613,7 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
             for i in (0..QK_K).step_by(16) {
                 let xs = vld1q_s8(xs.add(i));
                 let ys = vld1q_s8(ys.add(i));
-                let xy = vdotq_s32(xs, ys);
+                let xy = vdotq_s32::<HW>(xs, ys);
                 sum_i = vaddq_s32(sum_i, xy)
             }
             sumf += vaddvq_s32(sum_i) as f32 * scale
@@ -3202,8 +3622,29 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
     sumf
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q6k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q6k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q6k_q8k_sdot(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q6k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q6k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ6K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q6k_q8k: {n} is not divisible by {QK_K}"
@@ -3264,14 +3705,14 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
                 let q6bytes_2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6bits.2, m4b), q6h_2));
                 let q6bytes_3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6bits.3, m4b), q6h_3));
 
-                let p0 = vdotq_s32(q6bytes_0, q8bytes.0);
-                let p1 = vdotq_s32(q6bytes_1, q8bytes.1);
+                let p0 = vdotq_s32::<HW>(q6bytes_0, q8bytes.0);
+                let p1 = vdotq_s32::<HW>(q6bytes_1, q8bytes.1);
                 let (scale0, scale1) = (*scale as i32, *scale.add(1) as i32);
                 isum += vaddvq_s32(p0) * scale0 + vaddvq_s32(p1) * scale1;
                 scale = scale.add(2);
 
-                let p2 = vdotq_s32(q6bytes_2, q8bytes.2);
-                let p3 = vdotq_s32(q6bytes_3, q8bytes.3);
+                let p2 = vdotq_s32::<HW>(q6bytes_2, q8bytes.2);
+                let p3 = vdotq_s32::<HW>(q6bytes_3, q8bytes.3);
                 let (scale0, scale1) = (*scale as i32, *scale.add(1) as i32);
                 isum += vaddvq_s32(p2) * scale0 + vaddvq_s32(p3) * scale1;
                 scale = scale.add(2);
@@ -3293,14 +3734,14 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
                 let q6bytes_2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6bits.2, 4), q6h_2));
                 let q6bytes_3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6bits.3, 4), q6h_3));
 
-                let p0 = vdotq_s32(q6bytes_0, q8bytes.0);
-                let p1 = vdotq_s32(q6bytes_1, q8bytes.1);
+                let p0 = vdotq_s32::<HW>(q6bytes_0, q8bytes.0);
+                let p1 = vdotq_s32::<HW>(q6bytes_1, q8bytes.1);
                 let (scale0, scale1) = (*scale as i32, *scale.add(1) as i32);
                 isum += vaddvq_s32(p0) * scale0 + vaddvq_s32(p1) * scale1;
                 scale = scale.add(2);
 
-                let p2 = vdotq_s32(q6bytes_2, q8bytes.2);
-                let p3 = vdotq_s32(q6bytes_3, q8bytes.3);
+                let p2 = vdotq_s32::<HW>(q6bytes_2, q8bytes.2);
+                let p3 = vdotq_s32::<HW>(q6bytes_3, q8bytes.3);
                 let (scale0, scale1) = (*scale as i32, *scale.add(1) as i32);
                 isum += vaddvq_s32(p2) * scale0 + vaddvq_s32(p3) * scale1;
                 scale = scale.add(2);
@@ -3312,8 +3753,39 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
 }
 
 /// Four Q6K dot products sharing one Q8K load.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_4_q6k_q8k(
+    n: usize,
+    xs0: &[BlockQ6K],
+    xs1: &[BlockQ6K],
+    xs2: &[BlockQ6K],
+    xs3: &[BlockQ6K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    if has_dotprod() {
+        unsafe { vec_dot_4_q6k_q8k_sdot(n, xs0, xs1, xs2, xs3, ys) }
+    } else {
+        unsafe { vec_dot_4_q6k_q8k_kernel::<false>(n, xs0, xs1, xs2, xs3, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_4_q6k_q8k_sdot(
+    n: usize,
+    xs0: &[BlockQ6K],
+    xs1: &[BlockQ6K],
+    xs2: &[BlockQ6K],
+    xs3: &[BlockQ6K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    vec_dot_4_q6k_q8k_kernel::<true>(n, xs0, xs1, xs2, xs3, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q6k_q8k_kernel<const HW: bool>(
     n: usize,
     xs0: &[BlockQ6K],
     xs1: &[BlockQ6K],
@@ -3420,14 +3892,14 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                         let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.2, m4b), qh10));
                         let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.3, m4b), qh11));
 
-                        let p0 = vdotq_s32(q6b0, q8lo.0);
-                        let p1 = vdotq_s32(q6b1, q8lo.1);
+                        let p0 = vdotq_s32::<HW>(q6b0, q8lo.0);
+                        let p1 = vdotq_s32::<HW>(q6b1, q8lo.1);
                         $isum +=
                             vaddvq_s32(p0) * (*$sc as i32) + vaddvq_s32(p1) * (*$sc.add(1) as i32);
                         $sc = $sc.add(2);
 
-                        let p2 = vdotq_s32(q6b2, q8lo.2);
-                        let p3 = vdotq_s32(q6b3, q8lo.3);
+                        let p2 = vdotq_s32::<HW>(q6b2, q8lo.2);
+                        let p3 = vdotq_s32::<HW>(q6b3, q8lo.3);
                         $isum +=
                             vaddvq_s32(p2) * (*$sc as i32) + vaddvq_s32(p3) * (*$sc.add(1) as i32);
                         $sc = $sc.add(2);
@@ -3443,14 +3915,14 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                         let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.2, 4), qh30));
                         let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.3, 4), qh31));
 
-                        let p0 = vdotq_s32(q6b0, q8hi.0);
-                        let p1 = vdotq_s32(q6b1, q8hi.1);
+                        let p0 = vdotq_s32::<HW>(q6b0, q8hi.0);
+                        let p1 = vdotq_s32::<HW>(q6b1, q8hi.1);
                         $isum +=
                             vaddvq_s32(p0) * (*$sc as i32) + vaddvq_s32(p1) * (*$sc.add(1) as i32);
                         $sc = $sc.add(2);
 
-                        let p2 = vdotq_s32(q6b2, q8hi.2);
-                        let p3 = vdotq_s32(q6b3, q8hi.3);
+                        let p2 = vdotq_s32::<HW>(q6b2, q8hi.2);
+                        let p3 = vdotq_s32::<HW>(q6b3, q8hi.3);
                         $isum +=
                             vaddvq_s32(p2) * (*$sc as i32) + vaddvq_s32(p3) * (*$sc.add(1) as i32);
                         $sc = $sc.add(2);
@@ -3473,8 +3945,29 @@ pub(crate) fn vec_dot_4_q6k_q8k(
     (sum0, sum1, sum2, sum3)
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q5k_q8k(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q5k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q5k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q5k_q8k_sdot(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q5k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q5k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ5K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q5k_q8k: {n} is not divisible by {QK_K}"
@@ -3542,13 +4035,13 @@ pub(crate) fn vec_dot_q5k_q8k(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32
                 let q5bytes_2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.0, 4), q5h_2));
                 let q5bytes_3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.1, 4), q5h_3));
 
-                let p0 = vdotq_s32(q5bytes_0, q8bytes.0);
-                let p1 = vdotq_s32(q5bytes_1, q8bytes.1);
+                let p0 = vdotq_s32::<HW>(q5bytes_0, q8bytes.0);
+                let p1 = vdotq_s32::<HW>(q5bytes_1, q8bytes.1);
                 sumi += vaddvq_s32(vaddq_s32(p0, p1)) * *scales as i32;
                 scales = scales.add(1);
 
-                let p2 = vdotq_s32(q5bytes_2, q8bytes.2);
-                let p3 = vdotq_s32(q5bytes_3, q8bytes.3);
+                let p2 = vdotq_s32::<HW>(q5bytes_2, q8bytes.2);
+                let p3 = vdotq_s32::<HW>(q5bytes_3, q8bytes.3);
                 sumi += vaddvq_s32(vaddq_s32(p2, p3)) * *scales as i32;
                 scales = scales.add(1);
             }
@@ -3558,8 +4051,29 @@ pub(crate) fn vec_dot_q5k_q8k(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32
     sumf
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q4k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q4k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q4k_q8k_sdot(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q4k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q4k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q4k_q8k: {n} is not divisible by {QK_K}"
@@ -3619,8 +4133,8 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
                     vreinterpretq_s8_u8(vandq_u8(q4bits.0, m4b)),
                     vreinterpretq_s8_u8(vandq_u8(q4bits.1, m4b)),
                 );
-                let p0 = vdotq_s32(q4bytes.0, q8bytes.0);
-                let p1 = vdotq_s32(q4bytes.1, q8bytes.1);
+                let p0 = vdotq_s32::<HW>(q4bytes.0, q8bytes.0);
+                let p1 = vdotq_s32::<HW>(q4bytes.1, q8bytes.1);
                 sumi1 += vaddvq_s32(vaddq_s32(p0, p1)) * scales[2 * j] as i32;
 
                 let q8bytes = vld1q_s8_x2(q8);
@@ -3629,8 +4143,8 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
                     vreinterpretq_s8_u8(vshrq_n_u8(q4bits.0, 4)),
                     vreinterpretq_s8_u8(vshrq_n_u8(q4bits.1, 4)),
                 );
-                let p2 = vdotq_s32(q4bytes.0, q8bytes.0);
-                let p3 = vdotq_s32(q4bytes.1, q8bytes.1);
+                let p2 = vdotq_s32::<HW>(q4bytes.0, q8bytes.0);
+                let p3 = vdotq_s32::<HW>(q4bytes.1, q8bytes.1);
                 sumi2 += vaddvq_s32(vaddq_s32(p2, p3)) * scales[2 * j + 1] as i32;
             }
             sumf += d * (sumi1 + sumi2) as f32;
@@ -3640,8 +4154,39 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
 }
 
 /// Four Q4K dot products sharing one Q8K load.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_4_q4k_q8k(
+    n: usize,
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    xs2: &[BlockQ4K],
+    xs3: &[BlockQ4K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    if has_dotprod() {
+        unsafe { vec_dot_4_q4k_q8k_sdot(n, xs0, xs1, xs2, xs3, ys) }
+    } else {
+        unsafe { vec_dot_4_q4k_q8k_kernel::<false>(n, xs0, xs1, xs2, xs3, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_4_q4k_q8k_sdot(
+    n: usize,
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    xs2: &[BlockQ4K],
+    xs3: &[BlockQ4K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    vec_dot_4_q4k_q8k_kernel::<true>(n, xs0, xs1, xs2, xs3, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_4_q4k_q8k_kernel<const HW: bool>(
     n: usize,
     xs0: &[BlockQ4K],
     xs1: &[BlockQ4K],
@@ -3699,7 +4244,7 @@ pub(crate) fn vec_dot_4_q4k_q8k(
             );
             $vsum1 = vmlaq_n_s32(
                 $vsum1,
-                vdotq_s32_pair(q4lo.0, $q8lo.0, q4lo.1, $q8lo.1),
+                vdotq_s32_pair::<HW>(q4lo.0, $q8lo.0, q4lo.1, $q8lo.1),
                 $sc[2 * $j] as i32,
             );
             let q4hi = int8x16x2_t(
@@ -3708,7 +4253,7 @@ pub(crate) fn vec_dot_4_q4k_q8k(
             );
             $vsum2 = vmlaq_n_s32(
                 $vsum2,
-                vdotq_s32_pair(q4hi.0, $q8hi.0, q4hi.1, $q8hi.1),
+                vdotq_s32_pair::<HW>(q4hi.0, $q8hi.0, q4hi.1, $q8hi.1),
                 $sc[2 * $j + 1] as i32,
             );
         };
@@ -3796,8 +4341,29 @@ pub(crate) fn vec_dot_4_q4k_q8k(
     (sum0, sum1, sum2, sum3)
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q3k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q3k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q3k_q8k_sdot(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q3k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q3k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ3K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q3k_q8k: {n} is not divisible by {QK_K}"
@@ -3867,10 +4433,10 @@ pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32
                     vreinterpretq_s8_u8(q3h_3),
                 );
 
-                let p0 = vdotq_s32(q3bytes_0, q8bytes_1.0);
-                let p1 = vdotq_s32(q3bytes_1, q8bytes_1.1);
-                let p2 = vdotq_s32(q3bytes_2, q8bytes_1.2);
-                let p3 = vdotq_s32(q3bytes_3, q8bytes_1.3);
+                let p0 = vdotq_s32::<HW>(q3bytes_0, q8bytes_1.0);
+                let p1 = vdotq_s32::<HW>(q3bytes_1, q8bytes_1.1);
+                let p2 = vdotq_s32::<HW>(q3bytes_2, q8bytes_1.2);
+                let p3 = vdotq_s32::<HW>(q3bytes_3, q8bytes_1.3);
                 isum += vaddvq_s32(p0) * *scale as i32
                     + vaddvq_s32(p1) * *scale.add(1) as i32
                     + vaddvq_s32(p2) * *scale.add(2) as i32
@@ -3899,10 +4465,10 @@ pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32
                     vreinterpretq_s8_u8(q3h_3),
                 );
 
-                let p0 = vdotq_s32(q3bytes_0, q8bytes_2.0);
-                let p1 = vdotq_s32(q3bytes_1, q8bytes_2.1);
-                let p2 = vdotq_s32(q3bytes_2, q8bytes_2.2);
-                let p3 = vdotq_s32(q3bytes_3, q8bytes_2.3);
+                let p0 = vdotq_s32::<HW>(q3bytes_0, q8bytes_2.0);
+                let p1 = vdotq_s32::<HW>(q3bytes_1, q8bytes_2.1);
+                let p2 = vdotq_s32::<HW>(q3bytes_2, q8bytes_2.2);
+                let p3 = vdotq_s32::<HW>(q3bytes_3, q8bytes_2.3);
                 isum += vaddvq_s32(p0) * *scale as i32
                     + vaddvq_s32(p1) * *scale.add(1) as i32
                     + vaddvq_s32(p2) * *scale.add(2) as i32
@@ -3920,8 +4486,29 @@ pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32
     sumf
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn vec_dot_q2k_q8k(n: usize, xs: &[BlockQ2K], ys: &[BlockQ8K]) -> f32 {
+    if has_dotprod() {
+        unsafe { vec_dot_q2k_q8k_sdot(n, xs, ys) }
+    } else {
+        unsafe { vec_dot_q2k_q8k_kernel::<false>(n, xs, ys) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q2k_q8k_sdot(n: usize, xs: &[BlockQ2K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q2k_q8k_kernel::<true>(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_q2k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ2K],
+    ys: &[BlockQ8K],
+) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q2k_q8k: {n} is not divisible by {QK_K}"
@@ -3975,25 +4562,25 @@ pub(crate) fn vec_dot_q2k_q8k(n: usize, xs: &[BlockQ2K], ys: &[BlockQ8K]) -> f32
                     vreinterpretq_s8_u8(vandq_u8(q2bits.0, m3)),
                     vreinterpretq_s8_u8(vandq_u8(q2bits.1, m3)),
                 );
-                isum += multiply_accum_with_scale(&aux, is, 0, q2bytes, q8bytes);
+                isum += multiply_accum_with_scale::<HW>(&aux, is, 0, q2bytes, q8bytes);
 
                 let q8bytes = vld1q_s8_x2(q8);
                 q8 = q8.add(32);
                 q2bytes.0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 2), m3));
                 q2bytes.1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 2), m3));
-                isum += multiply_accum_with_scale(&aux, is, 2, q2bytes, q8bytes);
+                isum += multiply_accum_with_scale::<HW>(&aux, is, 2, q2bytes, q8bytes);
 
                 let q8bytes = vld1q_s8_x2(q8);
                 q8 = q8.add(32);
                 q2bytes.0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 4), m3));
                 q2bytes.1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 4), m3));
-                isum += multiply_accum_with_scale(&aux, is, 4, q2bytes, q8bytes);
+                isum += multiply_accum_with_scale::<HW>(&aux, is, 4, q2bytes, q8bytes);
 
                 let q8bytes = vld1q_s8_x2(q8);
                 q8 = q8.add(32);
                 q2bytes.0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.0, 6), m3));
                 q2bytes.1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.1, 6), m3));
-                isum += multiply_accum_with_scale(&aux, is, 6, q2bytes, q8bytes);
+                isum += multiply_accum_with_scale::<HW>(&aux, is, 6, q2bytes, q8bytes);
 
                 is += 8;
             }
@@ -4082,24 +4669,34 @@ pub(crate) fn quantize_row_q8k(xs: &[f32], ys: &mut [BlockQ8K]) {
 }
 
 #[inline(always)]
-unsafe fn multiply_accum_with_scale(
+unsafe fn multiply_accum_with_scale<const HW: bool>(
     aux: &[u8; 16],
     is: usize,
     index: usize,
     q2bytes: int8x16x2_t,
     q8bytes: int8x16x2_t,
 ) -> i32 {
-    let p1 = vdotq_s32(q2bytes.0, q8bytes.0);
-    let p2 = vdotq_s32(q2bytes.1, q8bytes.1);
+    let p1 = vdotq_s32::<HW>(q2bytes.0, q8bytes.0);
+    let p2 = vdotq_s32::<HW>(q2bytes.1, q8bytes.1);
     vaddvq_s32(p1) * aux[is + index] as i32 + vaddvq_s32(p2) * aux[is + 1 + index] as i32
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub(crate) fn vec_dot_8_q4k_q8k(n: usize, xs: &[BlockQ4Kx8], ys: &[BlockQ8K]) -> [f32; 8] {
-    debug_assert!(n.is_multiple_of(QK_K));
-    let mut out = [0f32; 8];
+    unsafe { vec_dot_8_q4k_q8k_kernel::<true>(n, xs, ys) }
+}
 
+/// One Q4_K block of eight packed columns against one row's Q8_K block, added into the
+/// row's accumulators (columns 0..4 and 4..8): the step of the gemv, and of the 4-row tile.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q4kx8_q8k_block<const HW: bool>(
+    q4: &BlockQ4Kx8,
+    q8: &BlockQ8K,
+    vacc_0: &mut float32x4_t,
+    vacc_1: &mut float32x4_t,
+) {
     #[inline(always)]
     unsafe fn load_f16x4(ptr: *const half::f16) -> float32x4_t {
         let raw = vld1_u64(ptr as *const u64);
@@ -4113,122 +4710,214 @@ pub(crate) fn vec_dot_8_q4k_q8k(n: usize, xs: &[BlockQ4Kx8], ys: &[BlockQ8K]) ->
         result
     }
 
-    unsafe {
-        let mut vacc_0 = vdupq_n_f32(0.0f32);
-        let mut vacc_1 = vdupq_n_f32(0.0f32);
-        let m4b = vdupq_n_u8(0x0f);
-        for (q4, q8) in xs.iter().zip(ys.iter()) {
-            let q8d = q8.d;
-            let q8d_v = vdupq_n_f32(q8d);
-            let sb_scale_0 = vmulq_f32(load_f16x4(q4.d.as_ptr()), q8d_v);
-            let sb_scale_1 = vmulq_f32(load_f16x4(q4.d.as_ptr().add(4)), q8d_v);
-            let sb_min_0 = vmulq_f32(load_f16x4(q4.dmin.as_ptr()), q8d_v);
-            let sb_min_1 = vmulq_f32(load_f16x4(q4.dmin.as_ptr().add(4)), q8d_v);
-            let bsums = vpaddq_s16(
-                vld1q_s16(q8.bsums.as_ptr()),
-                vld1q_s16(q8.bsums.as_ptr().add(8)),
-            );
-            let mut bias_0 = vdupq_n_s32(0);
-            let mut bias_1 = vdupq_n_s32(0);
-            macro_rules! process_sb {
-                ($sb:literal) => {{
-                    let (mins0, sc0) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24));
-                    let (mins1, sc1) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24 + 12));
-                    let q8p = q8.qs.as_ptr().add($sb * 64);
-                    let q8_0 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p as *const i64));
-                    let q8_1 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(8) as *const i64));
-                    let q8_2 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(16) as *const i64));
-                    let q8_3 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(24) as *const i64));
-                    let q8_4 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(32) as *const i64));
-                    let q8_5 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(40) as *const i64));
-                    let q8_6 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(48) as *const i64));
-                    let q8_7 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(56) as *const i64));
-                    let q4p = q4.qs.as_ptr().add($sb * QK_K);
-                    let s0 = vld1q_u8_x2(q4p);
-                    let s0h = vld1q_u8_x2(q4p.add(32));
-                    let s1 = vld1q_u8_x2(q4p.add(64));
-                    let s1h = vld1q_u8_x2(q4p.add(96));
-                    let s2 = vld1q_u8_x2(q4p.add(128));
-                    let s2h = vld1q_u8_x2(q4p.add(160));
-                    let s3 = vld1q_u8_x2(q4p.add(192));
-                    let s3h = vld1q_u8_x2(q4p.add(224));
-                    let (b00, b10) = (s0.0, s0.1);
-                    let (b20, b30) = (s0h.0, s0h.1);
-                    let (b01, b11) = (s1.0, s1.1);
-                    let (b21, b31) = (s1h.0, s1h.1);
-                    let (b02, b12) = (s2.0, s2.1);
-                    let (b22, b32) = (s2h.0, s2h.1);
-                    let (b03, b13) = (s3.0, s3.1);
-                    let (b23, b33) = (s3h.0, s3h.1);
-                    let mut a0 = vdupq_n_s32(0);
-                    a0 = sdot_acc(a0, vreinterpretq_s8_u8(vandq_u8(b00, m4b)), q8_0);
-                    a0 = sdot_acc(a0, vreinterpretq_s8_u8(vandq_u8(b01, m4b)), q8_1);
-                    a0 = sdot_acc(a0, vreinterpretq_s8_u8(vandq_u8(b02, m4b)), q8_2);
-                    a0 = sdot_acc(a0, vreinterpretq_s8_u8(vandq_u8(b03, m4b)), q8_3);
-                    let mut h0 = vdupq_n_s32(0);
-                    h0 = sdot_acc(h0, vreinterpretq_s8_u8(vshrq_n_u8(b00, 4)), q8_4);
-                    h0 = sdot_acc(h0, vreinterpretq_s8_u8(vshrq_n_u8(b01, 4)), q8_5);
-                    h0 = sdot_acc(h0, vreinterpretq_s8_u8(vshrq_n_u8(b02, 4)), q8_6);
-                    h0 = sdot_acc(h0, vreinterpretq_s8_u8(vshrq_n_u8(b03, 4)), q8_7);
-                    let mut a1 = vdupq_n_s32(0);
-                    a1 = sdot_acc(a1, vreinterpretq_s8_u8(vandq_u8(b10, m4b)), q8_0);
-                    a1 = sdot_acc(a1, vreinterpretq_s8_u8(vandq_u8(b11, m4b)), q8_1);
-                    a1 = sdot_acc(a1, vreinterpretq_s8_u8(vandq_u8(b12, m4b)), q8_2);
-                    a1 = sdot_acc(a1, vreinterpretq_s8_u8(vandq_u8(b13, m4b)), q8_3);
-                    let mut h1 = vdupq_n_s32(0);
-                    h1 = sdot_acc(h1, vreinterpretq_s8_u8(vshrq_n_u8(b10, 4)), q8_4);
-                    h1 = sdot_acc(h1, vreinterpretq_s8_u8(vshrq_n_u8(b11, 4)), q8_5);
-                    h1 = sdot_acc(h1, vreinterpretq_s8_u8(vshrq_n_u8(b12, 4)), q8_6);
-                    h1 = sdot_acc(h1, vreinterpretq_s8_u8(vshrq_n_u8(b13, 4)), q8_7);
-                    let sumf_lo_03 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc0)), vpaddq_s32(a0, a1)));
-                    vacc_0 = vfmaq_f32(vacc_0, sb_scale_0, sumf_lo_03);
-                    let sumf_hi_03 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc1)), vpaddq_s32(h0, h1)));
-                    vacc_0 = vfmaq_f32(vacc_0, sb_scale_0, sumf_hi_03);
-                    let mut a2 = vdupq_n_s32(0);
-                    a2 = sdot_acc(a2, vreinterpretq_s8_u8(vandq_u8(b20, m4b)), q8_0);
-                    a2 = sdot_acc(a2, vreinterpretq_s8_u8(vandq_u8(b21, m4b)), q8_1);
-                    a2 = sdot_acc(a2, vreinterpretq_s8_u8(vandq_u8(b22, m4b)), q8_2);
-                    a2 = sdot_acc(a2, vreinterpretq_s8_u8(vandq_u8(b23, m4b)), q8_3);
-                    let mut h2 = vdupq_n_s32(0);
-                    h2 = sdot_acc(h2, vreinterpretq_s8_u8(vshrq_n_u8(b20, 4)), q8_4);
-                    h2 = sdot_acc(h2, vreinterpretq_s8_u8(vshrq_n_u8(b21, 4)), q8_5);
-                    h2 = sdot_acc(h2, vreinterpretq_s8_u8(vshrq_n_u8(b22, 4)), q8_6);
-                    h2 = sdot_acc(h2, vreinterpretq_s8_u8(vshrq_n_u8(b23, 4)), q8_7);
-                    let mut a3 = vdupq_n_s32(0);
-                    a3 = sdot_acc(a3, vreinterpretq_s8_u8(vandq_u8(b30, m4b)), q8_0);
-                    a3 = sdot_acc(a3, vreinterpretq_s8_u8(vandq_u8(b31, m4b)), q8_1);
-                    a3 = sdot_acc(a3, vreinterpretq_s8_u8(vandq_u8(b32, m4b)), q8_2);
-                    a3 = sdot_acc(a3, vreinterpretq_s8_u8(vandq_u8(b33, m4b)), q8_3);
-                    let mut h3 = vdupq_n_s32(0);
-                    h3 = sdot_acc(h3, vreinterpretq_s8_u8(vshrq_n_u8(b30, 4)), q8_4);
-                    h3 = sdot_acc(h3, vreinterpretq_s8_u8(vshrq_n_u8(b31, 4)), q8_5);
-                    h3 = sdot_acc(h3, vreinterpretq_s8_u8(vshrq_n_u8(b32, 4)), q8_6);
-                    h3 = sdot_acc(h3, vreinterpretq_s8_u8(vshrq_n_u8(b33, 4)), q8_7);
-                    let sumf_lo_47 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc0)), vpaddq_s32(a2, a3)));
-                    vacc_1 = vfmaq_f32(vacc_1, sb_scale_1, sumf_lo_47);
-                    let sumf_hi_47 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc1)), vpaddq_s32(h2, h3)));
-                    vacc_1 = vfmaq_f32(vacc_1, sb_scale_1, sumf_hi_47);
-                    let bl = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 }>(bsums));
-                    let bh = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 + 1 }>(bsums));
-                    bias_0 = vmlal_s16(bias_0, bl, vget_low_s16(mins0));
-                    bias_0 = vmlal_s16(bias_0, bh, vget_low_s16(mins1));
-                    bias_1 = vmlal_s16(bias_1, bl, vget_high_s16(mins0));
-                    bias_1 = vmlal_s16(bias_1, bh, vget_high_s16(mins1));
-                }};
-            }
-            process_sb!(0);
-            process_sb!(1);
-            process_sb!(2);
-            process_sb!(3);
-            vacc_0 = vmlsq_f32(vacc_0, vcvtq_f32_s32(bias_0), sb_min_0);
-            vacc_1 = vmlsq_f32(vacc_1, vcvtq_f32_s32(bias_1), sb_min_1);
-        }
-        vst1q_f32(out.as_mut_ptr(), vacc_0);
-        vst1q_f32(out.as_mut_ptr().add(4), vacc_1);
+    let m4b = vdupq_n_u8(0x0f);
+    let q8d = q8.d;
+    let q8d_v = vdupq_n_f32(q8d);
+    let sb_scale_0 = vmulq_f32(load_f16x4(q4.d.as_ptr()), q8d_v);
+    let sb_scale_1 = vmulq_f32(load_f16x4(q4.d.as_ptr().add(4)), q8d_v);
+    let sb_min_0 = vmulq_f32(load_f16x4(q4.dmin.as_ptr()), q8d_v);
+    let sb_min_1 = vmulq_f32(load_f16x4(q4.dmin.as_ptr().add(4)), q8d_v);
+    let bsums = vpaddq_s16(
+        vld1q_s16(q8.bsums.as_ptr()),
+        vld1q_s16(q8.bsums.as_ptr().add(8)),
+    );
+    let mut bias_0 = vdupq_n_s32(0);
+    let mut bias_1 = vdupq_n_s32(0);
+    macro_rules! process_sb {
+        ($sb:literal) => {{
+            let (mins0, sc0) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24));
+            let (mins1, sc1) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24 + 12));
+            let q8p = q8.qs.as_ptr().add($sb * 64);
+            let q8_0 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p as *const i64));
+            let q8_1 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(8) as *const i64));
+            let q8_2 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(16) as *const i64));
+            let q8_3 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(24) as *const i64));
+            let q8_4 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(32) as *const i64));
+            let q8_5 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(40) as *const i64));
+            let q8_6 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(48) as *const i64));
+            let q8_7 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(56) as *const i64));
+            let q4p = q4.qs.as_ptr().add($sb * QK_K);
+            let s0 = vld1q_u8_x2(q4p);
+            let s0h = vld1q_u8_x2(q4p.add(32));
+            let s1 = vld1q_u8_x2(q4p.add(64));
+            let s1h = vld1q_u8_x2(q4p.add(96));
+            let s2 = vld1q_u8_x2(q4p.add(128));
+            let s2h = vld1q_u8_x2(q4p.add(160));
+            let s3 = vld1q_u8_x2(q4p.add(192));
+            let s3h = vld1q_u8_x2(q4p.add(224));
+            let (b00, b10) = (s0.0, s0.1);
+            let (b20, b30) = (s0h.0, s0h.1);
+            let (b01, b11) = (s1.0, s1.1);
+            let (b21, b31) = (s1h.0, s1h.1);
+            let (b02, b12) = (s2.0, s2.1);
+            let (b22, b32) = (s2h.0, s2h.1);
+            let (b03, b13) = (s3.0, s3.1);
+            let (b23, b33) = (s3h.0, s3h.1);
+            let mut a0 = vdupq_n_s32(0);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b00, m4b)), q8_0);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b01, m4b)), q8_1);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b02, m4b)), q8_2);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b03, m4b)), q8_3);
+            let mut h0 = vdupq_n_s32(0);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b00, 4)), q8_4);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b01, 4)), q8_5);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b02, 4)), q8_6);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b03, 4)), q8_7);
+            let mut a1 = vdupq_n_s32(0);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b10, m4b)), q8_0);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b11, m4b)), q8_1);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b12, m4b)), q8_2);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b13, m4b)), q8_3);
+            let mut h1 = vdupq_n_s32(0);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b10, 4)), q8_4);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b11, 4)), q8_5);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b12, 4)), q8_6);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b13, 4)), q8_7);
+            let sumf_lo_03 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc0)), vpaddq_s32(a0, a1)));
+            *vacc_0 = vfmaq_f32(*vacc_0, sb_scale_0, sumf_lo_03);
+            let sumf_hi_03 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc1)), vpaddq_s32(h0, h1)));
+            *vacc_0 = vfmaq_f32(*vacc_0, sb_scale_0, sumf_hi_03);
+            let mut a2 = vdupq_n_s32(0);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b20, m4b)), q8_0);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b21, m4b)), q8_1);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b22, m4b)), q8_2);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b23, m4b)), q8_3);
+            let mut h2 = vdupq_n_s32(0);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b20, 4)), q8_4);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b21, 4)), q8_5);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b22, 4)), q8_6);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b23, 4)), q8_7);
+            let mut a3 = vdupq_n_s32(0);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b30, m4b)), q8_0);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b31, m4b)), q8_1);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b32, m4b)), q8_2);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b33, m4b)), q8_3);
+            let mut h3 = vdupq_n_s32(0);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b30, 4)), q8_4);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b31, 4)), q8_5);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b32, 4)), q8_6);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b33, 4)), q8_7);
+            let sumf_lo_47 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc0)), vpaddq_s32(a2, a3)));
+            *vacc_1 = vfmaq_f32(*vacc_1, sb_scale_1, sumf_lo_47);
+            let sumf_hi_47 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc1)), vpaddq_s32(h2, h3)));
+            *vacc_1 = vfmaq_f32(*vacc_1, sb_scale_1, sumf_hi_47);
+            let bl = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 }>(bsums));
+            let bh = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 + 1 }>(bsums));
+            bias_0 = vmlal_s16(bias_0, bl, vget_low_s16(mins0));
+            bias_0 = vmlal_s16(bias_0, bh, vget_low_s16(mins1));
+            bias_1 = vmlal_s16(bias_1, bl, vget_high_s16(mins0));
+            bias_1 = vmlal_s16(bias_1, bh, vget_high_s16(mins1));
+        }};
     }
+    process_sb!(0);
+    process_sb!(1);
+    process_sb!(2);
+    process_sb!(3);
+    *vacc_0 = vmlsq_f32(*vacc_0, vcvtq_f32_s32(bias_0), sb_min_0);
+    *vacc_1 = vmlsq_f32(*vacc_1, vcvtq_f32_s32(bias_1), sb_min_1);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
+    debug_assert!(n.is_multiple_of(QK_K));
+    let mut out = [0f32; 8];
+    let mut vacc_0 = vdupq_n_f32(0.0f32);
+    let mut vacc_1 = vdupq_n_f32(0.0f32);
+    for (q4, q8) in xs.iter().zip(ys.iter()) {
+        q4kx8_q8k_block::<HW>(q4, q8, &mut vacc_0, &mut vacc_1);
+    }
+    vst1q_f32(out.as_mut_ptr(), vacc_0);
+    vst1q_f32(out.as_mut_ptr().add(4), vacc_1);
     out
 }
+
+/// `vec_dot_8_q4k_q8k`, or its NEON form for `HW = false`: one call per group of columns, so
+/// the SDOT form keeps its own `#[target_feature]` function. `HW` needs DotProd.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn vec_dot_8_q4k_q8k_on<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
+    if HW {
+        vec_dot_8_q4k_q8k(n, xs, ys)
+    } else {
+        vec_dot_8_q4k_q8k_kernel::<false>(n, xs, ys)
+    }
+}
+
+/// `store_q4kx8_4x8`, or its NEON form for `HW = false`, as `vec_dot_8_q4k_q8k_on`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn store_q4kx8_4x8_on<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    if HW {
+        store_q4kx8_4x8(dst, n, row, col, lhs, rhs, k_in_blocks)
+    } else {
+        store_q4kx8_4x8_kernel::<false>(dst, n, row, col, lhs, rhs, k_in_blocks)
+    }
+}
+
+/// A 4x8 tile of Q4_K for a CPU with DotProd and no I8MM: four rows' Q8_K blocks (`lhs`,
+/// `k_in_blocks` a row) against a group of eight packed columns, each block of the columns
+/// used by the four rows while it is in cache, where the gemv would stream the weights once
+/// a row (after #3667's lane-row prefill, on the fork's 8-byte packing).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub(crate) unsafe fn store_q4kx8_4x8(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    store_q4kx8_4x8_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q4kx8_4x8_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    debug_assert!(lhs.len() >= 4 * k_in_blocks && rhs.len() >= k_in_blocks);
+    let mut acc = [[vdupq_n_f32(0.0f32); 2]; 4];
+    for (b, q4) in rhs[..k_in_blocks].iter().enumerate() {
+        for (r, [acc_0, acc_1]) in acc.iter_mut().enumerate() {
+            q4kx8_q8k_block::<HW>(q4, &lhs[r * k_in_blocks + b], acc_0, acc_1);
+        }
+    }
+    for (r, [acc_0, acc_1]) in acc.iter().enumerate() {
+        let out = dst.add((row + r) * n + col);
+        vst1q_f32(out, *acc_0);
+        vst1q_f32(out.add(4), *acc_1);
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "neon_tests.rs"]
+mod tests;

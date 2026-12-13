@@ -3,7 +3,7 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{DType, Error, IntDType, Layout, NdIter, Result, Shape, WithDType};
 use float8::F8E4M3;
-use half::{bf16, f16, slice::HalfFloatSliceExt, vec::HalfFloatVecExt};
+use half::{bf16, f16};
 use rayon::prelude::*;
 
 mod utils;
@@ -13,6 +13,7 @@ pub use utils::{
 };
 mod conv2d;
 use conv2d::Conv2D;
+mod half_matmul;
 
 const USE_IM2COL_CONV1D: bool = true;
 const USE_COL2IM_CONV1D_TR: bool = true;
@@ -2892,10 +2893,11 @@ impl BackendStorage for CpuStorage {
                     .alloc_uninit(kernel_l.shape(), kernel.dtype())?
             };
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
+            // kernel_c holds the kernel from index 0
+            let kernel_l = Layout::contiguous_with_offset((1, n, k), 0)
                 .transpose(1, 2)?
                 .broadcast_as((b, k, n))?;
-            col.matmul(kernel, (b, m, n, k), &col_l, &kernel_l)?
+            col.matmul(&kernel_c, (b, m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, l_out, params.c_out)).transpose(1, 2)?;
         let mut res_t = unsafe { self.device().alloc_uninit(res_l.shape(), res.dtype())? };
@@ -3088,17 +3090,16 @@ impl BackendStorage for CpuStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        // no bf16 gemm kernel yet: widen to f32, multiply, narrow back
-        if let (Self::BF16(lhs_v), Self::BF16(rhs_v)) = (self, rhs) {
-            let lhs32 = Self::F32(lhs_v.to_f32_vec());
-            let rhs32 = Self::F32(rhs_v.to_f32_vec());
-            let out = MatMul(bmnk).map(&lhs32, lhs_l, &rhs32, rhs_l)?;
-            let Self::F32(out_v) = out else {
-                crate::bail!("matmul dtype mismatch")
-            };
-            return Ok(Self::BF16(Vec::from_f32_slice(&out_v)));
+        // half precision in f32 (half_matmul)
+        match (self, rhs) {
+            (Self::F16(lhs), Self::F16(rhs)) if half_matmul::F16_MATMUL_IN_F32 => Ok(Self::F16(
+                half_matmul::in_f32(bmnk, lhs, lhs_l, rhs, rhs_l)?,
+            )),
+            (Self::BF16(lhs), Self::BF16(rhs)) => Ok(Self::BF16(half_matmul::in_f32(
+                bmnk, lhs, lhs_l, rhs, rhs_l,
+            )?)),
+            _ => MatMul(bmnk).map(self, lhs_l, rhs, rhs_l),
         }
-        MatMul(bmnk).map(self, lhs_l, rhs, rhs_l)
     }
 
     fn device(&self) -> &Self::Device {
