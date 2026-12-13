@@ -259,28 +259,30 @@ fn dense_ops_run_natively() -> Result<()> {
 #[test]
 fn ops_without_kernels_fall_back() -> Result<()> {
     let device = dev()?;
-    // max_pool2d, an op of the backend without a kernel yet. (Products have kernels, and the
+    // index_add, an op of the backend without a kernel yet. (Products have kernels, and the
     // product tests check that none falls back, so this test leaves them alone.)
-    let before = vulkan::fallback_count("max_pool2d");
-    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((1, 2, 4, 4))?;
+    let before = vulkan::fallback_count("index_add");
+    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((8, 4))?;
     let a = a_c.to_device(&device)?;
-    let p = a.max_pool2d(2)?;
+    let ids_c = Tensor::new(&[1u32, 6, 1], &Device::Cpu)?;
+    let src_c = Tensor::ones((3, 4), DType::F64, &Device::Cpu)?;
+    let p = a.index_add(&ids_c.to_device(&device)?, &src_c.to_device(&device)?, 0)?;
     assert!(p.device().same_device(&device));
-    agree(&a_c.max_pool2d(2)?, &p, 0.)?;
-    assert!(vulkan::fallback_count("max_pool2d") > before);
+    agree(&a_c.index_add(&ids_c, &src_c, 0)?, &p, 0.)?;
+    assert!(vulkan::fallback_count("index_add") > before);
     assert!(vulkan::fallback_counts()
         .iter()
-        .any(|(op, n)| *op == "max_pool2d" && *n > 0));
+        .any(|(op, n)| *op == "index_add" && *n > 0));
 
-    // So does conv1d, another op of the backend without a kernel yet.
-    let before = vulkan::fallback_count("conv1d");
-    let x_c = Tensor::arange(0f32, 10., &Device::Cpu)?.reshape((1, 1, 10))?;
-    let k_c = Tensor::new(&[[[1f32, -1., 0.5]]], &Device::Cpu)?;
+    // So does conv_transpose2d, another op of the backend without a kernel yet.
+    let before = vulkan::fallback_count("conv_transpose2d");
+    let x_c = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((1, 1, 3, 4))?;
+    let k_c = Tensor::new(&[[[[1f32, -1.], [0.5, 2.]]]], &Device::Cpu)?;
     let y = x_c
         .to_device(&device)?
-        .conv1d(&k_c.to_device(&device)?, 0, 1, 1, 1)?;
-    agree(&x_c.conv1d(&k_c, 0, 1, 1, 1)?, &y, 1e-6)?;
-    assert!(vulkan::fallback_count("conv1d") > before);
+        .conv_transpose2d(&k_c.to_device(&device)?, 0, 0, 1, 1)?;
+    agree(&x_c.conv_transpose2d(&k_c, 0, 0, 1, 1)?, &y, 1e-6)?;
+    assert!(vulkan::fallback_count("conv_transpose2d") > before);
 
     // An f64 copy does not need to fall back (it only moves 64-bit elements).
     let before = vulkan::fallback_count("copy_strided_src");
@@ -1008,8 +1010,67 @@ fn f64_casts_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
-/// The memory budget, where the device reports one, falls by what a large tensor takes: on a discrete GPU, whose
-/// memory other processes seldom move by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
+/// f64 to i64 and back, exactly as the CPU casts them: toward zero and saturating, and rounded to nearest.
+#[test]
+fn f64_and_i64_casts_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let values = [
+        0.,
+        -0.,
+        0.75,
+        -0.75,
+        1.,
+        -2.5,
+        1e10,
+        -1e10,
+        9007199254740993., // 2^53 + 1: past f32's integers, and f64's own
+        4.5e18,
+        9.3e18, // past i64's max: saturates
+        -9223372036854775808.,
+        -1e19,
+        1e-310,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let c = Tensor::new(&values, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    let before = vulkan::fallback_count("to_dtype");
+    let got = g.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+    assert_eq!(got, c.to_dtype(DType::I64)?.to_vec1::<i64>()?);
+    let ints: [i64; 10] = [
+        0,
+        1,
+        -1,
+        (1 << 53) + 1, // a tie: to the even 2^53
+        (1 << 53) + 3, // a tie: to the even 2^53 + 4
+        (1 << 54) + 5,
+        i64::MAX,
+        i64::MIN,
+        -123_456_789_012_345,
+        0x7fff_ffff_ffff_fc00, // a carry into the next power of two
+    ];
+    let c = Tensor::new(&ints, &Device::Cpu)?;
+    let got = c
+        .to_device(&device)?
+        .to_dtype(DType::F64)?
+        .to_vec1::<f64>()?;
+    let want = c.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+    for (i, (w, v)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(
+            w.to_bits(),
+            v.to_bits(),
+            "{} as f64: cpu {w:e}, vulkan {v:e}",
+            ints[i]
+        );
+    }
+    assert_eq!(vulkan::fallback_count("to_dtype"), before);
+    Ok(())
+}
+
+/// The memory budget, where the device reports one, falls by what a large tensor takes, and comes back when it is
+/// dropped (the block kept for reuse counts as available): on a discrete GPU, whose memory other processes seldom move
+/// by much meanwhile (an integrated GPU's or lavapipe's budget is the system's memory).
 #[test]
 fn memory_budget_follows_allocations() -> Result<()> {
     let device = dev()?;
@@ -1021,17 +1082,27 @@ fn memory_budget_follows_allocations() -> Result<()> {
         return Ok(());
     };
     assert!(before > 0 && before <= vk.info().memory);
-    // 64 MiB of f32, a block of its own.
-    let big = Tensor::zeros(16 << 20, DType::F32, &device)?;
+    // 100 MiB of f32, a block of its own, of a size no other test here makes (the tests run at once, and
+    // their freed blocks, kept for reuse, count as available until another takes them).
+    let big = Tensor::zeros(25 << 20, DType::F32, &device)?;
     device.synchronize()?;
     let after = vk.memory_available().expect("a budget");
     if !vk.shares_host_memory() {
         assert!(
-            after + (60 << 20) <= before,
-            "{before} bytes available before a 64 MiB tensor, {after} after"
+            after + (96 << 20) <= before,
+            "{before} bytes available before a 100 MiB tensor, {after} after"
         );
     }
     drop(big);
+    device.synchronize()?;
+    // The freed block is kept for reuse, and counted as available again.
+    let freed = vk.memory_available().expect("a budget");
+    if !vk.shares_host_memory() {
+        assert!(
+            freed + (16 << 20) >= after + (100 << 20),
+            "{after} bytes available beside a 100 MiB tensor, {freed} once it was dropped"
+        );
+    }
     Ok(())
 }
 

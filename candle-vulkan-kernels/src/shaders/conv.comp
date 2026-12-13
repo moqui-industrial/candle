@@ -1,0 +1,211 @@
+#version 450
+// The pieces of candle's convolutions, which the host joins with the products of matmul.comp (as candle's CUDA
+// backend does): one invocation per output element each. Written for candle.
+//
+// - IM2COL1D (ELEM_BITS): x (b, c_in, l_in) read by its strides into the columns (b, l_out, c_in, k), zero where a
+//   tap falls in the padding. The columns of [l_start, l_start + l_out) of the whole output only, so that a long
+//   input goes in blocks.
+// - IM2COL2D (ELEM_BITS): x (b, c_in, h_in, w_in) into the columns (b, h_out * w_out, c_in, k_h, k_w), of a block
+//   of the output positions.
+// - COL2IM1D (A_KIND, D_KIND): the products (b, l, c_out, k) of a transposed convolution's input positions and
+//   kernel, already rounded to the dtype, overlapped and summed (in f32) into (b, c_out, (l_in - 1) * stride + k): no
+//   padding, no dilation. A block of the output positions, from the products of the input positions that reach them.
+// - CONV_TRANSPOSE1D (A_KIND, D_KIND): any transposed convolution of x (b, c_in, l_in) by w (c_in, c_out, k), both
+//   read by their strides, each output element summed (in f32) over the input positions and taps that reach it.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(IM2COL1D)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint l_out; // the columns made (a block of the output's)
+    uint c_in;
+    uint k;
+    uint l_in;
+    uint stride;
+    uint padding;
+    uint dilation;
+    uint l_start; // the first output position of the block
+    uint a_off;
+    uint s_b;
+    uint s_c;
+    uint s_l;
+    uint zero; // 0, which a 16-bit zero is converted from
+} p;
+
+layout(binding = 0) readonly buffer A { E_T a[]; };
+layout(binding = 1) writeonly buffer D { E_T d[]; };
+
+void main() {
+    const uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    const uint kk = i % p.k;
+    uint r = i / p.k;
+    const uint c = r % p.c_in;
+    r /= p.c_in;
+    const uint l = r % p.l_out;
+    const uint b = r / p.l_out;
+    // the input position, in the padded input
+    const uint pos = (p.l_start + l) * p.stride + kk * p.dilation;
+    // no local or constant of the element type: a 16-bit one would need the 16-bit arithmetic types
+    if (pos >= p.padding && pos - p.padding < p.l_in) {
+        d[i] = a[p.a_off + b * p.s_b + c * p.s_c + (pos - p.padding) * p.s_l];
+    } else {
+        d[i] = E_T(p.zero);
+    }
+}
+
+#elif defined(IM2COL2D)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint m; // the output positions (h_out * w_out, row by row) made: a block of them
+    uint m_start; // the block's first
+    uint w_out;
+    uint c_in;
+    uint k_h;
+    uint k_w;
+    uint h_in;
+    uint w_in;
+    uint stride;
+    uint padding;
+    uint dilation;
+    uint a_off;
+    uint s_b;
+    uint s_c;
+    uint s_h;
+    uint s_w;
+    uint zero;
+} p;
+
+layout(binding = 0) readonly buffer A { E_T a[]; };
+layout(binding = 1) writeonly buffer D { E_T d[]; };
+
+void main() {
+    const uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    const uint kw = i % p.k_w;
+    uint r = i / p.k_w;
+    const uint kh = r % p.k_h;
+    r /= p.k_h;
+    const uint c = r % p.c_in;
+    r /= p.c_in;
+    const uint pos = p.m_start + r % p.m;
+    const uint b = r / p.m;
+    const uint oh = pos / p.w_out;
+    const uint ow = pos % p.w_out;
+    const uint y = oh * p.stride + kh * p.dilation;
+    const uint x = ow * p.stride + kw * p.dilation;
+    if (y >= p.padding && y - p.padding < p.h_in && x >= p.padding && x - p.padding < p.w_in) {
+        d[i] = a[p.a_off + b * p.s_b + c * p.s_c + (y - p.padding) * p.s_h + (x - p.padding) * p.s_w];
+    } else {
+        d[i] = E_T(p.zero);
+    }
+}
+
+#elif defined(COL2IM1D)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint o_count; // the output positions made: [o_start, o_start + o_count) of each (b, c_out) row
+    uint o_start;
+    uint l_out;
+    uint l_in;
+    uint l_base; // the input position of the products' first row
+    uint l_rows; // the products' rows: every input position whose taps reach the outputs made
+    uint c_out;
+    uint k;
+    uint stride;
+} p;
+
+layout(binding = 0) readonly buffer A { A_T a[]; };
+layout(binding = 1) writeonly buffer D { D_T d[]; };
+
+void main() {
+    const uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    const uint o = p.o_start + i % p.o_count;
+    const uint r = i / p.o_count;
+    const uint c = r % p.c_out;
+    const uint b = r / p.c_out;
+    // the input positions l with l * stride <= o < l * stride + k, among the products' rows
+    const uint l_hi = min(min(o / p.stride, p.l_in - 1u), p.l_base + p.l_rows - 1u);
+    const uint l_lo = max(o + 1u > p.k ? (o + 1u - p.k + p.stride - 1u) / p.stride : 0u, p.l_base);
+    float acc = 0.0;
+    for (uint l = l_lo; l <= l_hi; l++) {
+        const uint kk = o - l * p.stride;
+        acc += A_LOAD(a[((b * p.l_rows + l - p.l_base) * p.c_out + c) * p.k + kk]);
+    }
+    d[(b * p.c_out + c) * p.l_out + o] = D_STORE(acc);
+}
+
+#elif defined(CONV_TRANSPOSE1D)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint l_out;
+    uint c_out;
+    uint c_in;
+    uint k;
+    uint l_in;
+    uint stride;
+    uint padding;
+    uint dilation;
+    uint x_off;
+    uint x_sb;
+    uint x_sc;
+    uint x_sl;
+    uint w_off;
+    uint w_si;
+    uint w_so;
+    uint w_sk;
+} p;
+
+layout(binding = 0) readonly buffer A { A_T x[]; };
+layout(binding = 1) readonly buffer W { A_T w[]; };
+layout(binding = 2) writeonly buffer D { D_T d[]; };
+
+void main() {
+    const uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    const uint o = i % p.l_out;
+    const uint r = i / p.l_out;
+    const uint co = r % p.c_out;
+    const uint b = r / p.c_out;
+    // input position l reaches output o through tap kk where l * stride + kk * dilation = o + padding
+    const uint op = o + p.padding;
+    float acc = 0.0;
+    for (uint kk = 0u; kk < p.k; kk++) {
+        const uint reach = kk * p.dilation;
+        if (reach > op) {
+            break;
+        }
+        const uint t = op - reach;
+        if (t % p.stride != 0u) {
+            continue;
+        }
+        const uint l = t / p.stride;
+        if (l >= p.l_in) {
+            continue;
+        }
+        const uint xb = p.x_off + b * p.x_sb + l * p.x_sl;
+        const uint wb = p.w_off + co * p.w_so + kk * p.w_sk;
+        for (uint ci = 0u; ci < p.c_in; ci++) {
+            acc += A_LOAD(x[xb + ci * p.x_sc]) * A_LOAD(w[wb + ci * p.w_si]);
+        }
+    }
+    d[i] = D_STORE(acc);
+}
+
+#endif

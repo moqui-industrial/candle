@@ -266,6 +266,19 @@ fn variants() -> Vec<Variant> {
             .define("A_KIND=K_F32")
             .define("D_KIND=K_F64"),
     );
+    // f64 to and from i64 (a script's f64 scalar made an index), in 64-bit integers, exactly as Rust's `as`.
+    v.push(
+        Variant::new("unary_f64_i64".into(), "unary.comp")
+            .define("A_KIND=K_F64")
+            .define("D_KIND=K_I64")
+            .need(EXT_INT64),
+    );
+    v.push(
+        Variant::new("unary_i64_f64".into(), "unary.comp")
+            .define("A_KIND=K_I64")
+            .define("D_KIND=K_F64")
+            .need(EXT_INT64),
+    );
     // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
     // one in f16 and bf16.
     for &(a, ak) in &KINDS[..3] {
@@ -476,6 +489,7 @@ fn variants() -> Vec<Variant> {
             v.push(k);
         }
     }
+    v.extend(conv_variants());
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
             k.defines.push("NEED_8BIT".into());
@@ -488,6 +502,47 @@ fn variants() -> Vec<Variant> {
         }
     }
     v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
+}
+
+/// The convolutions' pieces (conv.comp): the columns of a 1-d and a 2-d convolution by element size (f16 and bf16
+/// alike), and the transposed convolution's overlap and direct form in each float kind; and pooling and upsampling
+/// (pool.comp) in each float kind.
+fn conv_variants() -> Vec<Variant> {
+    let mut v = Vec::new();
+    for bits in [16, 32] {
+        for (name, define) in [("im2col1d", "IM2COL1D"), ("im2col2d", "IM2COL2D")] {
+            v.push(
+                Variant::new(format!("{name}_b{bits}"), "conv.comp")
+                    .define(define)
+                    .define(format!("ELEM_BITS={bits}"))
+                    .need(bits_needs(bits)),
+            );
+        }
+    }
+    for &(a, ak) in &KINDS[..3] {
+        for (name, source, defines) in [
+            ("col2im1d", "conv.comp", &["COL2IM1D"][..]),
+            ("conv_transpose1d", "conv.comp", &["CONV_TRANSPOSE1D"][..]),
+            ("avg_pool2d", "pool.comp", &["AVG_POOL2D"][..]),
+            ("max_pool2d", "pool.comp", &["MAX_POOL2D"][..]),
+            (
+                "upsample_nearest",
+                "pool.comp",
+                &["UPSAMPLE", "NEAREST"][..],
+            ),
+            ("upsample_bilinear", "pool.comp", &["UPSAMPLE"][..]),
+        ] {
+            let mut k = Variant::new(format!("{name}_{a}"), source)
+                .define(format!("A_KIND={ak}"))
+                .define(format!("D_KIND={ak}"))
+                .need(kind_needs(a));
+            for d in defines {
+                k = k.define(*d);
+            }
+            v.push(k);
+        }
+    }
     v
 }
 

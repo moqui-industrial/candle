@@ -693,6 +693,11 @@ pub(crate) struct DeviceInner {
     /// Test-only: the next submission fails as if the driver had refused it.
     #[cfg(test)]
     fail_next_submit: AtomicBool,
+    /// Test-only: a cap on the memory budget the device reports (0 for none).
+    #[cfg(test)]
+    budget_cap: AtomicU64,
+    /// The times the kept blocks were given back because a new block would pass the budget, for the tests.
+    budget_trims: AtomicU64,
 }
 
 // SAFETY: the Vulkan handles are identifiers whose use the mutexes order (the queue and the command
@@ -1267,6 +1272,9 @@ impl DeviceInner {
             barriers: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_submit: AtomicBool::new(false),
+            #[cfg(test)]
+            budget_cap: AtomicU64::new(0),
+            budget_trims: AtomicU64::new(0),
         })
     }
 
@@ -1313,7 +1321,64 @@ impl DeviceInner {
             inst.instance
                 .get_physical_device_memory_properties2(self.physical, &mut props)
         };
-        Some((budget.heap_budget[heap], budget.heap_usage[heap]))
+        #[cfg(test)]
+        let capped = match self.budget_cap.load(Ordering::SeqCst) {
+            0 => budget.heap_budget[heap],
+            cap => cap.min(budget.heap_budget[heap]),
+        };
+        #[cfg(not(test))]
+        let capped = budget.heap_budget[heap];
+        Some((capped, budget.heap_usage[heap]))
+    }
+
+    /// Test-only: caps the memory budget the device reports (0 for none).
+    #[cfg(test)]
+    pub(crate) fn set_budget_cap(&self, cap: u64) {
+        self.budget_cap.store(cap, Ordering::SeqCst);
+    }
+
+    /// The times the kept blocks were given back because a new block would pass the memory budget.
+    #[cfg(test)]
+    pub(crate) fn budget_trims(&self) -> u64 {
+        self.budget_trims.load(Ordering::SeqCst)
+    }
+
+    /// Gives the kept blocks back to the driver when a request of `size` bytes would make a new block that, beside
+    /// what the process uses, passes the device's memory budget. A driver that does not refuse an allocation past the
+    /// budget (RADV's, an integrated GPU's, whose memory is paged or evicted instead) would otherwise keep the blocks
+    /// while the new one goes past it, and the memory counted as available ([`super::VulkanDevice::memory_available`])
+    /// would not be. Pending work is waited for first, so that what it freed is given back too.
+    fn reclaim_for(&self, kind: MemKind, size: u64) -> Result<()> {
+        if kind != MemKind::Device {
+            return Ok(());
+        }
+        let (new, kept) = {
+            let mut a = lock(&self.alloc);
+            a.collect(&self.device, self.completed.load(Ordering::SeqCst));
+            (a.new_block_bytes(kind, size), a.kept_bytes())
+        };
+        let Some(new) = new else {
+            return Ok(());
+        };
+        let pending = self.nonempty.load(Ordering::SeqCst)
+            || self.submitted.load(Ordering::SeqCst) > self.completed.load(Ordering::SeqCst);
+        if kept == 0 && !pending {
+            return Ok(());
+        }
+        let Some((budget, usage)) = self.memory_budget() else {
+            return Ok(());
+        };
+        if usage.saturating_add(new) <= budget {
+            return Ok(());
+        }
+        self.wait_idle()?;
+        let mut a = lock(&self.alloc);
+        a.collect(&self.device, self.completed.load(Ordering::SeqCst));
+        if a.kept_bytes() > 0 {
+            a.trim(&self.device);
+            self.budget_trims.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Test-only: the next submission fails as if the driver had refused it.
@@ -1337,6 +1402,7 @@ impl DeviceInner {
                 self.info.name, self.caps.max_buffer_limit, self.caps.max_buffer
             )));
         }
+        self.reclaim_for(kind, size)?;
         for attempt in 0..3 {
             let result = {
                 let mut a = lock(&self.alloc);
@@ -1377,6 +1443,13 @@ impl DeviceInner {
         } else {
             a.release(tag, range);
         }
+    }
+
+    /// Bytes of device memory kept for reuse that no tensor holds (once the completed work's ranges are freed).
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let mut a = lock(&self.alloc);
+        a.collect(&self.device, self.completed.load(Ordering::SeqCst));
+        a.kept_bytes()
     }
 
     /// Bytes held in device memory blocks (in use or kept for reuse).

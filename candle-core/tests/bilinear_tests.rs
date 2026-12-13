@@ -417,6 +417,15 @@ fn bilinear_identity(dev: &Device) -> Result<()> {
 
     let diff = (&t - &output)?.abs()?.flatten_all()?.max(0)?;
     assert!(diff.to_vec0::<f32>()? < 1e-6);
+
+    // A view (transposed, and from an offset) at its own size: its own elements, in order
+    let base = Tensor::arange(0f32, 40f32, dev)?.reshape((1, 2, 4, 5))?;
+    let view = base.narrow(1, 1, 1)?.transpose(2, 3)?;
+    let output = view.upsample_bilinear2d(5, 4, false)?;
+    assert_eq!(
+        output.flatten_all()?.to_vec1::<f32>()?,
+        view.contiguous()?.flatten_all()?.to_vec1::<f32>()?
+    );
     Ok(())
 }
 
