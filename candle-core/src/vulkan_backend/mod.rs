@@ -288,11 +288,12 @@ fn elem_bits(dtype: DType) -> Option<u32> {
     }
 }
 
-/// The index width the gather kernels read ids as.
+/// The index width the gather kernels read ids as. i32 ids are read as u32, so that a negative one is out of range and
+/// gives zero, as other ids out of range do.
 fn ids_bits(dtype: DType) -> Option<u32> {
     match dtype {
         DType::U8 => Some(8),
-        DType::U32 => Some(32),
+        DType::U32 | DType::I32 => Some(32),
         DType::I64 => Some(64),
         _ => None,
     }

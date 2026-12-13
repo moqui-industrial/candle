@@ -206,7 +206,8 @@ impl QVulkanStorage {
         }
     }
 
-    /// The rows `ids` names (u32 on this device, contiguous) of the `(rows, hidden)` tensor, dequantized to f32.
+    /// The rows `ids` names (u32 on this device, contiguous; i32 ids read as u32, a negative one out of range) of the
+    /// `(rows, hidden)` tensor, dequantized to f32.
     pub fn embedding(
         &self,
         ids: &VulkanStorage,
@@ -222,7 +223,7 @@ impl QVulkanStorage {
                 picked.to_dtype(&Layout::contiguous((count, hidden)), DType::F32)
             }
             Data::Device(s) => {
-                if ids_l.is_contiguous() && ids.dtype() == DType::U32 {
+                if ids_l.is_contiguous() && matches!(ids.dtype(), DType::U32 | DType::I32) {
                     if let Some(out) = s.qrows(
                         self.dtype,
                         (rows, hidden),
