@@ -353,6 +353,12 @@ pub(crate) struct Caps {
     /// `shaderBFloat16CooperativeMatrix`).
     pub(crate) coopmat_f16: Option<[u32; 3]>,
     pub(crate) coopmat_bf16: Option<[u32; 3]>,
+    /// NVIDIA's cooperative matrices of workgroup scope (`VK_NV_cooperative_matrix2` with every feature of it the
+    /// kernels use, workgroups of 256, buffer device addresses), for the quantized prompt products: ggml's mul_mm_cm2.
+    pub(crate) coopmat2: bool,
+    /// NVIDIA's count of streaming multiprocessors (`VK_NV_shader_sm_builtins`), which the workgroup-scope products'
+    /// tiles are sized by; 0 where it is not known.
+    pub(crate) shader_cores: u32,
     /// The largest shared memory a workgroup may use, in bytes.
     pub(crate) max_shared: u32,
     /// The most invocations in a workgroup, and in its x dimension.
@@ -392,6 +398,7 @@ impl Caps {
             (k::NEEDS_MEMORY_MODEL, self.memory_model),
             (k::NEEDS_BF16, self.bf16_type),
             (k::NEEDS_BF16_COOPMAT, self.coopmat_bf16.is_some()),
+            (k::NEEDS_COOPMAT2, self.coopmat2),
         ];
         let mut rest = needs;
         for (bit, ok) in have {
@@ -548,6 +555,88 @@ impl Bf16Features {
 // extends VkPhysicalDeviceFeatures2 (and so VkDeviceCreateInfo, through it), starting with its
 // sType and pNext as every chained structure does.
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Bf16Features {}
+
+/// `VkPhysicalDeviceCooperativeMatrix2FeaturesNV` (`VK_NV_cooperative_matrix2`), newer than ash's headers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Coopmat2Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    workgroup_scope: vk::Bool32,
+    flexible_dimensions: vk::Bool32,
+    reductions: vk::Bool32,
+    conversions: vk::Bool32,
+    per_element_operations: vk::Bool32,
+    tensor_addressing: vk::Bool32,
+    block_loads: vk::Bool32,
+}
+
+/// `VkPhysicalDeviceCooperativeMatrix2PropertiesNV`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Coopmat2Properties {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    workgroup_scope_max_workgroup_size: u32,
+    flexible_dimensions_max_dimension: u32,
+    workgroup_scope_reserved_shared_memory: u32,
+}
+
+const COOPMAT2_EXTENSION: &std::ffi::CStr = c"VK_NV_cooperative_matrix2";
+
+impl Coopmat2Features {
+    /// Every feature off; `all` on, for the device's creation.
+    fn new(all: bool) -> Self {
+        let b = if all { vk::TRUE } else { vk::FALSE };
+        Self {
+            // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV
+            s_type: vk::StructureType::from_raw(1000593000),
+            p_next: std::ptr::null_mut(),
+            workgroup_scope: b,
+            flexible_dimensions: b,
+            reductions: b,
+            conversions: b,
+            per_element_operations: b,
+            tensor_addressing: b,
+            block_loads: b,
+        }
+    }
+
+    /// Whether the device has every feature the kernels use.
+    fn all(&self) -> bool {
+        [
+            self.workgroup_scope,
+            self.flexible_dimensions,
+            self.reductions,
+            self.conversions,
+            self.per_element_operations,
+            self.tensor_addressing,
+            self.block_loads,
+        ]
+        .iter()
+        .all(|&f| f == vk::TRUE)
+    }
+}
+
+impl Coopmat2Properties {
+    fn new() -> Self {
+        Self {
+            // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_PROPERTIES_NV
+            s_type: vk::StructureType::from_raw(1000593002),
+            p_next: std::ptr::null_mut(),
+            workgroup_scope_max_workgroup_size: 0,
+            flexible_dimensions_max_dimension: 0,
+            workgroup_scope_reserved_shared_memory: 0,
+        }
+    }
+}
+
+// SAFETY: laid out as VkPhysicalDeviceCooperativeMatrix2FeaturesNV, which extends VkPhysicalDeviceFeatures2 (and
+// VkDeviceCreateInfo through it), starting with its sType and pNext.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Coopmat2Features {}
+// SAFETY: laid out as VkPhysicalDeviceCooperativeMatrix2PropertiesNV, which extends VkPhysicalDeviceProperties2,
+// starting with its sType and pNext.
+unsafe impl vk::ExtendsPhysicalDeviceProperties2 for Coopmat2Properties {}
 
 struct Pipelines {
     cache: vk::PipelineCache,
@@ -734,8 +823,10 @@ impl DeviceInner {
         let has_coopmat = has_extension(ash::khr::cooperative_matrix::NAME);
         let has_bf16 = has_extension(BF16_EXTENSION);
         let has_budget = has_extension(ash::ext::memory_budget::NAME);
+        let has_coopmat2 = api13 && has_coopmat && has_extension(COOPMAT2_EXTENSION);
         let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut fbf = Bf16Features::new();
+        let mut fcm2 = Coopmat2Features::new(false);
         // What the device has.
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -753,16 +844,28 @@ impl DeviceInner {
             if has_bf16 {
                 f2 = f2.push_next(&mut fbf);
             }
+            if has_coopmat2 {
+                f2 = f2.push_next(&mut fcm2);
+            }
             // SAFETY: pd is a Vulkan 1.2 device of this instance; the chain outlives the call.
             unsafe { instance.get_physical_device_features2(pd, &mut f2) };
             f2.features
         };
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut pcm2 = Coopmat2Properties::new();
+        let has_sm_builtins = has_extension(ash::nv::shader_sm_builtins::NAME);
+        let mut psm = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
         let props = {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
             if api13 {
                 p2 = p2.push_next(&mut p13);
+            }
+            if has_coopmat2 {
+                p2 = p2.push_next(&mut pcm2);
+            }
+            if has_sm_builtins {
+                p2 = p2.push_next(&mut psm);
             }
             // SAFETY: as above.
             unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
@@ -830,6 +933,15 @@ impl DeviceInner {
         } else {
             (None, None)
         };
+        // NVIDIA's workgroup-scope matrices, beside the KHR ones (whose f16 shapes they also need), with buffer device
+        // addresses for their decode functions; not on a software device.
+        let coopmat2 = has_coopmat2
+            && coopmat_f16.is_some()
+            && fcm2.all()
+            && f12.buffer_device_address == vk::TRUE
+            // the kernels are SPIR-V 1.6, whose workgroup size by specialization is LocalSizeId
+            && f13.maintenance4 == vk::TRUE
+            && pcm2.workgroup_scope_max_workgroup_size >= 256;
         // The largest buffer: maxBufferSize is a Vulkan 1.3 limit; every tensor is bound whole as a
         // storage buffer and is one allocation (or a piece of one).
         let max_buffer_size = if api13 { p13.max_buffer_size } else { u64::MAX };
@@ -873,6 +985,8 @@ impl DeviceInner {
             bf16_type,
             coopmat_f16,
             coopmat_bf16,
+            coopmat2,
+            shader_cores: psm.shader_sm_count,
             max_shared: limits.max_compute_shared_memory_size,
             max_workgroup_invocations: limits.max_compute_work_group_invocations,
             max_workgroup_size_x: limits.max_compute_work_group_size[0],
@@ -911,10 +1025,12 @@ impl DeviceInner {
             .shader_int8(caps.int8)
             .shader_float16(caps.float16)
             .shader_subgroup_extended_types(caps.subgroup_extended_types)
-            .vulkan_memory_model(caps.memory_model);
+            .vulkan_memory_model(caps.memory_model)
+            .buffer_device_address(caps.coopmat2);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(size_control)
-            .compute_full_subgroups(full_subgroups);
+            .compute_full_subgroups(full_subgroups)
+            .maintenance4(caps.coopmat2);
         let enabled = vk::PhysicalDeviceFeatures::default()
             .shader_int16(caps.int16)
             .shader_int64(caps.int64)
@@ -939,6 +1055,11 @@ impl DeviceInner {
         if caps.bf16_type {
             enabled_extensions.push(BF16_EXTENSION.as_ptr());
             e2 = e2.push_next(&mut ebf);
+        }
+        let mut ecm2 = Coopmat2Features::new(true);
+        if caps.coopmat2 {
+            enabled_extensions.push(COOPMAT2_EXTENSION.as_ptr());
+            e2 = e2.push_next(&mut ecm2);
         }
         if has_budget {
             enabled_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
@@ -1024,7 +1145,12 @@ impl DeviceInner {
                 false,
             ),
         };
-        let alloc = Allocator::new([device_type, staging_type], [uma, true], caps.max_buffer);
+        let alloc = Allocator::new(
+            [device_type, staging_type],
+            [uma, true],
+            caps.max_buffer,
+            caps.coopmat2,
+        );
         let budget_heap = has_budget.then(|| mem.memory_types[device_type as usize].heap_index);
 
         // Descriptor set and pipeline layouts, by the number of storage buffers.

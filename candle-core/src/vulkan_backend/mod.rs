@@ -48,7 +48,11 @@
 //! more rows (a prompt) on a tiled kernel that dequantizes the weight's tiles into shared memory as
 //! it loads them, with cooperative matrices of f16 where the device has them (the input rows are
 //! rounded to f16 there); dequantization, embedding lookups and the experts' products
-//! (`indexed_moe_forward`) run there too. Other types (Q8_1, Q8_K) keep their blocks on the host,
+//! (`indexed_moe_forward`) run there too. Where the device has NVIDIA's cooperative matrices of
+//! workgroup scope (`VK_NV_cooperative_matrix2`), the experts' products of a prompt and the
+//! K-quants' products of a K under 4096 run on ggml's `mul_mm_cm2` instead, the weight decoded as
+//! the matrices load it, accumulated in f16 as ggml's are (`CANDLE_VULKAN_COOPMAT2=0` turns it
+//! off); its decode functions take buffer device addresses, so every buffer has one there. Other types (Q8_1, Q8_K) keep their blocks on the host,
 //! their ops counted as fallbacks.
 //!
 //! # Errors
@@ -436,7 +440,7 @@ impl Plan {
 }
 
 /// Builds a kernel's push constants as u32 words.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Push(Vec<u32>);
 
 impl Push {
@@ -656,6 +660,20 @@ impl VulkanStorage {
         p1: f32,
         out_dtype: DType,
     ) -> Result<Option<Self>> {
+        self.unary_native_into(layout, op, p0, p1, out_dtype, 0)
+    }
+
+    /// [`Self::unary_native`] into a new storage of at least `capacity` elements (its elements past the result's are
+    /// not written).
+    fn unary_native_into(
+        &self,
+        layout: &Layout,
+        op: u32,
+        p0: f32,
+        p1: f32,
+        out_dtype: DType,
+        capacity: usize,
+    ) -> Result<Option<Self>> {
         let (Some(a), Some(d)) = (kind(self.dtype), kind(out_dtype)) else {
             return Ok(None);
         };
@@ -671,7 +689,9 @@ impl VulkanStorage {
         let Some(grid) = self.device.grid((plan.n as usize).div_ceil(WG_SIZE)) else {
             return Ok(None);
         };
-        let out = self.device.alloc_storage(plan.n as usize, out_dtype)?;
+        let out = self
+            .device
+            .alloc_storage((plan.n as usize).max(capacity), out_dtype)?;
         if plan.n > 0 {
             let push = Push::default()
                 .u(plan.n)
