@@ -2,10 +2,11 @@
 //!
 //! Spec: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
 
-use super::{GgmlDType, QTensor};
+use super::{GgmlDType, QStorage, QTensor};
 use crate::{Context, Device, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const DEFAULT_ALIGNMENT: u64 = 32;
 
@@ -116,6 +117,59 @@ impl TensorInfo {
             self.shape.dims().to_vec(),
             device,
         )
+    }
+
+    /// The tensor [`Self::read`] gives, borrowed from `map` (of the whole file, as [`Content::from_mmap`] makes it)
+    /// on the CPU instead of copied: the storage keeps the map alive and reads its pages at their first use, so the
+    /// weights are page cache, not a second copy in anonymous memory. Another device copies from the map, since its
+    /// upload needs the bytes; the pages it read stay mapped into the process (its file-backed resident memory) for as
+    /// long as the map lives, so a caller that keeps the map for its CPU tensors may rather [`Self::read`] a GPU's.
+    pub fn read_mapped(
+        &self,
+        map: &Arc<memmap2::Mmap>,
+        tensor_data_offset: u64,
+        device: &Device,
+    ) -> Result<QTensor> {
+        let dims = self.shape.dims();
+        let block_size = self.ggml_dtype.block_size();
+        let Some(tensor_elems) = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) else {
+            crate::bail!("gguf: tensor shape {dims:?} overflows")
+        };
+        if !tensor_elems.is_multiple_of(block_size) {
+            crate::bail!(
+                "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+            )
+        }
+        let Some(size_in_bytes) =
+            (tensor_elems / block_size).checked_mul(self.ggml_dtype.type_size())
+        else {
+            crate::bail!("gguf: tensor shape {dims:?} size overflows")
+        };
+        let start = tensor_data_offset.saturating_add(self.offset);
+        let range = usize::try_from(start)
+            .ok()
+            .and_then(|start| Some(start..start.checked_add(size_in_bytes)?))
+            .filter(|range| range.end <= map.len());
+        let Some(range) = range else {
+            crate::bail!(
+                "tensor needs {size_in_bytes} bytes at offset {start}, only {} remaining in file",
+                (map.len() as u64).saturating_sub(start)
+            )
+        };
+        match device {
+            Device::Cpu => QTensor::new(
+                QStorage::from_mapped(map.clone(), range, self.ggml_dtype)?,
+                dims,
+            ),
+            // A Metal buffer made over the map with no copy would go here (huggingface/candle#3785): one page-aligned
+            // buffer of the whole map, each tensor an offset into it.
+            _ => super::ggml_file::qtensor_from_ggml(
+                self.ggml_dtype,
+                &map[range],
+                dims.to_vec(),
+                device,
+            ),
+        }
     }
 }
 
@@ -577,6 +631,40 @@ impl Content {
             None => crate::bail!("cannot find tensor info for {name}"),
         };
         tensor_info.read(reader, self.tensor_data_offset, device)
+    }
+
+    /// [`Self::tensor`], borrowed from `map` on the CPU ([`TensorInfo::read_mapped`]); `map` is what
+    /// [`Self::from_mmap`] gives with the content.
+    pub fn tensor_mapped(
+        &self,
+        map: &Arc<memmap2::Mmap>,
+        name: &str,
+        device: &Device,
+    ) -> Result<QTensor> {
+        let tensor_info = match self.tensor_infos.get(name) {
+            Some(tensor_info) => tensor_info,
+            None => crate::bail!("cannot find tensor info for {name}"),
+        };
+        tensor_info.read_mapped(map, self.tensor_data_offset, device)
+    }
+
+    /// The content of the file at `path`, read through a read-only map of the whole file, and the map, which
+    /// [`Self::tensor_mapped`] lends CPU tensors from.
+    ///
+    /// # Safety
+    ///
+    /// The file must not be truncated or written while the map or a tensor from it lives (`memmap2::Mmap::map`'s
+    /// contract): a tensor would change under the reader, and a page past a truncated end faults with SIGBUS. Replacing
+    /// the file by a rename, or removing it, is safe, since the map holds the old file.
+    pub unsafe fn from_mmap<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<(Self, Arc<memmap2::Mmap>)> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).map_err(|e| crate::Error::from(e).with_path(path))?;
+        let map = unsafe { memmap2::MmapOptions::new().map(&file) }
+            .map_err(|e| crate::Error::from(e).with_path(path))?;
+        let content = Self::read(&mut std::io::Cursor::new(&map[..]))?;
+        Ok((content, Arc::new(map)))
     }
 }
 

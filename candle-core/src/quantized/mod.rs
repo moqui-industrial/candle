@@ -3,7 +3,11 @@ use crate::{
 };
 use iq_quants::{BlockIQ4nl, BlockIQ4xs};
 use k_quants::*;
+use memmap2::Mmap;
 use std::borrow::Cow;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::sync::Arc;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod avx;
@@ -69,6 +73,47 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
         "Data pointer must be aligned to T's alignment"
     );
     unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
+}
+
+fn owned<T: k_quants::GgmlType + Send + Sync + 'static>(blocks: Vec<T>) -> Box<dyn QuantizedType> {
+    Box::new(Blocks::Owned(blocks))
+}
+
+/// A window of `map` as quantized blocks, checked to hold whole blocks, to start on one and to lie inside the map.
+fn mapped_blocks<T: k_quants::GgmlType + Send + Sync + 'static>(
+    map: Arc<Mmap>,
+    range: Range<usize>,
+) -> Result<Box<dyn QuantizedType>> {
+    let type_size = std::mem::size_of::<T>();
+    if range.start > range.end || range.end > map.len() {
+        crate::bail!(
+            "a mapped {:?} window {range:?} is not inside the {} byte mapping",
+            T::DTYPE,
+            map.len()
+        )
+    }
+    if !range.len().is_multiple_of(type_size) {
+        crate::bail!(
+            "a mapped {:?} window of {} bytes is not a whole number of {type_size} byte blocks",
+            T::DTYPE,
+            range.len()
+        )
+    }
+    // `from_raw_parts` needs the pointer aligned, so the map's base counts, not only the offset.
+    let align = std::mem::align_of::<T>();
+    let addr = map.as_ptr() as usize + range.start;
+    if !addr.is_multiple_of(align) {
+        crate::bail!(
+            "a mapped {:?} window starts at {addr:#x}, which is not {align}-byte aligned",
+            T::DTYPE
+        )
+    }
+    Ok(Box::new(Blocks::Mapped {
+        map,
+        start: range.start,
+        len: range.len() / type_size,
+        _marker: PhantomData::<T>,
+    }))
 }
 
 pub struct QTensor {
@@ -156,6 +201,20 @@ impl QStorage {
         }
     }
 
+    /// Quantized CPU storage that borrows `range` of `map` instead of copying it.
+    ///
+    /// The mapping lives as long as the storage. Its pages are read at their first use and are page cache, reclaimed
+    /// as any clean file page is, rather than a copy in anonymous memory. The storage is read-only: quantizing into it
+    /// is an error. A repack (the x86 and aarch64 tiles) is built beside it at the first multiply, in memory of its own.
+    pub fn from_mapped(map: Arc<Mmap>, range: Range<usize>, dtype: GgmlDType) -> Result<Self> {
+        Ok(Self::Cpu(dtype.from_mapped(map, range)?))
+    }
+
+    /// CPU storage that owns `blocks`.
+    pub fn from_blocks<T: k_quants::GgmlType + Send + Sync + 'static>(blocks: Vec<T>) -> Self {
+        Self::Cpu(owned(blocks))
+    }
+
     fn block_size(&self) -> usize {
         match self {
             QStorage::Cpu(storage) => storage.block_size(),
@@ -195,7 +254,7 @@ impl QStorage {
     fn quantize(&mut self, src: &Storage) -> Result<()> {
         match (self, src) {
             (QStorage::Cpu(storage), Storage::Cpu(src)) => {
-                storage.from_float(src.as_slice::<f32>()?);
+                storage.from_float(src.as_slice::<f32>()?)?;
             }
             (QStorage::Metal(storage), Storage::Metal(src)) => storage.quantize(src)?,
             (QStorage::Cuda(storage), Storage::Cuda(src)) => storage.quantize(src)?,
@@ -213,7 +272,7 @@ impl QStorage {
     ) -> Result<()> {
         match (self, src) {
             (QStorage::Cpu(storage), Storage::Cpu(src)) => {
-                storage.from_float_imatrix(src.as_slice::<f32>()?, imatrix_weights, n_per_row);
+                storage.from_float_imatrix(src.as_slice::<f32>()?, imatrix_weights, n_per_row)?;
             }
             (QStorage::Metal(storage), Storage::Metal(src)) => {
                 storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
@@ -232,7 +291,7 @@ impl QStorage {
     fn quantize_onto(&mut self, src: &Storage) -> Result<()> {
         match (self, src) {
             (QStorage::Cpu(storage), Storage::Cpu(src)) => {
-                storage.from_float(src.as_slice::<f32>()?);
+                storage.from_float(src.as_slice::<f32>()?)?;
             }
             (QStorage::Metal(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             (QStorage::Cuda(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
@@ -250,7 +309,7 @@ impl QStorage {
     ) -> Result<()> {
         match (self, src) {
             (QStorage::Cpu(storage), Storage::Cpu(src)) => {
-                storage.from_float_imatrix(src.as_slice::<f32>()?, imatrix_weights, n_per_row);
+                storage.from_float_imatrix(src.as_slice::<f32>()?, imatrix_weights, n_per_row)?;
             }
             (QStorage::Metal(storage), Storage::Cpu(src)) => {
                 storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
@@ -389,52 +448,80 @@ impl GgmlDType {
     /// The block dtype
     pub fn cpu_zeros(&self, elem_count: usize) -> Box<dyn QuantizedType> {
         match self {
-            Self::F32 => Box::new(vec![f32::zeros(); elem_count]),
-            Self::F16 => Box::new(vec![f16::zeros(); elem_count]),
-            Self::Q4_0 => Box::new(vec![BlockQ4_0::zeros(); elem_count / BlockQ4_0::BLCK_SIZE]),
-            Self::Q4_1 => Box::new(vec![BlockQ4_1::zeros(); elem_count / BlockQ4_1::BLCK_SIZE]),
-            Self::Q5_0 => Box::new(vec![BlockQ5_0::zeros(); elem_count / BlockQ5_0::BLCK_SIZE]),
-            Self::Q5_1 => Box::new(vec![BlockQ5_1::zeros(); elem_count / BlockQ5_1::BLCK_SIZE]),
-            Self::Q8_0 => Box::new(vec![BlockQ8_0::zeros(); elem_count / BlockQ8_0::BLCK_SIZE]),
-            Self::Q8_1 => Box::new(vec![BlockQ8_1::zeros(); elem_count / BlockQ8_1::BLCK_SIZE]),
-            Self::Q2K => Box::new(vec![BlockQ2K::zeros(); elem_count / BlockQ2K::BLCK_SIZE]),
-            Self::Q3K => Box::new(vec![BlockQ3K::zeros(); elem_count / BlockQ3K::BLCK_SIZE]),
-            Self::Q4K => Box::new(vec![BlockQ4K::zeros(); elem_count / BlockQ4K::BLCK_SIZE]),
-            Self::Q5K => Box::new(vec![BlockQ5K::zeros(); elem_count / BlockQ5K::BLCK_SIZE]),
-            Self::Q6K => Box::new(vec![BlockQ6K::zeros(); elem_count / BlockQ6K::BLCK_SIZE]),
-            Self::Q8K => Box::new(vec![BlockQ8K::zeros(); elem_count / BlockQ8K::BLCK_SIZE]),
-            Self::IQ4NL => Box::new(vec![
+            Self::F32 => owned(vec![f32::zeros(); elem_count]),
+            Self::F16 => owned(vec![f16::zeros(); elem_count]),
+            Self::Q4_0 => owned(vec![BlockQ4_0::zeros(); elem_count / BlockQ4_0::BLCK_SIZE]),
+            Self::Q4_1 => owned(vec![BlockQ4_1::zeros(); elem_count / BlockQ4_1::BLCK_SIZE]),
+            Self::Q5_0 => owned(vec![BlockQ5_0::zeros(); elem_count / BlockQ5_0::BLCK_SIZE]),
+            Self::Q5_1 => owned(vec![BlockQ5_1::zeros(); elem_count / BlockQ5_1::BLCK_SIZE]),
+            Self::Q8_0 => owned(vec![BlockQ8_0::zeros(); elem_count / BlockQ8_0::BLCK_SIZE]),
+            Self::Q8_1 => owned(vec![BlockQ8_1::zeros(); elem_count / BlockQ8_1::BLCK_SIZE]),
+            Self::Q2K => owned(vec![BlockQ2K::zeros(); elem_count / BlockQ2K::BLCK_SIZE]),
+            Self::Q3K => owned(vec![BlockQ3K::zeros(); elem_count / BlockQ3K::BLCK_SIZE]),
+            Self::Q4K => owned(vec![BlockQ4K::zeros(); elem_count / BlockQ4K::BLCK_SIZE]),
+            Self::Q5K => owned(vec![BlockQ5K::zeros(); elem_count / BlockQ5K::BLCK_SIZE]),
+            Self::Q6K => owned(vec![BlockQ6K::zeros(); elem_count / BlockQ6K::BLCK_SIZE]),
+            Self::Q8K => owned(vec![BlockQ8K::zeros(); elem_count / BlockQ8K::BLCK_SIZE]),
+            Self::IQ4NL => owned(vec![
                 BlockIQ4nl::zeros();
                 elem_count / BlockIQ4nl::BLCK_SIZE
             ]),
-            Self::IQ4XS => Box::new(vec![
+            Self::IQ4XS => owned(vec![
                 BlockIQ4xs::zeros();
                 elem_count / BlockIQ4xs::BLCK_SIZE
             ]),
-            Self::BF16 => Box::new(vec![bf16::zeros(); elem_count]),
+            Self::BF16 => owned(vec![bf16::zeros(); elem_count]),
         }
     }
 
     pub fn from_data(&self, data: Cow<'_, [u8]>) -> Box<dyn QuantizedType> {
         let data: &[u8] = &data;
         match self {
-            Self::F32 => Box::new(as_t_slice::<f32>(data).to_vec()),
-            Self::F16 => Box::new(as_t_slice::<f16>(data).to_vec()),
-            Self::Q4_0 => Box::new(as_t_slice::<BlockQ4_0>(data).to_vec()),
-            Self::Q4_1 => Box::new(as_t_slice::<BlockQ4_1>(data).to_vec()),
-            Self::Q5_0 => Box::new(as_t_slice::<BlockQ5_0>(data).to_vec()),
-            Self::Q5_1 => Box::new(as_t_slice::<BlockQ5_1>(data).to_vec()),
-            Self::Q8_0 => Box::new(as_t_slice::<BlockQ8_0>(data).to_vec()),
-            Self::Q8_1 => Box::new(as_t_slice::<BlockQ8_1>(data).to_vec()),
-            Self::Q2K => Box::new(as_t_slice::<BlockQ2K>(data).to_vec()),
-            Self::Q3K => Box::new(as_t_slice::<BlockQ3K>(data).to_vec()),
-            Self::Q4K => Box::new(as_t_slice::<BlockQ4K>(data).to_vec()),
-            Self::Q5K => Box::new(as_t_slice::<BlockQ5K>(data).to_vec()),
-            Self::Q6K => Box::new(as_t_slice::<BlockQ6K>(data).to_vec()),
-            Self::Q8K => Box::new(as_t_slice::<BlockQ8K>(data).to_vec()),
-            Self::IQ4NL => Box::new(as_t_slice::<BlockIQ4nl>(data).to_vec()),
-            Self::IQ4XS => Box::new(as_t_slice::<BlockIQ4xs>(data).to_vec()),
-            Self::BF16 => Box::new(as_t_slice::<bf16>(data).to_vec()),
+            Self::F32 => owned(as_t_slice::<f32>(data).to_vec()),
+            Self::F16 => owned(as_t_slice::<f16>(data).to_vec()),
+            Self::Q4_0 => owned(as_t_slice::<BlockQ4_0>(data).to_vec()),
+            Self::Q4_1 => owned(as_t_slice::<BlockQ4_1>(data).to_vec()),
+            Self::Q5_0 => owned(as_t_slice::<BlockQ5_0>(data).to_vec()),
+            Self::Q5_1 => owned(as_t_slice::<BlockQ5_1>(data).to_vec()),
+            Self::Q8_0 => owned(as_t_slice::<BlockQ8_0>(data).to_vec()),
+            Self::Q8_1 => owned(as_t_slice::<BlockQ8_1>(data).to_vec()),
+            Self::Q2K => owned(as_t_slice::<BlockQ2K>(data).to_vec()),
+            Self::Q3K => owned(as_t_slice::<BlockQ3K>(data).to_vec()),
+            Self::Q4K => owned(as_t_slice::<BlockQ4K>(data).to_vec()),
+            Self::Q5K => owned(as_t_slice::<BlockQ5K>(data).to_vec()),
+            Self::Q6K => owned(as_t_slice::<BlockQ6K>(data).to_vec()),
+            Self::Q8K => owned(as_t_slice::<BlockQ8K>(data).to_vec()),
+            Self::IQ4NL => owned(as_t_slice::<BlockIQ4nl>(data).to_vec()),
+            Self::IQ4XS => owned(as_t_slice::<BlockIQ4xs>(data).to_vec()),
+            Self::BF16 => owned(as_t_slice::<bf16>(data).to_vec()),
+        }
+    }
+
+    /// Quantized blocks borrowed from `range` of `map`: unlike [`Self::from_data`], nothing is copied, and the
+    /// storage keeps the map alive and reads its pages at their first use.
+    pub fn from_mapped(
+        self,
+        map: Arc<Mmap>,
+        range: Range<usize>,
+    ) -> Result<Box<dyn QuantizedType>> {
+        match self {
+            Self::F32 => mapped_blocks::<f32>(map, range),
+            Self::F16 => mapped_blocks::<f16>(map, range),
+            Self::Q4_0 => mapped_blocks::<BlockQ4_0>(map, range),
+            Self::Q4_1 => mapped_blocks::<BlockQ4_1>(map, range),
+            Self::Q5_0 => mapped_blocks::<BlockQ5_0>(map, range),
+            Self::Q5_1 => mapped_blocks::<BlockQ5_1>(map, range),
+            Self::Q8_0 => mapped_blocks::<BlockQ8_0>(map, range),
+            Self::Q8_1 => mapped_blocks::<BlockQ8_1>(map, range),
+            Self::Q2K => mapped_blocks::<BlockQ2K>(map, range),
+            Self::Q3K => mapped_blocks::<BlockQ3K>(map, range),
+            Self::Q4K => mapped_blocks::<BlockQ4K>(map, range),
+            Self::Q5K => mapped_blocks::<BlockQ5K>(map, range),
+            Self::Q6K => mapped_blocks::<BlockQ6K>(map, range),
+            Self::Q8K => mapped_blocks::<BlockQ8K>(map, range),
+            Self::IQ4NL => mapped_blocks::<BlockIQ4nl>(map, range),
+            Self::IQ4XS => mapped_blocks::<BlockIQ4xs>(map, range),
+            Self::BF16 => mapped_blocks::<bf16>(map, range),
         }
     }
 
@@ -506,14 +593,56 @@ pub trait QuantizedType: Send + Sync {
     fn storage_size_in_bytes(&self) -> usize;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
+    /// Quantizes `xs` into the blocks; an error on read-only (mapped) storage.
     #[allow(clippy::wrong_self_convention)]
-    fn from_float(&mut self, xs: &[f32]);
+    fn from_float(&mut self, xs: &[f32]) -> Result<()>;
     #[allow(clippy::wrong_self_convention)]
-    fn from_float_imatrix(&mut self, xs: &[f32], imatrix_weights: &[f32], n_per_row: usize);
+    fn from_float_imatrix(
+        &mut self,
+        xs: &[f32],
+        imatrix_weights: &[f32],
+        n_per_row: usize,
+    ) -> Result<()>;
     fn size(&self) -> usize;
 }
 
-impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+/// The blocks behind a CPU quantized tensor: owned, or a window of a memory map (`QStorage::from_mapped`).
+enum Blocks<T> {
+    Owned(Vec<T>),
+    Mapped {
+        map: Arc<Mmap>,
+        /// The window's first byte in the map.
+        start: usize,
+        /// Its length in blocks.
+        len: usize,
+        _marker: PhantomData<T>,
+    },
+}
+
+impl<T> Blocks<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Owned(blocks) => blocks,
+            // SAFETY: `mapped_blocks` checked that the window holds whole blocks, starts aligned for `T` and lies inside
+            // the map, which `self` keeps alive; the block types are plain data, valid for any bytes. The mapping is
+            // read-only, and the file is not changed while it is mapped (`gguf_file::Content::from_mmap`'s contract).
+            Self::Mapped {
+                map, start, len, ..
+            } => unsafe { std::slice::from_raw_parts(map.as_ptr().add(*start).cast::<T>(), *len) },
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> Result<&mut [T]> {
+        match self {
+            Self::Owned(blocks) => Ok(blocks),
+            Self::Mapped { .. } => {
+                crate::bail!("a memory-mapped quantized tensor is read-only")
+            }
+        }
+    }
+}
+
+impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Blocks<T> {
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
         k_quants::matmul(mkn, lhs, self.as_slice(), dst)
     }
@@ -531,6 +660,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         dst: &mut [f32],
     ) -> Result<()> {
         use rayon::prelude::*;
+        let blocks = self.as_slice();
         // Output rows per task: about 32 KB of weights, so a matrix of short rows (a down projection's) is not cut
         // into tasks whose scheduling costs as much as their reads, while a decode step's few (token, expert) pairs
         // still share out over the pool.
@@ -545,10 +675,10 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         let kb = k / T::BLCK_SIZE;
         let kxb = k / T::VecDotType::BLCK_SIZE;
         let rows_per_task = ((32 << 10) / (kb * std::mem::size_of::<T>()).max(1)).clamp(16, 256);
-        if self.len() != n_experts * n * kb {
+        if blocks.len() != n_experts * n * kb {
             crate::bail!(
                 "indexed matmul: {} blocks for ({n_experts}, {n}, {k})",
-                self.len()
+                blocks.len()
             )
         }
         if topk == 0 || !ids.len().is_multiple_of(topk) {
@@ -568,7 +698,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
             unsafe {
                 moe_x86::indexed(
                     T::DTYPE,
-                    &mut [(self.as_ptr() as *const u8, dst)],
+                    &mut [(blocks.as_ptr() as *const u8, dst)],
                     (n_experts, n, k),
                     lhs,
                     x_rows,
@@ -599,7 +729,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
                         let at = task * rows_per_task + i;
                         let (pair, row) = (at / n, at % n);
                         let expert = ids[pair] as usize;
-                        let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
+                        let w = &blocks[(expert * n + row) * kb..(expert * n + row + 1) * kb];
                         let x = x_of(pair);
                         *o = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
                     }
@@ -621,7 +751,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         tasks.par_iter().for_each(|&(expert, slice)| {
             let rows = slice * EXPERT_ROWS_PER_TASK..((slice + 1) * EXPERT_ROWS_PER_TASK).min(n);
             for row in rows {
-                let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
+                let w = &blocks[(expert * n + row) * kb..(expert * n + row + 1) * kb];
                 for &pair in &pairs[expert] {
                     let pair = pair as usize;
                     let x = x_of(pair);
@@ -636,6 +766,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     }
 
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage> {
+        let blocks = self.as_slice();
         if !hidden.is_multiple_of(T::BLCK_SIZE) {
             crate::bail!(
                 "quantized embedding hidden size {hidden} is not divisible by block size {}",
@@ -643,10 +774,10 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
             )
         }
         let row_blocks = hidden / T::BLCK_SIZE;
-        if self.len() != rows * row_blocks {
+        if blocks.len() != rows * row_blocks {
             crate::bail!(
                 "quantized tensor has {} blocks, expected {}",
-                self.len(),
+                blocks.len(),
                 rows * row_blocks
             )
         }
@@ -656,7 +787,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
             if row >= rows {
                 crate::bail!("embedding id {row} is out of range for {rows} rows")
             }
-            let src = &self[row * row_blocks..(row + 1) * row_blocks];
+            let src = &blocks[row * row_blocks..(row + 1) * row_blocks];
             let dst = &mut out[out_row * hidden..(out_row + 1) * hidden];
             T::to_float(src, dst);
         }
@@ -664,15 +795,22 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     }
 
     fn size(&self) -> usize {
-        self.len() * core::mem::size_of::<T>()
+        std::mem::size_of_val(self.as_slice())
     }
 
-    fn from_float(&mut self, xs: &[f32]) {
-        T::from_float(xs, self)
+    fn from_float(&mut self, xs: &[f32]) -> Result<()> {
+        T::from_float(xs, self.as_mut_slice()?);
+        Ok(())
     }
 
-    fn from_float_imatrix(&mut self, xs: &[f32], imatrix_weights: &[f32], n_per_row: usize) {
-        T::from_float_imatrix(xs, self, imatrix_weights, n_per_row)
+    fn from_float_imatrix(
+        &mut self,
+        xs: &[f32],
+        imatrix_weights: &[f32],
+        n_per_row: usize,
+    ) -> Result<()> {
+        T::from_float_imatrix(xs, self.as_mut_slice()?, imatrix_weights, n_per_row);
+        Ok(())
     }
 
     fn dtype(&self) -> GgmlDType {
@@ -690,11 +828,11 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     }
 
     fn storage_size_in_bytes(&self) -> usize {
-        self.len() * std::mem::size_of::<T>()
+        std::mem::size_of_val(self.as_slice())
     }
 
     fn as_ptr(&self) -> *const u8 {
-        self.as_ptr() as *const u8
+        self.as_slice().as_ptr() as *const u8
     }
 }
 

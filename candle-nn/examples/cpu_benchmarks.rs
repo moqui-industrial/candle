@@ -223,7 +223,7 @@ impl Benchmark for QMatMul {
     fn preprocess() -> Result<Self::PreProcessData> {
         let zeros = vec![candle::quantized::k_quants::BlockQ4_0::zeros(); 4096 * 11008 / 32];
         let mm = candle::quantized::QTensor::new(
-            candle::quantized::QStorage::Cpu(Box::new(zeros)),
+            candle::quantized::QStorage::from_blocks(zeros),
             (4096, 11008),
         )?;
         let mm = candle::quantized::QMatMul::from_qtensor(mm)?;

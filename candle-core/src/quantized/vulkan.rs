@@ -134,9 +134,9 @@ impl QVulkanStorage {
         }
     }
 
-    fn quantized_host(&self, f: impl FnOnce(&mut dyn QuantizedType)) -> Result<Self> {
+    fn quantized_host(&self, f: impl FnOnce(&mut dyn QuantizedType) -> Result<()>) -> Result<Self> {
         let mut host = self.dtype.cpu_zeros(self.elem_count());
-        f(host.as_mut());
+        f(host.as_mut())?;
         Self::from_host(&self.device, host)
     }
 
