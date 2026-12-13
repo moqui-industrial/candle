@@ -255,6 +255,27 @@ impl Allocator {
         }
     }
 
+    /// The bytes of a new block a request of `size` bytes would make, or None where a shared block's free range or a
+    /// kept block serves it.
+    pub(crate) fn new_block_bytes(&self, kind: MemKind, size: u64) -> Option<u64> {
+        let size = rounded_size(size);
+        if size <= SMALL_MAX {
+            let fits = self.pools[kind as usize]
+                .iter()
+                .any(|sb| sb.free.values().any(|len| *len >= size));
+            return (!fits).then_some(BLOCK_SIZE);
+        }
+        let class = Some(size_class(size))
+            .filter(|c| *c <= self.max_block)
+            .unwrap_or(size);
+        let kept = kind == MemKind::Device
+            && self
+                .cache
+                .iter()
+                .any(|b| b.size >= class && b.size - class <= class / 8);
+        (!kept).then_some(class)
+    }
+
     /// A range of at least `size` bytes.
     pub(crate) fn alloc(
         &mut self,
@@ -354,6 +375,18 @@ impl Allocator {
                 self.pending.push((serial, range));
             }
         }
+    }
+
+    /// Bytes of device memory kept for reuse that no tensor holds: the freed dedicated blocks and the empty shared
+    /// ones, which [`Self::trim`] gives back to the driver.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        let cached: u64 = self.cache.iter().map(|b| b.size).sum();
+        let empty: u64 = self.pools[MemKind::Device as usize]
+            .iter()
+            .filter(|sb| sb.used == 0 && Arc::strong_count(&sb.block) == 1)
+            .map(|sb| sb.block.size)
+            .sum();
+        cached + empty
     }
 
     /// Gives the kept device blocks and the empty shared blocks back to the driver.

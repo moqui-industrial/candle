@@ -26,7 +26,7 @@
 //!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
 //! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), cast
-//!   f64 to and from f32, and fp8 e4m3 to and from the float kinds (as the `float8` crate rounds and
+//!   f64 to and from f32 and i64, and fp8 e4m3 to and from the float kinds (as the `float8` crate rounds and
 //!   saturates); copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
@@ -39,6 +39,19 @@
 //! accumulates in f32 and reads its operands by their strides, transposed and broadcast ones
 //! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
 //! debug level when it opens.
+//!
+//! # Convolutions
+//!
+//! `conv1d` and `conv2d` lay the input's windows out as columns and multiply them by the kernel on the product
+//! kernels; `conv_transpose1d` multiplies the input by the kernel and overlaps the products into the output, or, with
+//! padding or a dilation, runs on a direct kernel (`conv.rs`). The products are rounded to the dtype before the
+//! overlap adds them (in f32), as on the CPU, so at f16 and bf16 such an output is rounded twice. Long inputs go in blocks, so that the columns stay
+//! under 64 MiB. Groups are candle's own, a convolution per group.
+//!
+//! # Pooling and upsampling
+//!
+//! `avg_pool2d`, `max_pool2d` and the nearest and bilinear upsamplings run on `pool.comp`, the rows and columns an
+//! upsampling reads computed on the host as the CPU computes them (`pool.rs`).
 //!
 //! # Quantized tensors
 //!
@@ -111,11 +124,13 @@
 //! `CANDLE_VULKAN_DEVICE=n` picks the device the tests run on, and
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
+mod conv;
 mod device;
 mod fused;
 mod matmul;
 mod memory;
 mod nn;
+mod pool;
 mod quant;
 
 pub(crate) use quant::supports as quant_supports;
@@ -180,11 +195,12 @@ impl VulkanDevice {
     /// The device memory this process may still allocate, in bytes, where the device reports its budget
     /// (`VK_EXT_memory_budget`: NVIDIA's and Mesa's drivers among others): the budget of the heap tensors live in less
     /// what the process uses of it. The budget is the heap less other processes' use, as the driver estimates it, so it
-    /// moves as they allocate. Memory the backend keeps for reuse ([`Self::reserved_bytes`]) counts as used. None where
-    /// the device does not report it.
+    /// moves as they allocate. Memory the backend keeps for reuse with no tensor in it (freed blocks it has not given
+    /// back) counts as available, as an allocation whose new block would pass the budget gives it back first; the
+    /// rest of [`Self::reserved_bytes`] counts as used. None where the device does not report it.
     pub fn memory_available(&self) -> Option<u64> {
         let (budget, usage) = self.inner.memory_budget()?;
-        Some(budget.saturating_sub(usage))
+        Some(budget.saturating_sub(usage) + self.inner.kept_bytes())
     }
 
     /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`]'s, else the one
@@ -1106,6 +1122,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv1d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv1d", |a, k| a.conv1d(l, k, kernel_l, params))
     }
 
@@ -1116,6 +1135,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose1D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv_transpose1d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv_transpose1d", |a, k| {
             a.conv_transpose1d(l, k, kernel_l, params)
         })
@@ -1128,6 +1150,9 @@ impl BackendStorage for VulkanStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv2D,
     ) -> Result<Self> {
+        if let Some(s) = self.conv2d_native(l, kernel, kernel_l, params)? {
+            return Ok(s);
+        }
         self.fallback2(kernel, "conv2d", |a, k| a.conv2d(l, k, kernel_l, params))
     }
 
@@ -1144,18 +1169,30 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn avg_pool2d(&self, l: &Layout, k: (usize, usize), s: (usize, usize)) -> Result<Self> {
+        if let Some(out) = self.pool2d_native(l, k, s, false)? {
+            return Ok(out);
+        }
         self.fallback("avg_pool2d", |c| c.avg_pool2d(l, k, s))
     }
 
     fn max_pool2d(&self, l: &Layout, k: (usize, usize), s: (usize, usize)) -> Result<Self> {
+        if let Some(out) = self.pool2d_native(l, k, s, true)? {
+            return Ok(out);
+        }
         self.fallback("max_pool2d", |c| c.max_pool2d(l, k, s))
     }
 
     fn upsample_nearest1d(&self, l: &Layout, sz: usize) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, 1, sz, None)? {
+            return Ok(out);
+        }
         self.fallback("upsample_nearest1d", |c| c.upsample_nearest1d(l, sz))
     }
 
     fn upsample_nearest2d(&self, l: &Layout, h: usize, w: usize) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, h, w, None)? {
+            return Ok(out);
+        }
         self.fallback("upsample_nearest2d", |c| c.upsample_nearest2d(l, h, w))
     }
 
@@ -1168,6 +1205,9 @@ impl BackendStorage for VulkanStorage {
         scale_h: Option<f64>,
         scale_w: Option<f64>,
     ) -> Result<Self> {
+        if let Some(out) = self.upsample_native(l, h, w, Some((align_corners, scale_h, scale_w)))? {
+            return Ok(out);
+        }
         self.fallback("upsample_bilinear2d", |c| {
             c.upsample_bilinear2d(l, h, w, align_corners, scale_h, scale_w)
         })
@@ -1458,6 +1498,47 @@ fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage
 mod tests {
     use super::*;
     use crate::{Device, Tensor};
+
+    /// A new block that would pass the memory budget gives the kept blocks back first, on a driver that would not
+    /// refuse it: here the budget is capped just past what the process uses, with a block kept.
+    #[test]
+    fn a_new_block_past_the_budget_gives_the_kept_ones_back() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        if inner.memory_budget().is_none() {
+            println!("{}: no memory budget", inner.info.name);
+            return Ok(());
+        }
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+        });
+        // 40 MiB, a dedicated block, freed and kept
+        let a = Tensor::zeros(10 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        drop(a);
+        device.synchronize()?;
+        assert!(inner.kept_bytes() >= 40 << 20);
+        // under the budget: a block of another class is made beside the kept one
+        let b = Tensor::zeros(15 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        assert_eq!(inner.budget_trims(), 0);
+        assert!(inner.kept_bytes() >= 40 << 20);
+        drop(b);
+        device.synchronize()?;
+        // the budget capped at what the process uses: a block of a third class gives the kept ones back first
+        let (_, usage) = inner.memory_budget().expect("a budget");
+        inner.set_budget_cap(usage + (16 << 20));
+        let c = Tensor::zeros(20 << 20, crate::DType::F32, &device)?;
+        device.synchronize()?;
+        inner.set_budget_cap(0);
+        assert_eq!(inner.budget_trims(), 1);
+        assert_eq!(inner.kept_bytes(), 0);
+        assert_eq!(c.dims(), [20 << 20]);
+        Ok(())
+    }
 
     /// A failed submission loses the work recorded before it: the op that submitted gets the
     /// error, and every later op and read on the device fails too, rather than read stale data.

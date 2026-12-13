@@ -192,5 +192,12 @@ void main() {
     if ((p.flags & 1u) == 0u) {
         STRIDED_OFFSET(src, i, p.rank, p.dims, p.a_strides);
     }
+#if A_KIND == K_F64 && D_KIND == K_I64
+    // f64 to i64 directly, not through f32, which would round integers past 2^24
+    d[p.d_off + i] = f64_bits_to_i64_sat(a[p.a_off + src]);
+#elif A_KIND == K_I64 && D_KIND == K_F64
+    d[p.d_off + i] = i64_to_f64_bits(a[p.a_off + src]);
+#else
     d[p.d_off + i] = D_STORE(convert(A_LOAD(a[p.a_off + src])));
+#endif
 }
