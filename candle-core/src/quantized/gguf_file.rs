@@ -153,20 +153,8 @@ impl TensorInfo {
         device: &Device,
     ) -> Result<QTensor> {
         let dims = self.shape.dims();
-        let block_size = self.ggml_dtype.block_size();
-        let Some(tensor_elems) = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) else {
-            crate::bail!("gguf: tensor shape {dims:?} overflows")
-        };
-        if !tensor_elems.is_multiple_of(block_size) {
-            crate::bail!(
-                "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
-            )
-        }
-        let Some(size_in_bytes) =
-            (tensor_elems / block_size).checked_mul(self.ggml_dtype.type_size())
-        else {
-            crate::bail!("gguf: tensor shape {dims:?} size overflows")
-        };
+        let size_in_bytes = self.size_in_bytes()?;
+        // Checked here too, not only in `Content::read`: a `TensorInfo` is public, and `map` may be any map.
         let start = tensor_data_offset.saturating_add(self.offset);
         let range = usize::try_from(start)
             .ok()
@@ -179,12 +167,21 @@ impl TensorInfo {
             )
         };
         match device {
-            Device::Cpu => QTensor::new(
-                QStorage::from_mapped(map.clone(), range, self.ggml_dtype)?,
-                dims,
-            ),
+            // The window is whole blocks inside the map (checked above), so `from_mapped` refuses only one not aligned
+            // for its block type (a file whose alignment is not a multiple of it): that tensor is copied instead.
+            Device::Cpu => match QStorage::from_mapped(map.clone(), range.clone(), self.ggml_dtype)
+            {
+                Ok(storage) => QTensor::new(storage, dims),
+                Err(_) => super::ggml_file::qtensor_from_ggml(
+                    self.ggml_dtype,
+                    &map[range],
+                    dims.to_vec(),
+                    device,
+                ),
+            },
             // A Metal buffer made over the map with no copy would go here (huggingface/candle#3785): one page-aligned
             // buffer of the whole map, each tensor an offset into it.
+            // `qtensor_from_ggml` borrows the window when it is aligned for the block type and copies it when not.
             _ => super::ggml_file::qtensor_from_ggml(
                 self.ggml_dtype,
                 &map[range],
@@ -864,6 +861,46 @@ mod tests {
         let err = result.expect_err("loader must reject a tensor whose byte size overflows usize");
         // Assert the specific overflow variant, not just any error — a plain
         // file-length failure would also make `is_err()` pass.
+        assert!(
+            matches!(err, crate::Error::TensorSizeOverflow { .. }),
+            "expected TensorSizeOverflow, got {err}"
+        );
+    }
+
+    /// A small read-only map, for `read_mapped`'s refusals.
+    fn small_map() -> Arc<memmap2::Mmap> {
+        let map = memmap2::MmapOptions::new().len(4096).map_anon().unwrap();
+        Arc::new(map.make_read_only().unwrap())
+    }
+
+    /// [`gguf_rejects_overflowing_shape`] through `read_mapped`: the same refusal, the same variant.
+    #[test]
+    fn gguf_mapped_rejects_overflowing_shape() {
+        let info = TensorInfo {
+            ggml_dtype: GgmlDType::F32,
+            shape: crate::Shape::from(vec![usize::MAX, usize::MAX]),
+            offset: 0,
+        };
+        let err = info
+            .read_mapped(&small_map(), 0, &Device::Cpu)
+            .expect_err("a shape whose element count overflows usize is refused");
+        assert!(
+            matches!(err, crate::Error::ShapeElementCountOverflow { .. }),
+            "expected ShapeElementCountOverflow, got {err}"
+        );
+    }
+
+    /// [`gguf_rejects_overflowing_byte_size`] through `read_mapped`.
+    #[test]
+    fn gguf_mapped_rejects_overflowing_byte_size() {
+        let info = TensorInfo {
+            ggml_dtype: GgmlDType::F32,
+            shape: crate::Shape::from(vec![usize::MAX / 4 + 1]),
+            offset: 0,
+        };
+        let err = info
+            .read_mapped(&small_map(), 0, &Device::Cpu)
+            .expect_err("a tensor whose byte size overflows usize is refused");
         assert!(
             matches!(err, crate::Error::TensorSizeOverflow { .. }),
             "expected TensorSizeOverflow, got {err}"

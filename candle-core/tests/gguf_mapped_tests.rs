@@ -172,6 +172,29 @@ fn mapped_window_is_checked() -> Result<()> {
     Ok(())
 }
 
+/// A window not aligned for its block type (a table entry no writer makes) is copied rather than refused.
+#[test]
+fn a_misaligned_window_is_copied() -> Result<()> {
+    let dev = Device::Cpu;
+    let scratch = Scratch::new("misaligned");
+    write(
+        &scratch,
+        &[
+            ("a", GgmlDType::Q8_0, &[2, 256]),
+            ("b", GgmlDType::Q8_0, &[2, 256]),
+        ],
+    )?;
+    let (mut content, map) = mapped(scratch.path())?;
+    let info = content.tensor_infos.get_mut("a").expect("a");
+    info.offset += 1;
+    let start = (content.tensor_data_offset + content.tensor_infos["a"].offset) as usize;
+    let q = content.tensor_mapped(&map, "a", &dev)?;
+    assert!(!borrows(&q, &map)?, "copied");
+    let size = 2 * 8 * GgmlDType::Q8_0.type_size();
+    assert_eq!(q.data()?.as_ref(), &map[start..start + size]);
+    Ok(())
+}
+
 /// The mixture-of-experts paths read stacked mapped experts as they read copied ones: the indexed matmul pair by pair
 /// (a decode step) and expert by expert (a prompt; AVX-512 VNNI's kernel where the CPU has it), and the fused SwiGLU.
 #[test]
@@ -235,6 +258,8 @@ fn mapped_experts_run_the_moe_paths() -> Result<()> {
 
 /// A mapped tensor outlives its file's name: the store removes a model's files, or renames a new download over one,
 /// while a session may still hold it, and the map keeps the old file.
+// Unix only: on Windows a mapped file cannot be renamed over or removed.
+#[cfg(unix)]
 #[test]
 fn a_mapped_tensor_outlives_its_file_name() -> Result<()> {
     let dev = Device::Cpu;
