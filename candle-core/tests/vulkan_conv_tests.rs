@@ -21,6 +21,12 @@ fn pseudo_random(shape: &[usize], seed: u64) -> Result<Tensor> {
     Tensor::from_vec(v, shape, &Device::Cpu)
 }
 
+/// One test at a time: each checks that the sum of the fallback counts does not move, and one makes a fallback.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The sum of the fallback counts, for a check that an op ran on the device.
 fn fallbacks() -> u64 {
     vulkan::fallback_counts().iter().map(|(_, n)| n).sum()
@@ -66,6 +72,7 @@ const DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
 /// conv1d of every form: (batch, c_in, length, c_out, k, padding, stride, dilation, groups).
 #[test]
 fn conv1d_agrees_with_the_cpu() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     let cases = [
         (1, 1, 10, 1, 3, 0, 1, 1, 1),
@@ -111,6 +118,7 @@ fn conv1d_agrees_with_the_cpu() -> Result<()> {
 /// A conv1d whose columns pass the block size (64 MiB) goes in blocks, each written into its place.
 #[test]
 fn a_long_conv1d_goes_in_blocks() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     // 60000 positions of 32 channels by 9 taps: 69 MB of f32 columns, two blocks
     let x = pseudo_random(&[1, 32, 60000], 50)?;
@@ -127,6 +135,7 @@ fn a_long_conv1d_goes_in_blocks() -> Result<()> {
 /// Blocked convolutions of a batch of two at bf16: each block's columns and products hold both batches.
 #[test]
 fn blocked_convolutions_of_a_batch_at_bf16() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     // 2 by 60000 positions of 32 channels by 9 taps at bf16: 69 MB of columns, two blocks
     let x = pseudo_random(&[2, 32, 60000], 400)?;
@@ -161,6 +170,7 @@ fn blocked_convolutions_of_a_batch_at_bf16() -> Result<()> {
 /// conv2d of every form: (batch, c_in, h, w, c_out, k_h, k_w, padding, stride, dilation, groups).
 #[test]
 fn conv2d_agrees_with_the_cpu() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     let cases = [
         (1, 1, 5, 5, 1, 3, 3, 0, 1, 1, 1),
@@ -216,6 +226,7 @@ fn conv2d_agrees_with_the_cpu() -> Result<()> {
 /// groups). Without padding and dilation it is the product and overlap (col2im); with them the direct kernel.
 #[test]
 fn conv_transpose1d_agrees_with_the_cpu() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     let cases = [
         (1, 1, 6, 1, 3, 0, 0, 1, 1, 1),
@@ -278,6 +289,7 @@ fn conv_transpose1d_agrees_with_the_cpu() -> Result<()> {
 /// positions before it whose taps reach its outputs.
 #[test]
 fn a_long_conv_transpose1d_goes_in_blocks() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     // 40000 positions by 64 channels by 8 taps: 82 MB of f32 products, two blocks; and k not a multiple of the stride
     for (k, stride) in [(8, 4), (7, 3)] {
@@ -298,6 +310,7 @@ fn a_long_conv_transpose1d_goes_in_blocks() -> Result<()> {
 /// first in its window kept and a later one skipped.
 #[test]
 fn pooling_agrees_with_the_cpu() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     let x = pseudo_random(&[2, 3, 9, 11], 200)?;
     for (k, stride) in [
@@ -360,6 +373,7 @@ fn pooling_agrees_with_the_cpu() -> Result<()> {
 /// f32 here, f64 there), with and without align_corners and scale factors, and gives its input back at its own size.
 #[test]
 fn upsampling_agrees_with_the_cpu() -> Result<()> {
+    let _one = serial();
     let device = vulkan_test_device()?;
     let x = pseudo_random(&[2, 3, 5, 7], 300)?;
     let exact = |want: &Tensor, got: &Tensor, what: &str| -> Result<()> {
