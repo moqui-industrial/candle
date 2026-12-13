@@ -4,7 +4,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::{
     conv::ParamsConv2D,
-    cpu_backend::{copy_strided_src_, Im2Col, Map1, Map2, MatMul},
+    cpu_backend::{copy_strided_src_, half_matmul::matmul, Im2Col, Map1, Map2},
     shape::dims4,
     Layout, Result, WithDType,
 };
@@ -103,8 +103,8 @@ fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
         let inp_layout = Layout::contiguous((p.c_in, spatial_size));
 
         // Perform matmul: [c_out, c_in] @ [c_in, spatial_size] -> [c_out, spatial_size]
-        let matmul = MatMul((1, p.c_out, spatial_size, p.c_in));
-        let result = matmul.f(&k_reshaped, &k_layout, &inp_reshaped, &inp_layout)?;
+        let bmnk = (1, p.c_out, spatial_size, p.c_in);
+        let result = matmul(bmnk, &k_reshaped, &k_layout, &inp_reshaped, &inp_layout)?;
 
         // Copy result to output
         let out_offset = b_idx * p.c_out * spatial_size;
@@ -236,7 +236,7 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             }
 
             // Now perform matmul: k_cache [c_out, k_size] @ col_tile [k_size, tile_size]
-            let matmul = MatMul((1, p.c_out, tile_size, k_size));
+            let bmnk = (1, p.c_out, tile_size, k_size);
 
             // Layouts for matmul
             // k_flat layout: [c_out, k_size] with stride [k_size, 1]
@@ -244,7 +244,7 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             let col_layout = Layout::contiguous((k_size, tile_size));
 
             // Perform matmul
-            let result = matmul.f(&k_flat, &k_layout, &col_tile, &col_layout)?;
+            let result = matmul(bmnk, &k_flat, &k_layout, &col_tile, &col_layout)?;
 
             // Copy results to output: result is [c_out, tile_size]
             for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {
@@ -399,7 +399,7 @@ fn conv2d_im2col_gemm<T: WithDType + num_traits::Num + Copy + 'static>(
         let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
             .transpose(1, 2)?
             .broadcast_as((b, k, n))?;
-        MatMul((b, m, n, k)).f(&col, &col_l, kernel, &kernel_l)?
+        matmul((b, m, n, k), &col, &col_l, kernel, &kernel_l)?
     } else {
         // copy_strided_src_ materializes the kernel into kernel_c starting at index 0, so the
         // matmul layout must use offset 0, not the original (strided) kernel's start offset.
@@ -408,7 +408,7 @@ fn conv2d_im2col_gemm<T: WithDType + num_traits::Num + Copy + 'static>(
         let kernel_l = Layout::contiguous_with_offset((1, n, k), 0)
             .transpose(1, 2)?
             .broadcast_as((b, k, n))?;
-        MatMul((b, m, n, k)).f(&col, &col_l, &kernel_c, &kernel_l)?
+        matmul((b, m, n, k), &col, &col_l, &kernel_c, &kernel_l)?
     };
     let res_l = Layout::contiguous((b, h_out, w_out, p.c_out))
         .transpose(1, 2)?
