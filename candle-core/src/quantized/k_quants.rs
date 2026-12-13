@@ -2655,7 +2655,41 @@ pub(crate) fn matmul_q4k_x8(
             return Ok(());
         }
 
-        for row_idx in 0..m {
+        // four rows a tile, each block of the weights used by the four while in cache; the
+        // last m % 4 rows as gemvs
+        let m_tiled = m & !3;
+        if m_tiled > 0 {
+            use crate::quantized::neon::store_q4kx8_4x8;
+            let lhs_ptr = lhs_b.as_ptr() as usize;
+            let dst_ptr = dst.as_mut_ptr() as usize;
+            pool.execute_chunked((m_tiled / 4) * n_groups, |range| {
+                let lhs_ptr = lhs_ptr as *const BlockQ8K;
+                let repacked_ptr = repacked_ptr as *const BlockQ4Kx8;
+                for tile in range {
+                    let row_group = tile / n_groups;
+                    let col_group = tile - row_group * n_groups;
+                    let lhs_tile = unsafe {
+                        std::slice::from_raw_parts(
+                            lhs_ptr.add(row_group * 4 * k_in_blocks),
+                            4 * k_in_blocks,
+                        )
+                    };
+                    let rhs_tile = unsafe {
+                        std::slice::from_raw_parts(
+                            repacked_ptr.add(col_group * k_in_blocks),
+                            k_in_blocks,
+                        )
+                    };
+                    let (row, col) = (row_group * 4, col_group * 8);
+                    let dst_ptr = dst_ptr as *mut f32;
+                    unsafe {
+                        store_q4kx8_4x8(dst_ptr, n, row, col, lhs_tile, rhs_tile, k_in_blocks)
+                    };
+                }
+            });
+        }
+
+        for row_idx in m_tiled..m {
             let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
             let lhs_row_ptr = lhs_row.as_ptr() as usize;
             let dst_row_ptr = dst[row_idx * n..(row_idx + 1) * n].as_mut_ptr() as usize;

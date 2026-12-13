@@ -4678,16 +4678,16 @@ pub(crate) fn vec_dot_8_q4k_q8k(n: usize, xs: &[BlockQ4Kx8], ys: &[BlockQ8K]) ->
     unsafe { vec_dot_8_q4k_q8k_kernel::<true>(n, xs, ys) }
 }
 
+/// One Q4_K block of eight packed columns against one row's Q8_K block, added into the
+/// row's accumulators (columns 0..4 and 4..8): the step of the gemv, and of the 4-row tile.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
-    n: usize,
-    xs: &[BlockQ4Kx8],
-    ys: &[BlockQ8K],
-) -> [f32; 8] {
-    debug_assert!(n.is_multiple_of(QK_K));
-    let mut out = [0f32; 8];
-
+unsafe fn q4kx8_q8k_block<const HW: bool>(
+    q4: &BlockQ4Kx8,
+    q8: &BlockQ8K,
+    vacc_0: &mut float32x4_t,
+    vacc_1: &mut float32x4_t,
+) {
     #[inline(always)]
     unsafe fn load_f16x4(ptr: *const half::f16) -> float32x4_t {
         let raw = vld1_u64(ptr as *const u64);
@@ -4701,124 +4701,177 @@ unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
         result
     }
 
-    unsafe {
-        let mut vacc_0 = vdupq_n_f32(0.0f32);
-        let mut vacc_1 = vdupq_n_f32(0.0f32);
-        let m4b = vdupq_n_u8(0x0f);
-        for (q4, q8) in xs.iter().zip(ys.iter()) {
-            let q8d = q8.d;
-            let q8d_v = vdupq_n_f32(q8d);
-            let sb_scale_0 = vmulq_f32(load_f16x4(q4.d.as_ptr()), q8d_v);
-            let sb_scale_1 = vmulq_f32(load_f16x4(q4.d.as_ptr().add(4)), q8d_v);
-            let sb_min_0 = vmulq_f32(load_f16x4(q4.dmin.as_ptr()), q8d_v);
-            let sb_min_1 = vmulq_f32(load_f16x4(q4.dmin.as_ptr().add(4)), q8d_v);
-            let bsums = vpaddq_s16(
-                vld1q_s16(q8.bsums.as_ptr()),
-                vld1q_s16(q8.bsums.as_ptr().add(8)),
-            );
-            let mut bias_0 = vdupq_n_s32(0);
-            let mut bias_1 = vdupq_n_s32(0);
-            macro_rules! process_sb {
-                ($sb:literal) => {{
-                    let (mins0, sc0) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24));
-                    let (mins1, sc1) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24 + 12));
-                    let q8p = q8.qs.as_ptr().add($sb * 64);
-                    let q8_0 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p as *const i64));
-                    let q8_1 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(8) as *const i64));
-                    let q8_2 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(16) as *const i64));
-                    let q8_3 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(24) as *const i64));
-                    let q8_4 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(32) as *const i64));
-                    let q8_5 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(40) as *const i64));
-                    let q8_6 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(48) as *const i64));
-                    let q8_7 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(56) as *const i64));
-                    let q4p = q4.qs.as_ptr().add($sb * QK_K);
-                    let s0 = vld1q_u8_x2(q4p);
-                    let s0h = vld1q_u8_x2(q4p.add(32));
-                    let s1 = vld1q_u8_x2(q4p.add(64));
-                    let s1h = vld1q_u8_x2(q4p.add(96));
-                    let s2 = vld1q_u8_x2(q4p.add(128));
-                    let s2h = vld1q_u8_x2(q4p.add(160));
-                    let s3 = vld1q_u8_x2(q4p.add(192));
-                    let s3h = vld1q_u8_x2(q4p.add(224));
-                    let (b00, b10) = (s0.0, s0.1);
-                    let (b20, b30) = (s0h.0, s0h.1);
-                    let (b01, b11) = (s1.0, s1.1);
-                    let (b21, b31) = (s1h.0, s1h.1);
-                    let (b02, b12) = (s2.0, s2.1);
-                    let (b22, b32) = (s2h.0, s2h.1);
-                    let (b03, b13) = (s3.0, s3.1);
-                    let (b23, b33) = (s3h.0, s3h.1);
-                    let mut a0 = vdupq_n_s32(0);
-                    a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b00, m4b)), q8_0);
-                    a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b01, m4b)), q8_1);
-                    a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b02, m4b)), q8_2);
-                    a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b03, m4b)), q8_3);
-                    let mut h0 = vdupq_n_s32(0);
-                    h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b00, 4)), q8_4);
-                    h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b01, 4)), q8_5);
-                    h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b02, 4)), q8_6);
-                    h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b03, 4)), q8_7);
-                    let mut a1 = vdupq_n_s32(0);
-                    a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b10, m4b)), q8_0);
-                    a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b11, m4b)), q8_1);
-                    a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b12, m4b)), q8_2);
-                    a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b13, m4b)), q8_3);
-                    let mut h1 = vdupq_n_s32(0);
-                    h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b10, 4)), q8_4);
-                    h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b11, 4)), q8_5);
-                    h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b12, 4)), q8_6);
-                    h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b13, 4)), q8_7);
-                    let sumf_lo_03 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc0)), vpaddq_s32(a0, a1)));
-                    vacc_0 = vfmaq_f32(vacc_0, sb_scale_0, sumf_lo_03);
-                    let sumf_hi_03 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc1)), vpaddq_s32(h0, h1)));
-                    vacc_0 = vfmaq_f32(vacc_0, sb_scale_0, sumf_hi_03);
-                    let mut a2 = vdupq_n_s32(0);
-                    a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b20, m4b)), q8_0);
-                    a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b21, m4b)), q8_1);
-                    a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b22, m4b)), q8_2);
-                    a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b23, m4b)), q8_3);
-                    let mut h2 = vdupq_n_s32(0);
-                    h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b20, 4)), q8_4);
-                    h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b21, 4)), q8_5);
-                    h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b22, 4)), q8_6);
-                    h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b23, 4)), q8_7);
-                    let mut a3 = vdupq_n_s32(0);
-                    a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b30, m4b)), q8_0);
-                    a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b31, m4b)), q8_1);
-                    a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b32, m4b)), q8_2);
-                    a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b33, m4b)), q8_3);
-                    let mut h3 = vdupq_n_s32(0);
-                    h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b30, 4)), q8_4);
-                    h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b31, 4)), q8_5);
-                    h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b32, 4)), q8_6);
-                    h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b33, 4)), q8_7);
-                    let sumf_lo_47 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc0)), vpaddq_s32(a2, a3)));
-                    vacc_1 = vfmaq_f32(vacc_1, sb_scale_1, sumf_lo_47);
-                    let sumf_hi_47 =
-                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc1)), vpaddq_s32(h2, h3)));
-                    vacc_1 = vfmaq_f32(vacc_1, sb_scale_1, sumf_hi_47);
-                    let bl = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 }>(bsums));
-                    let bh = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 + 1 }>(bsums));
-                    bias_0 = vmlal_s16(bias_0, bl, vget_low_s16(mins0));
-                    bias_0 = vmlal_s16(bias_0, bh, vget_low_s16(mins1));
-                    bias_1 = vmlal_s16(bias_1, bl, vget_high_s16(mins0));
-                    bias_1 = vmlal_s16(bias_1, bh, vget_high_s16(mins1));
-                }};
-            }
-            process_sb!(0);
-            process_sb!(1);
-            process_sb!(2);
-            process_sb!(3);
-            vacc_0 = vmlsq_f32(vacc_0, vcvtq_f32_s32(bias_0), sb_min_0);
-            vacc_1 = vmlsq_f32(vacc_1, vcvtq_f32_s32(bias_1), sb_min_1);
-        }
-        vst1q_f32(out.as_mut_ptr(), vacc_0);
-        vst1q_f32(out.as_mut_ptr().add(4), vacc_1);
+    let m4b = vdupq_n_u8(0x0f);
+    let q8d = q8.d;
+    let q8d_v = vdupq_n_f32(q8d);
+    let sb_scale_0 = vmulq_f32(load_f16x4(q4.d.as_ptr()), q8d_v);
+    let sb_scale_1 = vmulq_f32(load_f16x4(q4.d.as_ptr().add(4)), q8d_v);
+    let sb_min_0 = vmulq_f32(load_f16x4(q4.dmin.as_ptr()), q8d_v);
+    let sb_min_1 = vmulq_f32(load_f16x4(q4.dmin.as_ptr().add(4)), q8d_v);
+    let bsums = vpaddq_s16(
+        vld1q_s16(q8.bsums.as_ptr()),
+        vld1q_s16(q8.bsums.as_ptr().add(8)),
+    );
+    let mut bias_0 = vdupq_n_s32(0);
+    let mut bias_1 = vdupq_n_s32(0);
+    macro_rules! process_sb {
+        ($sb:literal) => {{
+            let (mins0, sc0) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24));
+            let (mins1, sc1) = decode_q4kx8_scales(q4.scales.as_ptr().add($sb * 24 + 12));
+            let q8p = q8.qs.as_ptr().add($sb * 64);
+            let q8_0 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p as *const i64));
+            let q8_1 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(8) as *const i64));
+            let q8_2 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(16) as *const i64));
+            let q8_3 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(24) as *const i64));
+            let q8_4 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(32) as *const i64));
+            let q8_5 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(40) as *const i64));
+            let q8_6 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(48) as *const i64));
+            let q8_7 = vreinterpretq_s8_s64(vld1q_dup_s64(q8p.add(56) as *const i64));
+            let q4p = q4.qs.as_ptr().add($sb * QK_K);
+            let s0 = vld1q_u8_x2(q4p);
+            let s0h = vld1q_u8_x2(q4p.add(32));
+            let s1 = vld1q_u8_x2(q4p.add(64));
+            let s1h = vld1q_u8_x2(q4p.add(96));
+            let s2 = vld1q_u8_x2(q4p.add(128));
+            let s2h = vld1q_u8_x2(q4p.add(160));
+            let s3 = vld1q_u8_x2(q4p.add(192));
+            let s3h = vld1q_u8_x2(q4p.add(224));
+            let (b00, b10) = (s0.0, s0.1);
+            let (b20, b30) = (s0h.0, s0h.1);
+            let (b01, b11) = (s1.0, s1.1);
+            let (b21, b31) = (s1h.0, s1h.1);
+            let (b02, b12) = (s2.0, s2.1);
+            let (b22, b32) = (s2h.0, s2h.1);
+            let (b03, b13) = (s3.0, s3.1);
+            let (b23, b33) = (s3h.0, s3h.1);
+            let mut a0 = vdupq_n_s32(0);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b00, m4b)), q8_0);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b01, m4b)), q8_1);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b02, m4b)), q8_2);
+            a0 = sdot_acc::<HW>(a0, vreinterpretq_s8_u8(vandq_u8(b03, m4b)), q8_3);
+            let mut h0 = vdupq_n_s32(0);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b00, 4)), q8_4);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b01, 4)), q8_5);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b02, 4)), q8_6);
+            h0 = sdot_acc::<HW>(h0, vreinterpretq_s8_u8(vshrq_n_u8(b03, 4)), q8_7);
+            let mut a1 = vdupq_n_s32(0);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b10, m4b)), q8_0);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b11, m4b)), q8_1);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b12, m4b)), q8_2);
+            a1 = sdot_acc::<HW>(a1, vreinterpretq_s8_u8(vandq_u8(b13, m4b)), q8_3);
+            let mut h1 = vdupq_n_s32(0);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b10, 4)), q8_4);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b11, 4)), q8_5);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b12, 4)), q8_6);
+            h1 = sdot_acc::<HW>(h1, vreinterpretq_s8_u8(vshrq_n_u8(b13, 4)), q8_7);
+            let sumf_lo_03 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc0)), vpaddq_s32(a0, a1)));
+            *vacc_0 = vfmaq_f32(*vacc_0, sb_scale_0, sumf_lo_03);
+            let sumf_hi_03 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_low_s16(sc1)), vpaddq_s32(h0, h1)));
+            *vacc_0 = vfmaq_f32(*vacc_0, sb_scale_0, sumf_hi_03);
+            let mut a2 = vdupq_n_s32(0);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b20, m4b)), q8_0);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b21, m4b)), q8_1);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b22, m4b)), q8_2);
+            a2 = sdot_acc::<HW>(a2, vreinterpretq_s8_u8(vandq_u8(b23, m4b)), q8_3);
+            let mut h2 = vdupq_n_s32(0);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b20, 4)), q8_4);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b21, 4)), q8_5);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b22, 4)), q8_6);
+            h2 = sdot_acc::<HW>(h2, vreinterpretq_s8_u8(vshrq_n_u8(b23, 4)), q8_7);
+            let mut a3 = vdupq_n_s32(0);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b30, m4b)), q8_0);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b31, m4b)), q8_1);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b32, m4b)), q8_2);
+            a3 = sdot_acc::<HW>(a3, vreinterpretq_s8_u8(vandq_u8(b33, m4b)), q8_3);
+            let mut h3 = vdupq_n_s32(0);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b30, 4)), q8_4);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b31, 4)), q8_5);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b32, 4)), q8_6);
+            h3 = sdot_acc::<HW>(h3, vreinterpretq_s8_u8(vshrq_n_u8(b33, 4)), q8_7);
+            let sumf_lo_47 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc0)), vpaddq_s32(a2, a3)));
+            *vacc_1 = vfmaq_f32(*vacc_1, sb_scale_1, sumf_lo_47);
+            let sumf_hi_47 =
+                vcvtq_f32_s32(vmulq_s32(vmovl_s16(vget_high_s16(sc1)), vpaddq_s32(h2, h3)));
+            *vacc_1 = vfmaq_f32(*vacc_1, sb_scale_1, sumf_hi_47);
+            let bl = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 }>(bsums));
+            let bh = vdup_n_s16(vgetq_lane_s16::<{ $sb * 2 + 1 }>(bsums));
+            bias_0 = vmlal_s16(bias_0, bl, vget_low_s16(mins0));
+            bias_0 = vmlal_s16(bias_0, bh, vget_low_s16(mins1));
+            bias_1 = vmlal_s16(bias_1, bl, vget_high_s16(mins0));
+            bias_1 = vmlal_s16(bias_1, bh, vget_high_s16(mins1));
+        }};
     }
+    process_sb!(0);
+    process_sb!(1);
+    process_sb!(2);
+    process_sb!(3);
+    *vacc_0 = vmlsq_f32(*vacc_0, vcvtq_f32_s32(bias_0), sb_min_0);
+    *vacc_1 = vmlsq_f32(*vacc_1, vcvtq_f32_s32(bias_1), sb_min_1);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vec_dot_8_q4k_q8k_kernel<const HW: bool>(
+    n: usize,
+    xs: &[BlockQ4Kx8],
+    ys: &[BlockQ8K],
+) -> [f32; 8] {
+    debug_assert!(n.is_multiple_of(QK_K));
+    let mut out = [0f32; 8];
+    let mut vacc_0 = vdupq_n_f32(0.0f32);
+    let mut vacc_1 = vdupq_n_f32(0.0f32);
+    for (q4, q8) in xs.iter().zip(ys.iter()) {
+        q4kx8_q8k_block::<HW>(q4, q8, &mut vacc_0, &mut vacc_1);
+    }
+    vst1q_f32(out.as_mut_ptr(), vacc_0);
+    vst1q_f32(out.as_mut_ptr().add(4), vacc_1);
     out
+}
+
+/// A 4x8 tile of Q4_K for a CPU with DotProd and no I8MM: four rows' Q8_K blocks (`lhs`,
+/// `k_in_blocks` a row) against a group of eight packed columns, each block of the columns
+/// used by the four rows while it is in cache, where the gemv would stream the weights once
+/// a row (after #3667's lane-row prefill, on the fork's 8-byte packing).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub(crate) unsafe fn store_q4kx8_4x8(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    store_q4kx8_4x8_kernel::<true>(dst, n, row, col, lhs, rhs, k_in_blocks)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_q4kx8_4x8_kernel<const HW: bool>(
+    dst: *mut f32,
+    n: usize,
+    row: usize,
+    col: usize,
+    lhs: &[BlockQ8K],
+    rhs: &[BlockQ4Kx8],
+    k_in_blocks: usize,
+) {
+    debug_assert!(lhs.len() >= 4 * k_in_blocks && rhs.len() >= k_in_blocks);
+    let mut acc = [[vdupq_n_f32(0.0f32); 2]; 4];
+    for (b, q4) in rhs[..k_in_blocks].iter().enumerate() {
+        for (r, [acc_0, acc_1]) in acc.iter_mut().enumerate() {
+            q4kx8_q8k_block::<HW>(q4, &lhs[r * k_in_blocks + b], acc_0, acc_1);
+        }
+    }
+    for (r, [acc_0, acc_1]) in acc.iter().enumerate() {
+        let out = dst.add((row + r) * n + col);
+        vst1q_f32(out, *acc_0);
+        vst1q_f32(out.add(4), *acc_1);
+    }
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

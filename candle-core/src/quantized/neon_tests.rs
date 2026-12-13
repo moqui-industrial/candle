@@ -533,4 +533,20 @@ fn packed_tiles_neon_forms() {
             );
         }
     }
+
+    // the DotProd Q4_K tile reads four plain Q8_K rows
+    let q4k = weights::<BlockQ4K>(56, 8);
+    let rows: Vec<Vec<BlockQ8K>> = (0..4).map(|r| quantize(&lhs[r * K..(r + 1) * K])).collect();
+    let flat: Vec<BlockQ8K> = rows.iter().flatten().cloned().collect();
+    check_tile(
+        "q4kx8 tile",
+        8,
+        &q4k,
+        &pack_to_q4kx8(&q4k, 8),
+        &flat,
+        &rows,
+        store_q4kx8_4x8_kernel::<false>,
+        store_q4kx8_4x8,
+        dot,
+    );
 }
