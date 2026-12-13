@@ -1917,12 +1917,17 @@ impl CpuStorage {
     }
 }
 
+/// Whether an f16 matmul on the CPU widens its operands to f32 and accumulates in f32, as a bf16
+/// one always does, rather than running gemm's f16 kernel, which accumulates in f16. The one
+/// place this is chosen: f32 sums are worth the widening's cost, on every architecture.
+const F16_MATMUL_IN_F32: bool = true;
+
 /// Widens the elements of `src` that `layout` can reach, returning them with a layout that has
 /// the same shape and strides and an offset relative to the returned vector.
-fn widen_touched<T>(
+fn widen_touched<T: Sync>(
     src: &[T],
     layout: &Layout,
-    widen: impl Fn(&[T]) -> Vec<f32>,
+    widen: impl Fn(&[T], &mut [f32]) + Sync,
 ) -> (Vec<f32>, Layout) {
     let start = layout.start_offset();
     let end = if layout.shape().elem_count() == 0 {
@@ -1937,7 +1942,34 @@ fn widen_touched<T>(
         start + last + 1
     };
     let new_l = Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0);
-    (widen(&src[start..end]), new_l)
+    (widen_par(&src[start..end], widen), new_l)
+}
+
+/// `widen` over `src` in chunks across the pool: a weight matrix is tens of MB, which one
+/// thread widens (and faults in) more slowly than gemm multiplies it.
+fn widen_par<T: Sync>(src: &[T], widen: impl Fn(&[T], &mut [f32]) + Sync) -> Vec<f32> {
+    const CHUNK: usize = 64 * 1024;
+    let len = src.len();
+    let mut out: Vec<f32> = Vec::with_capacity(len);
+    let out_ptr = out.as_mut_ptr() as usize;
+    let run = |range: std::ops::Range<usize>| {
+        for unit in range {
+            let (lo, hi) = (unit * CHUNK, len.min((unit + 1) * CHUNK));
+            // SAFETY: the units are disjoint ranges of `out`'s capacity
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(lo), hi - lo) };
+            widen(&src[lo..hi], dst);
+        }
+    };
+    let units = len.div_ceil(CHUNK);
+    if units > 1 {
+        crate::utils::barrier_pool().execute_chunked(units, run);
+    } else {
+        run(0..units);
+    }
+    // SAFETY: every element was written by exactly one unit
+    unsafe { out.set_len(len) };
+    out
 }
 
 impl BackendStorage for CpuStorage {
@@ -3084,17 +3116,17 @@ impl BackendStorage for CpuStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        // There is no bf16 gemm kernel, and on aarch64 gemm's f16 kernel accumulates in f16
-        // (x86_64 packs to f32), which loses digits on long reductions: widen to f32, multiply,
-        // narrow back. Only the part of the storage that the layouts touch is widened.
+        // There is no bf16 gemm kernel, and gemm's f16 kernel accumulates in f16, which loses
+        // digits on long reductions (4096 ones sum to 2048): widen to f32, multiply, narrow
+        // back. Only the part of the storage that the layouts touch is widened.
         let ((lhs32, lhs_l), (rhs32, rhs_l)) = match (self, rhs) {
-            (Self::F16(lhs_v), Self::F16(rhs_v)) if cfg!(target_arch = "aarch64") => (
-                widen_touched(lhs_v, lhs_l, |v| v.to_f32_vec()),
-                widen_touched(rhs_v, rhs_l, |v| v.to_f32_vec()),
+            (Self::F16(lhs_v), Self::F16(rhs_v)) if F16_MATMUL_IN_F32 => (
+                widen_touched(lhs_v, lhs_l, |v, d| v.convert_to_f32_slice(d)),
+                widen_touched(rhs_v, rhs_l, |v, d| v.convert_to_f32_slice(d)),
             ),
             (Self::BF16(lhs_v), Self::BF16(rhs_v)) => (
-                widen_touched(lhs_v, lhs_l, |v| v.to_f32_vec()),
-                widen_touched(rhs_v, rhs_l, |v| v.to_f32_vec()),
+                widen_touched(lhs_v, lhs_l, |v, d| v.convert_to_f32_slice(d)),
+                widen_touched(rhs_v, rhs_l, |v, d| v.convert_to_f32_slice(d)),
             ),
             _ => return MatMul(bmnk).map(self, lhs_l, rhs, rhs_l),
         };

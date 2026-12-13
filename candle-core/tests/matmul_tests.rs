@@ -63,10 +63,8 @@ fn matmul_bf16(device: &Device) -> Result<()> {
     Ok(())
 }
 
-// A long f16 dot product must accumulate in f32: repeated f16 additions of ones stall at 2048.
-// aarch64 only: there the f16 operands are widened to f32 first; on x86-64 gemm's f16 kernel
-// still accumulates in f16 (4096 ones give 2048 on an AVX-512 Zen 5).
-#[cfg(target_arch = "aarch64")]
+// A long f16 dot product must accumulate in f32: repeated f16 additions of ones stall at 2048
+// (gemm's f16 kernel gives 2048 for 4096 ones with m = 1, and 8200 for 8192 with m = 64).
 #[test]
 fn matmul_f16_long_reduction_cpu() -> Result<()> {
     let a = Tensor::ones((1, 4096), DType::F16, &Device::Cpu)?;
@@ -77,12 +75,15 @@ fn matmul_f16_long_reduction_cpu() -> Result<()> {
     let b = Tensor::ones((4096, 2), DType::F16, &Device::Cpu)?;
     let c = a.matmul(&b)?.to_dtype(DType::F32)?;
     assert_eq!(c.to_vec2::<f32>()?, &[[4096f32, 4096.], [4096., 4096.]]);
+    let a = Tensor::ones((64, 8192), DType::F16, &Device::Cpu)?;
+    let b = Tensor::ones((8192, 4), DType::F16, &Device::Cpu)?;
+    let c = a.matmul(&b)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    assert!(c.iter().all(|&x| x == 8192.), "{c:?}");
     Ok(())
 }
 
 // Narrowed and transposed views read only part of the storage and must give the same result as
-// their contiguous copies (aarch64 only, as above: the first check sums 4096 ones).
-#[cfg(target_arch = "aarch64")]
+// their contiguous copies.
 #[test]
 fn matmul_f16_views_cpu() -> Result<()> {
     let dev = Device::Cpu;
