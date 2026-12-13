@@ -583,10 +583,17 @@ fn compiles(glslc: &Path, out_dir: &Path, ext: &str, probe: &str) -> bool {
     if std::fs::write(&src, probe).is_err() {
         return false;
     }
-    // Vulkan 1.3's SPIR-V, which every extension probed for compiles to (GL_NV_cooperative_matrix2 only to it).
+    // GL_NV_cooperative_matrix2 for Vulkan 1.3's SPIR-V, the only one its variants are compiled for; every other
+    // extension for the base target, Vulkan 1.2, as its variants are, so that a glslc that compiles it only for 1.3
+    // does not keep variants it cannot build.
+    let target = if ext == "GL_NV_cooperative_matrix2" {
+        "--target-env=vulkan1.3"
+    } else {
+        "--target-env=vulkan1.2"
+    };
     Command::new(glslc)
         .arg("-fshader-stage=compute")
-        .arg("--target-env=vulkan1.3")
+        .arg(target)
         .arg(&src)
         .arg("-o")
         .arg(out_dir.join(format!("probe_{ext}.spv")))

@@ -395,12 +395,16 @@ impl VulkanStorage {
         let tile = cm2_tile(n, m, caps.shader_cores);
         let gx = n.div_ceil(tile.bm as usize);
         let gy = m.div_ceil(tile.bn as usize);
-        if gx > caps.max_groups_x as usize || gy > MAX_GROUPS_Y {
-            return Ok(false);
-        }
         // x as f16 rows, as many as whole tiles of BN, so that every tile takes the kernel's fast path: the rows past
         // m are not written, and reach only columns of the result that are not stored.
         let padded = gy * tile.bn as usize;
+        if gx > caps.max_groups_x as usize
+            || gy > MAX_GROUPS_Y
+            || u32::try_from(padded * k).is_err()
+            || !cm2_fits(caps, &tile, t, false)
+        {
+            return Ok(false);
+        }
         let Some(x16) = x.unary_native_into(
             &Layout::contiguous_with_offset((m, k), x_off),
             0,
@@ -647,7 +651,10 @@ impl VulkanStorage {
         let pairs = groups.tokens * groups.topk;
         let ntiles = groups.ntiles;
         let gx = n.div_ceil(tile.bm as usize);
-        if gx > caps.max_groups_x as usize || ntiles > MAX_GROUPS_Y {
+        if gx > caps.max_groups_x as usize
+            || ntiles > MAX_GROUPS_Y
+            || !cm2_fits(caps, &tile, t, true)
+        {
             return Ok(None);
         }
         let out = self.device.alloc_storage(pairs * n, DType::F32)?;
@@ -808,12 +815,23 @@ impl Cm2Tile {
     }
 }
 
-/// Whether the quantized prompt products take the workgroup-scope kernels: where the device has them, unless
-/// `CANDLE_VULKAN_COOPMAT2=0` (then the KHR cooperative matrix ones, which accumulate in f32).
+/// Whether the quantized prompt products take the workgroup-scope kernels, which accumulate in f16: only where
+/// `CANDLE_VULKAN_COOPMAT2=1` turned them on when the device opened (`Caps::coopmat2`).
 fn cm2_on(caps: &super::device::Caps) -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     caps.coopmat2
-        && !*OFF.get_or_init(|| std::env::var("CANDLE_VULKAN_COOPMAT2").is_ok_and(|v| v == "0"))
+}
+
+/// Whether mul_mm_cm2's shared memory for `tile` and type `t` (Q4_K's and Q5_K's scales a tile, the id form's rows,
+/// IQ4's table) fits beside what the workgroup-scope matrices keep of it.
+fn cm2_fits(caps: &super::device::Caps, tile: &Cm2Tile, t: &str, id: bool) -> bool {
+    let scales = if matches!(t, "q4_k" | "q5_k") {
+        8 * 8 * (tile.bm as usize + 2)
+    } else {
+        0
+    };
+    let rows = if id { 8 * tile.bn as usize } else { 0 };
+    let table = 64;
+    scales + rows + table + caps.coopmat2_reserved_shared as usize <= caps.max_shared as usize
 }
 
 /// The K from which a dense quantized product takes the KHR kernel rather than the workgroup-scope one

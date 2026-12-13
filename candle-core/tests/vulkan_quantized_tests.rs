@@ -259,6 +259,73 @@ fn dequantize_and_embedding_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// The largest error of `got` against `want`, over `want`'s largest magnitude.
+fn relative_error(want: &Tensor, got: &Tensor) -> Result<f32> {
+    let w = want.flatten_all()?.to_vec1::<f32>()?;
+    let g = got
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let scale = w.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    Ok(w.iter()
+        .zip(&g)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+        / scale)
+}
+
+/// Long rows against the products dequantized on the CPU, within each path's bound: K just under 4096 (the K-quants'
+/// 3840, the 32-value types' 4064) and Qwen4's experts' 2048, dense and grouped by expert, of a weight of more rows than
+/// a workgroup-scope tile (128) with a partial last tile. The f32-accumulating kernels (the default) within 1e-3 of the
+/// largest result (measured 2.5e-4 to 2.9e-4 on the RTX 5070 Ti); with `CANDLE_VULKAN_COOPMAT2=1` on a device that has
+/// NVIDIA's workgroup-scope matrices, whose f16 accumulator ran 2.7e-3 to 4.7e-3 there, within 1.2e-2.
+#[test]
+fn long_products_within_their_bound() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let cm2 = match &device {
+        Device::Vulkan(d) => d.workgroup_matrices(),
+        _ => false,
+    };
+    let (n, m) = (200, 70);
+    for (dtype, k) in [
+        (GgmlDType::Q4K, 3840),
+        (GgmlDType::Q6K, 3840),
+        (GgmlDType::Q8_0, 4064),
+        (GgmlDType::Q4K, 2048),
+    ] {
+        let bound = if cm2 && dtype.block_size() == 256 {
+            1.2e-2
+        } else {
+            1e-3
+        };
+        let (cpu, gpu) = weights(dtype, &[n, k], 71, &device)?;
+        let x = pseudo_random(&[m, k], 72)?;
+        let got = QMatMul::from_qtensor(gpu)?.forward(&x.to_device(&device)?)?;
+        let err = relative_error(&reference(&cpu, &x)?, &got)?;
+        println!("{dtype:?} {m}x{k} by {n}: {err:.2e} of the largest");
+        assert!(err < bound, "{dtype:?} {m}x{k} by {n}: {err} past {bound}");
+    }
+    // Qwen4's experts: K 2048, grouped by expert, every pair of a token's two choices its own row.
+    let (experts, topk, tokens, k) = (4, 2, 40, 2048);
+    let bound = if cm2 { 1.2e-2 } else { 1e-3 };
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q8_0] {
+        let (cpu, gpu) = weights(dtype, &[experts, n, k], 73, &device)?;
+        let ids: Vec<u32> = (0..tokens * topk).map(|i| (i % experts) as u32).collect();
+        let ids_c = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
+        let x = pseudo_random(&[tokens, topk, k], 74)?;
+        let got = gpu
+            .moe_mmq_forward(
+                &x.reshape((tokens * topk, k))?.to_device(&device)?,
+                &ids_c.to_device(&device)?,
+            )?
+            .expect("a kernel");
+        let err = relative_error(&reference_moe(&cpu, &x, &ids_c)?, &got)?;
+        println!("{dtype:?} experts, K {k}: {err:.2e} of the largest");
+        assert!(err < bound, "{dtype:?} experts, K {k}: {err} past {bound}");
+    }
+    Ok(())
+}
+
 /// Experts chosen by id: one row per token for all its choices, and one per choice; one token and several.
 #[test]
 fn experts_by_id_agree_with_the_cpu() -> Result<()> {

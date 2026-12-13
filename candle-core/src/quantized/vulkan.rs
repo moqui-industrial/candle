@@ -280,6 +280,8 @@ impl QVulkanStorage {
         s.qmatmul_add(self.dtype, (n, k), x, x_l, r, r_l)
     }
 
+    /// `x @ self.T` for the `(n, k)` tensor: the result in x's dtype and shape, its last dim `n`. None where it has no
+    /// kernel (the caller runs it on the CPU).
     pub fn fwd(
         &self,
         self_shape: &Shape,
