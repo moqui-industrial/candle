@@ -262,6 +262,14 @@ impl BarrierPool {
             f(0);
             return;
         }
+        // A nested call (an op run inside a pool closure, on a worker or on this thread as
+        // worker n) would deadlock on the call lock: run every participant here instead.
+        if IN_BARRIER_POOL.with(|f| f.get()) {
+            for tid in 0..=n {
+                f(tid);
+            }
+            return;
+        }
 
         let mut guard = self.call_lock.lock().unwrap();
         let new_gen = guard.wrapping_add(1);
@@ -286,9 +294,18 @@ impl BarrierPool {
             gen: new_gen,
         };
 
-        // Main thread participates as worker n (workers are 0..n-1).
+        // Main thread participates as worker n (workers are 0..n-1), marked as in the pool
+        // while it does, so that a nested call runs inline as on a worker.
+        struct InPool;
+        impl Drop for InPool {
+            fn drop(&mut self) {
+                IN_BARRIER_POOL.with(|f| f.set(false));
+            }
+        }
+        IN_BARRIER_POOL.with(|f| f.set(true));
+        let _in_pool = InPool;
         f(n);
-        // _guard drops here, waiting for root workers.
+        // _in_pool, then _guard drop here, the latter waiting for root workers.
     }
 
     // Uniform, short work units can avoid shared-cursor contention by assigning
@@ -644,5 +661,34 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::barrier_pool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A pool call inside a pool closure, on a worker or on the calling thread, runs inline
+    // instead of deadlocking on the call lock, and still runs every participant or item.
+    #[test]
+    fn nested_calls_run_inline() {
+        let pool = barrier_pool();
+        let n_total = pool.n_workers() + 1;
+        let count = AtomicUsize::new(0);
+        pool.execute(|_| {
+            pool.execute(|_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(count.load(Ordering::Relaxed), n_total * n_total);
+
+        let items = AtomicUsize::new(0);
+        pool.execute(|_| {
+            pool.execute_chunked(10, |range| {
+                items.fetch_add(range.len(), Ordering::Relaxed);
+            });
+        });
+        assert_eq!(items.load(Ordering::Relaxed), n_total * 10);
     }
 }
