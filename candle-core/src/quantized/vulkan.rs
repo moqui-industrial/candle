@@ -248,16 +248,18 @@ impl QVulkanStorage {
     ) -> Result<VulkanStorage> {
         note_fallback("qembedding");
         let ids = ids.to_cpu_storage()?;
-        let ids = match ids_l.contiguous_offsets() {
-            Some((a, b)) => ids.as_slice::<u32>()?[a..b].to_vec(),
-            None => crate::bail!("qembedding: ids are not contiguous"),
+        let ids = match (ids_l.contiguous_offsets(), &ids) {
+            // i32 ids read as u32, as on the device
+            (Some((a, b)), crate::CpuStorage::I32(v)) => {
+                v[a..b].iter().map(|&i| i as u32).collect()
+            }
+            (Some((a, b)), _) => ids.as_slice::<u32>()?[a..b].to_vec(),
+            (None, _) => crate::bail!("qembedding: ids are not contiguous"),
         };
         let cpu = self.host()?.embedding(&ids, rows, hidden)?;
         self.device.storage_from_cpu_storage_owned(cpu)
     }
 
-    /// `x @ self.T` for the `(n, k)` tensor: the result in x's dtype and shape, its last dim `n`. None where it has no
-    /// kernel (the caller runs it on the CPU).
     /// [`Self::fwd`] with `r` (f32, contiguous, the result's shape) added as the result is stored, for a few rows of
     /// x (a decode step) of a type with kernels: None where it does not apply.
     pub fn fwd_add(

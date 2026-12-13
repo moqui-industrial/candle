@@ -910,11 +910,14 @@ impl QTensor {
         let mut out_shape = ids.dims().to_vec();
         out_shape.push(hidden);
         let device = self.device();
-        let ids = ids
-            .to_device(&device)?
-            .to_dtype(DType::U32)?
-            .flatten_all()?
-            .contiguous()?;
+        let ids = ids.to_device(&device)?;
+        // Vulkan's lookups take i32 ids as they are (read as u32), which it has no cast of.
+        let ids = if device.is_vulkan() && ids.dtype() == DType::I32 {
+            ids
+        } else {
+            ids.to_dtype(DType::U32)?
+        };
+        let ids = ids.flatten_all()?.contiguous()?;
         let storage = match &self.storage {
             QStorage::Cpu(storage) => {
                 let ids = ids.to_vec1::<u32>()?;

@@ -242,6 +242,17 @@ fn dequantize_and_embedding_agree_with_the_cpu() -> Result<()> {
             1e-6,
             &format!("{dtype:?} embedding of i64"),
         )?;
+        // i32 ids (a script's token ids) on the device, with no cast and no fallback.
+        let before = vulkan::fallback_counts();
+        let ids3 = Tensor::new(&[36i32, 3, 0], &Device::Cpu)?;
+        let e3 = gpu.embedding(&ids3.to_device(&device)?)?;
+        no_fallbacks(&before, &format!("{dtype:?} embedding of i32"));
+        close(
+            &cpu.embedding(&ids3.to_dtype(DType::U32)?)?,
+            &e3,
+            1e-6,
+            &format!("{dtype:?} embedding of i32"),
+        )?;
         // the blocks read back are the file's.
         assert_eq!(cpu.data()?.as_ref(), gpu.data()?.as_ref(), "{dtype:?} data");
     }
