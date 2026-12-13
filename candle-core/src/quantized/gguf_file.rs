@@ -85,6 +85,23 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// The bytes of the tensor's data, its element count and byte size checked: the dims come from the file.
+    fn size_in_bytes(&self) -> Result<usize> {
+        let tensor_elems = self.shape.elem_count_checked()?;
+        let block_size = self.ggml_dtype.block_size();
+        if !tensor_elems.is_multiple_of(block_size) {
+            crate::bail!(
+                "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+            )
+        }
+        (tensor_elems / block_size)
+            .checked_mul(self.ggml_dtype.type_size())
+            .ok_or_else(|| crate::Error::TensorSizeOverflow {
+                shape: self.shape.clone(),
+                dtype: format!("{:?}", self.ggml_dtype),
+            })
+    }
+
     pub fn read<R: std::io::Seek + std::io::Read>(
         &self,
         reader: &mut R,
@@ -583,6 +600,20 @@ impl Content {
             )
         }
         let tensor_data_offset = position.div_ceil(alignment) * alignment;
+        // Every tensor's element count and byte size fit, and its data lies within the file, so code that reads
+        // `tensor_infos` itself (not through `TensorInfo::read`) can trust them.
+        for (name, info) in tensor_infos.iter() {
+            let size = info.size_in_bytes()? as u64;
+            let end = tensor_data_offset
+                .checked_add(info.offset)
+                .and_then(|start| start.checked_add(size));
+            if !end.is_some_and(|end| end <= file_size) {
+                crate::bail!(
+                    "gguf: tensor '{name}' of {size} bytes at offset {} is past the end of the file ({file_size} bytes)",
+                    info.offset
+                )
+            }
+        }
         Ok(Self {
             magic,
             metadata,
