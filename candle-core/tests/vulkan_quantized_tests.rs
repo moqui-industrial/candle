@@ -121,6 +121,38 @@ fn products_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// The product with a residual added (`QMatMul::forward_add`): in one dispatch for a few rows, the product and then
+/// the sum for many, against the CPU's product plus the residual; batched input (b, t, k).
+#[test]
+fn products_with_a_residual_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for &dtype in TYPES {
+        let k = if dtype.block_size() == 256 { 768 } else { 352 };
+        let n = 129;
+        let (cpu, gpu) = weights(dtype, &[n, k], 7, &device)?;
+        let mm = QMatMul::from_qtensor(gpu)?;
+        for m in [1, 3, 8, 70] {
+            let x = pseudo_random(&[1, m, k], 200 + m as u64)?;
+            let r = pseudo_random(&[1, m, n], 300 + m as u64)?;
+            let want = (reference(&cpu, &x.squeeze(0)?)?.unsqueeze(0)? + &r)?;
+            let before = vulkan::fallback_counts();
+            let got = mm.forward_add(&x.to_device(&device)?, &r.to_device(&device)?)?;
+            no_fallbacks(
+                &before,
+                &format!("{dtype:?} {m}x{k} by {n} with a residual"),
+            );
+            close(
+                &want,
+                &got,
+                4e-3,
+                &format!("{dtype:?} {m}x{k} by {n} with a residual"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Inputs at an offset (a multiple of four elements and not), batched in three dims, and in f16 and bf16, whose
 /// results come back in the input's dtype.
 #[test]

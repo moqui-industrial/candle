@@ -432,6 +432,13 @@ fn variants() -> Vec<Variant> {
         };
         v.push(quant(format!("qmv_{t}"), mv));
         v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
+        // The same with a residual added as the result is stored (ggml's MUL_MAT_ADD).
+        v.push(quant(format!("qmv_add_{t}"), mv).define("FUSE_ADD"));
+        v.push(
+            quant(format!("qmv_sg_add_{t}"), mv)
+                .define("USE_SUBGROUP_ADD=1")
+                .define("FUSE_ADD"),
+        );
         v.push(quant(format!("qmv_id_{t}"), mv).define("MUL_MAT_ID=1"));
         v.push(
             quant(format!("qmv_id_sg_{t}"), mv)

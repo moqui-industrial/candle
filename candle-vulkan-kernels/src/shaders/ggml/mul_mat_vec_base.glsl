@@ -1,7 +1,8 @@
 // From ggml-vulkan's vulkan-shaders/mul_mat_vec_base.glsl and mul_mat_vec_iface.glsl (llama.cpp e43fe3b, MIT; see
 // LICENSE-ggml), adapted for candle:
 // - the bindings are A (the blocks), B (the f32 vector or vectors), for the experts' form the ids, and D (the f32
-//   output) last: ggml's fused bias and scale operands (and its fusion flags) are left out;
+//   output) last: ggml's fused bias and scale operands (and its fusion flags) are left out, but for its residual's
+//   add (FUSE_ADD, a binding before D);
 // - B starts at `b_off` elements into its buffer (a multiple of 4, as its vec4 loads need);
 // - with MUL_MAT_ID, workgroup y is (token, slot) over every token at once, where ggml dispatches once a token: the
 //   slot is y % nei0 and the token y / nei0; an id of n_experts or more gives a row of zeros (where ggml's -1 does).
@@ -43,6 +44,11 @@ layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 #ifdef MUL_MAT_ID
 layout (binding = 2) readonly buffer IDS {uint data_ids[];};
 layout (binding = 3) writeonly buffer D {D_TYPE data_d[];};
+#elif defined(FUSE_ADD)
+// With FUSE_ADD, D = A B + R: R (a residual, laid out as D, from `r_off`) is added as the result is stored (ggml's
+// MUL_MAT_ADD fusion).
+layout (binding = 2) readonly buffer R {D_TYPE data_r[];};
+layout (binding = 3) writeonly buffer D {D_TYPE data_d[];};
 #else
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #endif
@@ -73,8 +79,17 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+#ifdef FUSE_ADD
+    uint r_off;
+#endif
 #endif
 } p;
+
+#ifdef FUSE_ADD
+#define STORE_D(i, v) data_d[i] = D_TYPE(v) + data_r[p.r_off + (i)]
+#else
+#define STORE_D(i, v) data_d[i] = D_TYPE(v)
+#endif
 
 #ifdef MUL_MAT_ID
 uint expert_id;
@@ -149,7 +164,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 SKIP_EXPERT(temp[j][n])
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                STORE_D(j*p.batch_stride_d + d_offset + first_row + n, temp[j][n]);
             }
         }
     }
@@ -185,7 +200,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += tmpsh[j][n][s];
                 }
                 SKIP_EXPERT(temp[j][n])
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                STORE_D(j*p.batch_stride_d + d_offset + first_row + n, temp[j][n]);
             }
         }
     }
@@ -211,7 +226,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 SKIP_EXPERT(tmpsh[j][n][0])
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                STORE_D(j*p.batch_stride_d + d_offset + first_row + n, tmpsh[j][n][0]);
             }
         }
     }

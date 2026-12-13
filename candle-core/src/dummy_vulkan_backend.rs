@@ -331,6 +331,18 @@ impl VulkanStorage {
         Err(Error::NotCompiledWithVulkanSupport)
     }
 
+    pub(crate) fn qmatmul_add(
+        &self,
+        _: crate::quantized::GgmlDType,
+        _: (usize, usize),
+        _: &Self,
+        _: &Layout,
+        _: &Self,
+        _: &Layout,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
     pub(crate) fn qrows(
         &self,
         _: crate::quantized::GgmlDType,

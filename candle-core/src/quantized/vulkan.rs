@@ -258,6 +258,26 @@ impl QVulkanStorage {
 
     /// `x @ self.T` for the `(n, k)` tensor: the result in x's dtype and shape, its last dim `n`. None where it has no
     /// kernel (the caller runs it on the CPU).
+    /// [`Self::fwd`] with `r` (f32, contiguous, the result's shape) added as the result is stored, for a few rows of
+    /// x (a decode step) of a type with kernels: None where it does not apply.
+    pub fn fwd_add(
+        &self,
+        self_shape: &Shape,
+        x: &VulkanStorage,
+        x_l: &Layout,
+        r: &VulkanStorage,
+        r_l: &Layout,
+    ) -> Result<Option<VulkanStorage>> {
+        let (n, k) = self_shape.dims2()?;
+        let Data::Device(s) = &self.data else {
+            return Ok(None);
+        };
+        if x_l.dims().last() != Some(&k) || x.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        s.qmatmul_add(self.dtype, (n, k), x, x_l, r, r_l)
+    }
+
     pub fn fwd(
         &self,
         self_shape: &Shape,
