@@ -263,7 +263,10 @@ impl BarrierPool {
             return;
         }
         // A nested call (an op run inside a pool closure, on a worker or on this thread as
-        // worker n) would deadlock on the call lock: run every participant here instead.
+        // worker n) would deadlock on the call lock: run every participant here instead. A
+        // nested call must still not re-enter a kernel that holds a thread-local scratch while
+        // it runs the pool (the packed matmuls' LHS_SCRATCH, LHS_X4_SCRATCH and the like): that
+        // borrow would now panic (BorrowMutError) where it deadlocked before.
         if IN_BARRIER_POOL.with(|f| f.get()) {
             for tid in 0..=n {
                 f(tid);

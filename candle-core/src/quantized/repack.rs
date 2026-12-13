@@ -378,6 +378,10 @@ impl PackedKind {
         expert: usize,
         dst: &mut [f32],
     ) -> Result<()> {
+        // SAFETY (the kernels' DotProd and I8MM, called in the unsafe blocks below): every
+        // PackedKind comes from select, which gives one only where the CPU has DotProd; I8MM is
+        // checked here before an I8MM kernel runs
+        debug_assert!(super::neon::has_dotprod());
         let (_m, k, n_out) = mkn;
         let i8mm = super::neon::has_i8mm();
         macro_rules! sub {
@@ -396,7 +400,6 @@ impl PackedKind {
                     unsafe { super::k_quants::matmul_q4k_x8(mkn, lhs, p, dst) }
                 }
             }
-            // SAFETY: select chose a packed kind, so the CPU has DotProd
             (Self::Q6Kx8, PackedStorage::Q6Kx8(v)) => unsafe {
                 super::neon::matmul_q6k_x8(mkn, lhs, sub!(v, 8, QK_K), dst)
             },
@@ -419,8 +422,10 @@ impl PackedKind {
         packed: &PackedStorage,
         dst: &mut [f32],
     ) -> Result<()> {
-        // SAFETY (the kernels' DotProd and I8MM): select chose a packed kind only with DotProd,
-        // and I8MM is checked here
+        // SAFETY (the kernels' DotProd and I8MM, called in the unsafe blocks below): every
+        // PackedKind comes from select, which gives one only where the CPU has DotProd; I8MM is
+        // checked here before an I8MM kernel runs
+        debug_assert!(super::neon::has_dotprod());
         let i8mm = super::neon::has_i8mm();
         match (self, packed) {
             #[cfg(target_arch = "aarch64")]
