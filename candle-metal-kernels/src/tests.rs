@@ -2960,3 +2960,19 @@ fn residency_set_concurrent_updates() {
     }
     assert_eq!(raw.allocationCount(), base);
 }
+
+/// Work queued faster than it is waited for lets its finished command buffers go, and is bounded.
+#[test]
+fn in_flight_command_buffers_are_bounded() {
+    let device = device();
+    let residency_set = ResidencySet::new(&device);
+    let queue = device.new_command_queue().unwrap();
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    for _ in 0..500 {
+        drop(commands.command_encoder().unwrap());
+        commands.flush().unwrap();
+        assert!(commands.in_flight() <= 64, "{}", commands.in_flight());
+    }
+    commands.flush_and_wait_current().unwrap();
+    assert_eq!(commands.in_flight(), 0);
+}
