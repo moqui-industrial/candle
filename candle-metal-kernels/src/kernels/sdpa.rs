@@ -1,3 +1,4 @@
+use crate::metal::ComputePipeline;
 use crate::utils::EncoderProvider;
 use crate::{
     debug_group, set_params, Buffer, ComputeCommandEncoder, ConstantValues, Device, EncoderParam,
@@ -253,6 +254,19 @@ pub fn call_sdpa_full(
     Ok(())
 }
 
+/// An error where `pipeline` cannot run the 1024 threads a group the vector kernels are written for: 32 simdgroups, which
+/// gather their sums as a 32 by 32 square. With fewer registers to go round, an M1 Pro allows 832 at head size 512 for
+/// f32 and bf16, and a group past the limit gives wrong numbers with no error of Metal's.
+fn vector_threads(pipeline: &ComputePipeline, name: &str) -> Result<(), MetalKernelError> {
+    let most = pipeline.max_total_threads_per_threadgroup();
+    if most < 1024 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "{name} needs 1024 threads a group, and this GPU runs it with {most} at most"
+        )));
+    }
+    Ok(())
+}
+
 /// SDPA vector is supported when:
 /// - q head dim == 32, 64, 96, 128, 256, 512
 /// - q,k,v are contiguous
@@ -328,6 +342,7 @@ pub fn call_sdpa_vector(
     )]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, Source::Sdpa, name, constants)?;
+    vector_threads(&pipeline, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);

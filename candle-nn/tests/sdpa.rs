@@ -133,7 +133,11 @@ mod metal_sdpa_tests {
         let to_device = |t: &Tensor| t.to_dtype(dtype)?.to_device(device);
         let (q, k, v) = (to_device(q)?, to_device(k)?, to_device(v)?);
         let mask = view(&to_device(mask)?)?;
-        let out = candle_nn::ops::sdpa(&q, &k, &v, Some(&mask), false, scale, softcapping)?;
+        let out = match candle_nn::ops::sdpa(&q, &k, &v, Some(&mask), false, scale, softcapping) {
+            // A GPU may have too few registers for the widest heads (an M1's): refused, not computed wrong.
+            Err(e) if d == 512 && e.to_string().contains("1024 threads a group") => return Ok(()),
+            out => out?,
+        };
 
         let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
         let (q, k, v, mask) = (cpu(&q)?, cpu(&k)?, cpu(&v)?, cpu(&mask)?);
