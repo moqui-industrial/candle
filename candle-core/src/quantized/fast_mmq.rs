@@ -19,7 +19,7 @@ fn pad(p: usize, q: usize) -> usize {
     p.div_ceil(q) * q
 }
 
-/// Quant types supported by MMQ kernels (same as MMVQ).
+/// Quant types supported by MMQ kernels: MMVQ's less IQ1_M, which llama.cpp has no tile loader for.
 fn supports(dtype: GgmlDType) -> bool {
     matches!(
         dtype,
@@ -33,16 +33,36 @@ fn supports(dtype: GgmlDType) -> bool {
             | GgmlDType::Q4K
             | GgmlDType::Q5K
             | GgmlDType::Q6K
+            | GgmlDType::IQ2XXS
+            | GgmlDType::IQ2XS
+            | GgmlDType::IQ2S
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ3S
+            | GgmlDType::IQ4NL
+            | GgmlDType::IQ4XS
     )
 }
 
 /// qk (block quantization size) per dtype.
 fn qk_for(dtype: GgmlDType) -> usize {
     match dtype {
-        GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0 => {
-            32
-        }
-        GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => 256,
+        GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::Q8_0
+        | GgmlDType::IQ4NL => 32,
+        GgmlDType::Q2K
+        | GgmlDType::Q3K
+        | GgmlDType::Q4K
+        | GgmlDType::Q5K
+        | GgmlDType::Q6K
+        | GgmlDType::IQ2XXS
+        | GgmlDType::IQ2XS
+        | GgmlDType::IQ2S
+        | GgmlDType::IQ3XXS
+        | GgmlDType::IQ3S
+        | GgmlDType::IQ4XS => 256,
         _ => unreachable!(),
     }
 }
@@ -64,6 +84,14 @@ fn ds_layout_for(dtype: GgmlDType) -> DsLayout {
         GgmlDType::Q3K => DsLayout::D4,
         GgmlDType::Q4K | GgmlDType::Q5K => DsLayout::DS4,
         GgmlDType::Q6K => DsLayout::D4,
+        // mmq_get_q8_1_ds_layout's: the i-quants take the activations' scales alone.
+        GgmlDType::IQ2XXS
+        | GgmlDType::IQ2XS
+        | GgmlDType::IQ2S
+        | GgmlDType::IQ3XXS
+        | GgmlDType::IQ3S
+        | GgmlDType::IQ4NL
+        | GgmlDType::IQ4XS => DsLayout::D4,
         _ => unreachable!(),
     }
 }
@@ -123,6 +151,13 @@ fn mmq_launcher(dtype: GgmlDType) -> Option<MmqLauncher> {
         GgmlDType::Q4K => ffi::launch_mmq_gguf_q4_k,
         GgmlDType::Q5K => ffi::launch_mmq_gguf_q5_k,
         GgmlDType::Q6K => ffi::launch_mmq_gguf_q6_k,
+        GgmlDType::IQ2XXS => ffi::launch_mmq_gguf_iq2_xxs,
+        GgmlDType::IQ2XS => ffi::launch_mmq_gguf_iq2_xs,
+        GgmlDType::IQ2S => ffi::launch_mmq_gguf_iq2_s,
+        GgmlDType::IQ3XXS => ffi::launch_mmq_gguf_iq3_xxs,
+        GgmlDType::IQ3S => ffi::launch_mmq_gguf_iq3_s,
+        GgmlDType::IQ4NL => ffi::launch_mmq_gguf_iq4_nl,
+        GgmlDType::IQ4XS => ffi::launch_mmq_gguf_iq4_xs,
         _ => return None,
     };
     Some(f)
@@ -412,6 +447,13 @@ fn mmq_moe_launcher(dtype: GgmlDType) -> Option<MmqMoeLauncher> {
         GgmlDType::Q4K => ffi::launch_mmq_gguf_moe_q4_k,
         GgmlDType::Q5K => ffi::launch_mmq_gguf_moe_q5_k,
         GgmlDType::Q6K => ffi::launch_mmq_gguf_moe_q6_k,
+        GgmlDType::IQ2XXS => ffi::launch_mmq_gguf_moe_iq2_xxs,
+        GgmlDType::IQ2XS => ffi::launch_mmq_gguf_moe_iq2_xs,
+        GgmlDType::IQ2S => ffi::launch_mmq_gguf_moe_iq2_s,
+        GgmlDType::IQ3XXS => ffi::launch_mmq_gguf_moe_iq3_xxs,
+        GgmlDType::IQ3S => ffi::launch_mmq_gguf_moe_iq3_s,
+        GgmlDType::IQ4NL => ffi::launch_mmq_gguf_moe_iq4_nl,
+        GgmlDType::IQ4XS => ffi::launch_mmq_gguf_moe_iq4_xs,
         _ => return None,
     };
     Some(f)

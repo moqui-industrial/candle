@@ -45,6 +45,122 @@ fn pad(p: usize, q: usize) -> usize {
     ceil_div(p, q) * q
 }
 
+/// The i-quants' kernels (candle-kernels' iq_gguf.cu): their mat-vec, indexed expert product and dequantization.
+#[allow(clippy::type_complexity)]
+struct IqKernels {
+    indexed_moe: unsafe extern "C" fn(
+        *const std::ffi::c_void,
+        *const std::ffi::c_void,
+        *const u32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut std::ffi::c_void,
+    ),
+    dequantize_f32: unsafe extern "C" fn(
+        *const std::ffi::c_void,
+        *mut std::ffi::c_void,
+        i64,
+        *mut std::ffi::c_void,
+    ),
+    dequantize_f16: unsafe extern "C" fn(
+        *const std::ffi::c_void,
+        *mut std::ffi::c_void,
+        i64,
+        *mut std::ffi::c_void,
+    ),
+}
+
+fn iq_kernels(dtype: GgmlDType) -> Option<IqKernels> {
+    use candle_kernels::ffi;
+    macro_rules! k {
+        ($moe:ident, $f32:ident, $f16:ident) => {
+            IqKernels {
+                indexed_moe: ffi::$moe,
+                dequantize_f32: ffi::$f32,
+                dequantize_f16: ffi::$f16,
+            }
+        };
+    }
+    Some(match dtype {
+        GgmlDType::IQ2XXS => k!(
+            launch_indexed_moe_iq2_xxs_q8_1,
+            launch_dequantize_iq2_xxs_f32,
+            launch_dequantize_iq2_xxs_f16
+        ),
+        GgmlDType::IQ2XS => k!(
+            launch_indexed_moe_iq2_xs_q8_1,
+            launch_dequantize_iq2_xs_f32,
+            launch_dequantize_iq2_xs_f16
+        ),
+        GgmlDType::IQ2S => k!(
+            launch_indexed_moe_iq2_s_q8_1,
+            launch_dequantize_iq2_s_f32,
+            launch_dequantize_iq2_s_f16
+        ),
+        GgmlDType::IQ3XXS => k!(
+            launch_indexed_moe_iq3_xxs_q8_1,
+            launch_dequantize_iq3_xxs_f32,
+            launch_dequantize_iq3_xxs_f16
+        ),
+        GgmlDType::IQ3S => k!(
+            launch_indexed_moe_iq3_s_q8_1,
+            launch_dequantize_iq3_s_f32,
+            launch_dequantize_iq3_s_f16
+        ),
+        GgmlDType::IQ1M => k!(
+            launch_indexed_moe_iq1_m_q8_1,
+            launch_dequantize_iq1_m_f32,
+            launch_dequantize_iq1_m_f16
+        ),
+        GgmlDType::IQ4NL => k!(
+            launch_indexed_moe_iq4_nl_q8_1,
+            launch_dequantize_iq4_nl_f32,
+            launch_dequantize_iq4_nl_f16
+        ),
+        GgmlDType::IQ4XS => k!(
+            launch_indexed_moe_iq4_xs_q8_1,
+            launch_dequantize_iq4_xs_f32,
+            launch_dequantize_iq4_xs_f16
+        ),
+        _ => return None,
+    })
+}
+
+/// An i-quant's blocks dequantized on the device, to f32 or f16.
+fn dequantize_iq(
+    data: &PaddedCudaSlice,
+    dtype: GgmlDType,
+    elem_count: usize,
+    dev: &CudaDevice,
+    f16: bool,
+) -> Result<Option<CudaStorage>> {
+    let Some(kernels) = iq_kernels(dtype) else {
+        return Ok(None);
+    };
+    if elem_count % dtype.block_size() != 0 {
+        crate::bail!("dequantize {dtype:?}: {elem_count} values are not whole blocks")
+    }
+    let stream = dev.cuda_stream();
+    let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+    let x = data.inner.device_ptr(&stream).0 as *const std::ffi::c_void;
+    if f16 {
+        let out = unsafe { dev.alloc::<f16>(elem_count)? };
+        let y = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
+        unsafe { (kernels.dequantize_f16)(x, y, elem_count as i64, stream_ptr) };
+        Ok(Some(CudaStorage::wrap_cuda_slice(out, dev.clone())))
+    } else {
+        let out = unsafe { dev.alloc::<f32>(elem_count)? };
+        let y = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
+        unsafe { (kernels.dequantize_f32)(x, y, elem_count as i64, stream_ptr) };
+        Ok(Some(CudaStorage::wrap_cuda_slice(out, dev.clone())))
+    }
+}
+
 fn quantize_q8_1(
     src: &CudaView<f32>,
     dst: &mut CudaSlice<u8>,
@@ -539,6 +655,33 @@ fn indexed_moe_forward_fused_q8_1_input(
     let outsize = batch * topk * n;
     let out = dev.alloc_zeros::<f32>(outsize)?;
 
+    if let Some(kernels) = iq_kernels(w_dtype) {
+        let stream = dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+        unsafe {
+            (kernels.indexed_moe)(
+                weight.device_ptr(&stream).0 as *const std::ffi::c_void,
+                input_quant.device_ptr(&stream).0 as *const std::ffi::c_void,
+                ids.device_ptr(&stream).0 as *const u32,
+                out.device_ptr(&stream).0 as *mut f32,
+                n as i32,
+                k as i32,
+                batch as i32,
+                topk as i32,
+                k_padded as i32,
+                input_dim1 as i32,
+                stream_ptr,
+            )
+        };
+        let mut out_shape = in_shape.dims().to_vec();
+        out_shape.pop();
+        out_shape.push(n);
+        out_shape[1] = topk;
+        return Ok((
+            CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            out_shape.into(),
+        ));
+    }
     let kernel_name = match w_dtype {
         GgmlDType::Q2K => "indexed_moe_forward_q2k_q8_1",
         GgmlDType::Q3K => "indexed_moe_forward_q3k_q8_1",
@@ -600,7 +743,8 @@ impl QCudaStorage {
                 | GgmlDType::Q4K
                 | GgmlDType::Q5K
                 | GgmlDType::Q6K
-        ) {
+        ) || iq_kernels(self.dtype()).is_some()
+        {
             let input_storage = input.as_cuda_slice::<f32>()?;
             let ids_storage = ids.as_cuda_slice::<u32>()?;
             indexed_moe_forward_fused_q8_1_input(
@@ -668,6 +812,10 @@ impl QCudaStorage {
         if fast_kernel {
             return dequantize_f32(&self.data, self.dtype, elem_count, self.device());
         }
+        if let Some(out) = dequantize_iq(&self.data, self.dtype, elem_count, self.device(), false)?
+        {
+            return Ok(out);
+        }
         // Run the dequantization on cpu.
 
         let buffer = self
@@ -706,11 +854,8 @@ impl QCudaStorage {
     }
 
     pub fn dequantize_f16(&self, elem_count: usize) -> Result<CudaStorage> {
-        if matches!(self.dtype, GgmlDType::IQ4NL | GgmlDType::IQ4XS) || self.dtype.is_read_only() {
-            // No CUDA kernels for these yet: dequantize on the host, then convert on the device.
-            use crate::backend::BackendStorage;
-            let f32 = self.dequantize(elem_count)?;
-            return f32.to_dtype(&crate::Layout::contiguous(elem_count), crate::DType::F16);
+        if let Some(out) = dequantize_iq(&self.data, self.dtype, elem_count, self.device(), true)? {
+            return Ok(out);
         }
         dequantize_f16(&self.data, self.dtype, elem_count, self.device())
     }
@@ -969,8 +1114,14 @@ impl QCudaStorage {
             crate::bail!("mismatch on matmul dim {self_shape:?} {:?}", layout.shape())
         }
 
-        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
-            let data_f32 = self.dequantize(n * k)?;
+        // An i-quant with no tiled kernel (IQ1_M, which llama.cpp's MMQ has no loader for) multiplies its weights
+        // dequantized on the device, as llama.cpp does.
+        let dequantized = iq_kernels(self.dtype).is_some();
+        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) || dequantized {
+            let data_f32 = match storage.dtype() {
+                crate::DType::F16 => self.dequantize_f16(n * k)?,
+                _ => self.dequantize(n * k)?,
+            };
             let rhs_l = crate::Layout::new((k, n).into(), vec![1, k], 0).broadcast_as((b, k, n))?;
             storage.matmul(&data_f32, (b, m, n, k), layout, &rhs_l)?
         } else {

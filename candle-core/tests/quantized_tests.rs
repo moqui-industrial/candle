@@ -2503,6 +2503,96 @@ fn indexed_moe_forward_cuda_reads_each_expert() -> Result<()> {
     Ok(())
 }
 
+/// On a CUDA GPU the i-quants (IQ4_NL, IQ4_XS and the grid types below 4 bits) dequantize as the CPU does, and their
+/// products (one row and a few through MMVQ, many through MMQ, IQ1_M's many through its dequantized weights), the
+/// indexed product of stacked experts and the MMQ one of a prompt's experts are the dequantized weights' own, within
+/// the activations' quantization (Q8_1 on the GPU).
+#[cfg(feature = "cuda")]
+#[test]
+fn iq_products_cuda() -> Result<()> {
+    let (dev, cpu) = (&Device::new_cuda(0)?, &Device::Cpu);
+    let far = |got: &Tensor, want: &Tensor| -> Result<f32> {
+        let diff = (got.to_device(cpu)?.to_dtype(DType::F32)? - want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        Ok(diff / want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?)
+    };
+    let (experts, topk) = (5usize, 2usize);
+    for dtype in [GgmlDType::IQ4NL, GgmlDType::IQ4XS]
+        .into_iter()
+        .chain(GRID_TYPES)
+    {
+        for (n, k) in [(64usize, 512usize), (260, 1024), (33, 256), (20, 8192)] {
+            let q = if dtype.is_read_only() {
+                let raw = grid_blocks(dtype, experts * n * k / 256);
+                let storage = quantized::QStorage::from_data(Cow::Owned(raw), cpu, dtype)?;
+                quantized::QTensor::new(storage, (experts * n, k))?
+            } else {
+                let w = Tensor::randn(0f32, 1.0, (experts * n, k), cpu)?;
+                quantized::QTensor::quantize(&w, dtype)?
+            };
+            let dense = q.dequantize(cpu)?;
+            let on_gpu = |shape: &[usize]| -> Result<quantized::QTensor> {
+                let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;
+                quantized::QTensor::new(storage, shape)
+            };
+            let qt = on_gpu(&[experts * n, k])?;
+            // The same values, rounded alike: ggml's order of the products on the GPU, the CPU's own.
+            let off = far(&qt.dequantize(dev)?, &dense)?;
+            assert!(off < 1e-6, "{dtype:?} {n} x {k} dequantized: {off}");
+            let off = far(&qt.dequantize_f16(dev)?, &dense)?;
+            assert!(off < 1e-3, "{dtype:?} {n} x {k} dequantized to f16: {off}");
+            let qw = quantized::QMatMul::from_qtensor(qt)?;
+            for rows in [1usize, 2, 3, 5, 8, 9, 40] {
+                let x = Tensor::randn(0f32, 1.0, (rows + 1, k), cpu)?;
+                let got = qw.forward(&x.to_device(dev)?.narrow(0, 1, rows)?)?;
+                let want = x.narrow(0, 1, rows)?.matmul(&dense.t()?)?;
+                let off = far(&got, &want)?;
+                assert!(off < 2e-2, "{dtype:?} {n} x {k}, {rows} rows: {off}");
+            }
+            let qt = on_gpu(&[experts, n, k])?;
+            let dense = dense.reshape((experts, n, k))?;
+            let qw = quantized::QMatMul::from_qtensor(on_gpu(&[experts, n, k])?)?;
+            for batch in [1usize, 3, 40] {
+                let ids: Vec<u32> = (0..batch * topk)
+                    .map(|i| ((i * 7 + i / 3) % experts) as u32)
+                    .collect();
+                let on_ids = Tensor::from_vec(ids.clone(), (batch, topk), dev)?;
+                for x_rows in [1, topk] {
+                    let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), cpu)?;
+                    let mut want = Vec::new();
+                    for (i, &e) in ids.iter().enumerate() {
+                        let row = if x_rows == 1 { 0 } else { i % topk };
+                        let xr = x.get(i / topk)?.get(row)?.unsqueeze(0)?;
+                        want.push(xr.matmul(&dense.get(e as usize)?.t()?)?);
+                    }
+                    let want = Tensor::cat(&want, 0)?.reshape((batch, topk, n))?;
+                    let got = qw.indexed_moe_forward(&x.to_device(dev)?, &on_ids)?;
+                    let off = far(&got, &want)?;
+                    assert!(
+                        off < 2e-2,
+                        "{dtype:?} experts of {n} x {k}, {batch} tokens of {x_rows} rows: {off}"
+                    );
+                    let x2 = x.to_device(dev)?.reshape((batch * x_rows, k))?;
+                    match qt.moe_mmq_forward(&x2, &on_ids)? {
+                        Some(got) => {
+                            let off = far(&got, &want)?;
+                            assert!(
+                                off < 2e-2,
+                                "{dtype:?} MMQ experts of {n} x {k}, {batch} tokens of {x_rows} rows: {off}"
+                            );
+                        }
+                        None => assert_eq!(dtype, GgmlDType::IQ1M, "{dtype:?} has MMQ"),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// On Metal the quantized products (one row, a few, many) and the indexed one of stacked experts (an input row shared
 /// by a token's choices and a row per choice) are the dequantized weights' own, whose activations are not quantized.
 #[cfg(feature = "metal")]

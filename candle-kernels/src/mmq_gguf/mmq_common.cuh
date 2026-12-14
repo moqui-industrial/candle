@@ -431,6 +431,7 @@ template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ2_S>   { static constexpr in
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS> { static constexpr int qk = QK_K;   static constexpr int qr = QR3_XXS; static constexpr int qi = QI3_XXS; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S>   { static constexpr int qk = QK_K;   static constexpr int qr = QR3_S;   static constexpr int qi = QI3_S; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ1_S>   { static constexpr int qk = QK_K;   static constexpr int qr = QR1_S;   static constexpr int qi = QI1_S; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ1_M>   { static constexpr int qk = QK_K;   static constexpr int qr = QR1_M;   static constexpr int qi = QI1_M; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL>  { static constexpr int qk = QK4_NL; static constexpr int qr = QR4_NL;  static constexpr int qi = QI4_NL; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS>  { static constexpr int qk = QK_K;   static constexpr int qr = QR4_XS;  static constexpr int qi = QI4_XS; };
 
@@ -497,17 +498,10 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     return static_cast<float>(raw / 2);
 }
 
-// IQ/MXFP4 lookup table stubs (needed for compilation even though we only instantiate standard quant types)
-// These are device constants from ggml-common.h. We provide minimal stubs.
-// The functions referencing them are only called for IQ/MXFP4 types which we never instantiate.
+// The i-quants' lookup tables (ggml-common.h's). MXFP4's is a stub: its kernels are not instantiated.
 static const __device__ int8_t  kvalues_mxfp4[16] = {0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15};
 static const __device__ int8_t  kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-static const __device__ uint64_t iq2xxs_grid[256] = {0};
-static const __device__ uint64_t iq2xs_grid[512] = {0};
-static const __device__ uint64_t iq2s_grid[1024] = {0};
-static const __device__ uint32_t iq3xxs_grid[256] = {0};
-static const __device__ uint32_t iq3s_grid[512] = {0};
-static const __device__ uint32_t iq1s_grid_gpu[512] = {0};
+#include "iq_tables.cuh"
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
 typedef union { half f16; uint16_t u16; } iq1m_scale_t;

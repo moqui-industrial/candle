@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let ptx_path = out_dir.join("ptx.rs");
     let bindings = KernelBuilder::new()
         .source_dir("src") // Scan src/ for .cu files
-        .exclude(&["moe_*.cu", "mmvq_gguf.cu", "mmq_*.cu"]) // Exclude statically compiled kernels from ptx build
+        .exclude(&["moe_*.cu", "mmvq_gguf.cu", "mmq_*.cu", "iq_gguf.cu"]) // Exclude statically compiled kernels from ptx build
         .arg("--expt-relaxed-constexpr")
         .arg("-std=c++17")
         .arg("-O3")
@@ -40,6 +40,14 @@ fn main() -> Result<()> {
         "src/mmq_gguf/mmq_instance_q4_k.cu",
         "src/mmq_gguf/mmq_instance_q5_k.cu",
         "src/mmq_gguf/mmq_instance_q6_k.cu",
+        "src/mmq_gguf/mmq_instance_iq2_xxs.cu",
+        "src/mmq_gguf/mmq_instance_iq2_xs.cu",
+        "src/mmq_gguf/mmq_instance_iq2_s.cu",
+        "src/mmq_gguf/mmq_instance_iq3_xxs.cu",
+        "src/mmq_gguf/mmq_instance_iq3_s.cu",
+        "src/mmq_gguf/mmq_instance_iq4_nl.cu",
+        "src/mmq_gguf/mmq_instance_iq4_xs.cu",
+        "src/iq_gguf.cu",
     ];
     if env::var_os(CUTILE_FEATURE).is_some() {
         moe_sources.push("src/moe/moe_align.cu");
