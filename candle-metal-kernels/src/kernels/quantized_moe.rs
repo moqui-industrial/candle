@@ -175,7 +175,7 @@ pub fn call_quantized_moe(
                 shape.weight_row_bytes,
                 shape.selected_experts / shape.input_slots,
                 1,
-                buffers.weights.buffer,
+                (buffers.weights.buffer, buffers.weights.offset_in_bytes),
                 (buffers.input.buffer, buffers.input.offset_in_bytes),
                 Some((
                     (buffers.ids.buffer, buffers.ids.offset_in_bytes),

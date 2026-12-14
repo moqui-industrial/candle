@@ -695,6 +695,264 @@ fn mlx_sort() {
     }
 }
 
+/// Checks that every row of `idx` (the output of an arg sort) is a permutation of the columns that
+/// sorts the same row of `keys`. The order of equal keys is not specified.
+fn check_arg_sort<T: PartialOrd + Copy>(
+    what: &str,
+    idx: &[u32],
+    keys: &[T],
+    ncols: usize,
+    ascending: bool,
+) {
+    for (row, (idx, keys)) in idx.chunks(ncols).zip(keys.chunks(ncols)).enumerate() {
+        let mut seen = vec![false; ncols];
+        for (j, &i) in idx.iter().enumerate() {
+            let i = i as usize;
+            assert!(i < ncols, "{what}: index {i} in row {row}");
+            assert!(!seen[i], "{what}: index {i} twice in row {row}");
+            seen[i] = true;
+            if j > 0 {
+                let (prev, key) = (keys[idx[j - 1] as usize], keys[i]);
+                let ordered = if ascending { prev <= key } else { prev >= key };
+                assert!(ordered, "{what}: row {row} is not sorted at {j}");
+            }
+        }
+    }
+}
+
+/// Sorts rows of every type that `call_mlx_arg_sort_with_order` takes, in both orders, from rows
+/// that fit in a single block (4096 columns, 2048 for i64) to rows that are sorted in several
+/// blocks and merged.
+#[test]
+fn mlx_sort_dtypes() {
+    use rand::SeedableRng;
+    use rand_distr::Distribution;
+
+    // The buffer of the values and the values themselves as exact f64.
+    fn upload<T: Copy>(device: &Device, vals: &[T], key: impl Fn(T) -> f64) -> (Buffer, Vec<f64>) {
+        (
+            new_buffer(device, vals),
+            vals.iter().map(|&v| key(v)).collect(),
+        )
+    }
+
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(299792458);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (3usize, 100usize),
+            (2, 1000),
+            (3, 3000),
+            (2, 4096),
+            (2, 4097),
+            (4, 16000),
+        ] {
+            let mut vals: Vec<f32> = (0..nrows * ncols)
+                .map(|_| normal.sample(&mut rng))
+                .collect();
+            // Values equal to the limits of the type, which are the ones that pad a block, and
+            // ties: u8 has few distinct values and f16, bf16 are rounded.
+            for row in vals.chunks_mut(ncols) {
+                row[0] = f32::INFINITY;
+                row[1] = f32::NEG_INFINITY;
+                row[ncols / 2] = f32::NEG_INFINITY;
+                row[ncols - 1] = f32::INFINITY;
+            }
+            let (input, keys) = match dtype {
+                DType::F32 => upload(&device, &vals, |v| v as f64),
+                DType::F16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| f16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::BF16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::U8 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 40. + 128.) as u8).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::U32 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e9 + 2e9) as u32).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::I64 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e12) as i64).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+            };
+            for ascending in [true, false] {
+                // An index that is not written stays an invalid one.
+                let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+                let encoder = commands.command_encoder().unwrap();
+                call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                )
+                .unwrap();
+                drop(encoder);
+                commands.wait_until_completed().unwrap();
+                let idx = read_to_vec::<u32>(&output, nrows * ncols);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                check_arg_sort(&what, &idx, &keys, ncols, ascending);
+            }
+        }
+    }
+}
+
+/// Rows of 1024 blocks or more, of 4096 columns each: the partitions of the rows that follow the
+/// first one have to be found where the merge reads them.
+#[test]
+fn mlx_sort_many_blocks() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let (nrows, ncols) = (2, 4096 * 1024 + 1);
+    // Many ties, the order of equal values is not specified.
+    let vals: Vec<f32> = (0..nrows * ncols)
+        .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32)
+        .collect();
+    let input = new_buffer(&device, &vals);
+    for ascending in [true, false] {
+        let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_arg_sort_with_order(
+            &device,
+            &encoder,
+            &kernels,
+            DType::F32,
+            ascending,
+            nrows,
+            ncols,
+            BufferOffset::zero_offset(&input),
+            &output,
+        )
+        .unwrap();
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        let idx = read_to_vec::<u32>(&output, nrows * ncols);
+        let what = format!("{nrows}x{ncols} ascending={ascending}");
+        check_arg_sort(&what, &idx, &vals, ncols, ascending);
+    }
+}
+
+/// There is nothing to sort without a row or without a column, and nothing is written. The sort of
+/// several blocks (from 4097 columns, 2049 for i64) needs buffers of the size of the input, which
+/// Metal cannot create when it is empty.
+#[test]
+fn mlx_sort_empty() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let input = new_buffer(&device, &[0f32; 4]);
+    let output = new_buffer(&device, &[u32::MAX; 4]);
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (0usize, 100usize),
+            (0, 1025),
+            (0, 4097),
+            (0, 100_000),
+            (3, 0),
+        ] {
+            for ascending in [true, false] {
+                let encoder = commands.command_encoder().unwrap();
+                let res = call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                );
+                drop(encoder);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                assert!(res.is_ok(), "{what}: {res:?}");
+            }
+        }
+    }
+    commands.wait_until_completed().unwrap();
+    assert_eq!(read_to_vec::<u32>(&output, 4), vec![u32::MAX; 4]);
+}
+
+/// `call_arg_sort` runs a thread per (padded) column in one threadgroup. Metal skips, without an
+/// error, a dispatch with more threads than a threadgroup can have: this has to be an error.
+#[test]
+fn arg_sort_too_many_columns() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    for (ncols, valid) in [(1024usize, true), (1025, false)] {
+        let input = new_buffer(&device, &vec![1f32; ncols]);
+        let output = new_buffer(&device, &vec![u32::MAX; ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        let res = call_arg_sort(
+            &device,
+            &encoder,
+            &kernels,
+            "asort_asc_f32",
+            1,
+            ncols,
+            ncols.next_power_of_two(),
+            BufferOffset::zero_offset(&input),
+            &output,
+        );
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        assert_eq!(res.is_ok(), valid, "{ncols} columns: {res:?}");
+        if valid {
+            // The values are all equal, the indices have to be a permutation.
+            let mut idx = read_to_vec::<u32>(&output, ncols);
+            idx.sort();
+            assert_eq!(idx, (0..ncols as u32).collect::<Vec<_>>());
+        }
+    }
+    // Without a row there is nothing that is not written: no error, whatever the number of columns.
+    let input = new_buffer(&device, &[1f32]);
+    let output = new_buffer(&device, &[u32::MAX]);
+    let encoder = commands.command_encoder().unwrap();
+    let res = call_arg_sort(
+        &device,
+        &encoder,
+        &kernels,
+        "asort_asc_f32",
+        0,
+        1025,
+        2048,
+        BufferOffset::zero_offset(&input),
+        &output,
+    );
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    assert!(res.is_ok(), "no row: {res:?}");
+}
+
 #[test]
 fn index_select() {
     let embedding = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
@@ -1617,6 +1875,17 @@ fn random() {
             .collect();
             assert!((calc_mean(&results) - mean).abs() < mean / 10.0);
             assert!((calc_stddev(&results) - stddev).abs() < stddev / 10.0);
+
+            for name in [
+                concat!("rand_uniform_", stringify!($type)),
+                concat!("rand_normal_", stringify!($type)),
+            ] {
+                // Each thread owns a sample and its mirror. Padding the last
+                // threadgroup must not overwrite samples owned by other threads.
+                let aligned = run_random::<$type>(name, seed, 8192, 0., 1.);
+                let padded = run_random::<$type>(name, seed, 4097, 0., 1.);
+                assert_eq!(&padded[..2049], &aligned[..2049], "{name}");
+            }
         };
     }
 
@@ -2467,6 +2736,174 @@ fn commands_concurrent_acquisition() {
     commands.wait_until_completed().unwrap();
 }
 
+/// Encoders forget the buffers they wrote once their command buffer has completed (compute and
+/// blit alike), without anything having to clear the map from the outside.
+#[test]
+fn commands_forget_outputs_of_completed_encoders() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let len = 1024;
+    let a = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let b = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &a, 3f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(&a, 0, &b, 0, len * 4);
+    }
+    assert!(commands.is_tracked(&a) && commands.is_tracked(&b));
+    // This is how the readbacks wait, it does not touch the map.
+    commands.flush_and_wait_current().unwrap();
+    assert!(read_to_vec::<f32>(&b, len).iter().all(|&v| v == 3.0));
+    // The completion handlers run on a Metal thread shortly after the command buffer completed.
+    let start = std::time::Instant::now();
+    while commands.is_tracked(&a) || commands.is_tracked(&b) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the outputs of the completed encoders are still tracked: compute {}, blit {}",
+            commands.is_tracked(&a),
+            commands.is_tracked(&b)
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `wait_until_completed` waits for the command buffers that were committed before it started.
+/// What other threads submit in the meantime is not complete when it returns, and the encoders
+/// that come next (like the blit of a readback) must still wait for it.
+#[test]
+fn commands_wait_does_not_forget_concurrent_encoders() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let n = 2048;
+    let empty_buffer = |len: usize| dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let (lhs, rhs, product) = (
+        empty_buffer(n * n),
+        empty_buffer(n * n),
+        empty_buffer(n * n),
+    );
+    let (marker, scratch) = (empty_buffer(1), empty_buffer(1));
+    let (result, readback) = (empty_buffer(1024), empty_buffer(1024));
+    // Matrix products to keep the GPU busy, so that the wait below takes a while. They are still
+    // in the current command buffer, which is committed, and starts to run, when the wait begins.
+    for _ in 0..24 {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &product,
+        )
+        .unwrap();
+    }
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", 1, &marker, 1f32).unwrap();
+    }
+    thread::scope(|scope| {
+        let (dev, kernels, commands) = (&dev, &kernels, &commands);
+        let (marker, scratch, result) = (&marker, &scratch, &result);
+        let other = scope.spawn(move || {
+            // The wait ends the encoder that wrote `marker`, which registers it. From then on the
+            // main thread is waiting for the work that was committed before, and what this thread
+            // submits comes after it.
+            let start = std::time::Instant::now();
+            while !commands.is_tracked(marker) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                thread::yield_now();
+            }
+            {
+                let encoder = commands.command_encoder().unwrap();
+                call_const_fill(dev, &encoder, kernels, "fill_f32", 1024, result, 7f32).unwrap();
+            }
+            // Like the blit of a readback, this ends the compute encoder and registers `result`.
+            // Nothing is committed, the encoders stay in the current command buffer.
+            let mut blit = commands.blit_command_encoder().unwrap();
+            blit.fill_buffer(scratch, (0, 4), 0);
+        });
+        commands.wait_until_completed().unwrap();
+        other.join().unwrap();
+        assert!(
+            commands.is_tracked(result),
+            "the wait forgot the work that was submitted while it was waiting"
+        );
+        {
+            let mut blit = commands.blit_command_encoder().unwrap();
+            blit.copy_from_buffer(result, 0, &readback, 0, 1024 * 4);
+        }
+        commands.flush_and_wait_current().unwrap();
+        let values = read_to_vec::<f32>(&readback, 1024);
+        assert!(
+            values.iter().all(|&v| v == 7.0),
+            "the readback did not wait for the work of the other thread: {:?}",
+            &values[..4]
+        );
+    });
+    commands.wait_until_completed().unwrap();
+}
+
+/// A completed blit forgets what it wrote, and nothing else: a buffer that an encoder of a later
+/// command buffer wrote since is still pending.
+#[test]
+fn commands_completed_blit_keeps_newer_writers() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let len = 1024;
+    let buffer = || dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let (src, dst, blit_only, scratch) = (buffer(), buffer(), buffer(), buffer());
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &src, 3f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(&src, 0, &dst, 0, len * 4);
+        blit.fill_buffer(&blit_only, (0, len * 4), 0);
+    }
+    // Commit the command buffer of the blit, without waiting for it.
+    commands.flush().unwrap();
+    // A later command buffer, which stays uncommitted: a compute encoder overwrites `dst`, and the
+    // blit that follows ends it, which registers `dst` again.
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &dst, 5f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.fill_buffer(&scratch, (0, len * 4), 0);
+    }
+    // The first command buffer completes some milliseconds after it was committed, long after the
+    // writes above were registered. Its completed handler forgets `blit_only`, and not the newer
+    // writes.
+    let start = std::time::Instant::now();
+    while commands.is_tracked(&blit_only) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the output of the completed blit is still tracked"
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        commands.is_tracked(&dst) && commands.is_tracked(&scratch),
+        "the completion of the first command buffer forgot the writers of the second one"
+    );
+    commands.wait_until_completed().unwrap();
+    assert!(read_to_vec::<f32>(&dst, len).iter().all(|&v| v == 5.0));
+}
+
 #[test]
 fn residency_set_batch_insert_remove() {
     use objc2_metal::MTLResidencySet;
@@ -2490,4 +2927,52 @@ fn residency_set_batch_insert_remove() {
     set.insert_batch(std::iter::empty());
     set.remove_batch(std::iter::empty());
     assert_eq!(raw.allocationCount(), base);
+}
+
+#[test]
+fn residency_set_concurrent_updates() {
+    use objc2_metal::MTLResidencySet;
+
+    let device = device();
+    let set = Arc::new(ResidencySet::new(&device));
+    let Some(raw) = set.raw() else {
+        // Residency sets are unsupported on this device/OS; the set no-ops.
+        return;
+    };
+    let base = raw.allocationCount();
+
+    // The threads that allocate and free the buffers of a device update the same set at the same
+    // time. A residency set does not support concurrent writes.
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let set = Arc::clone(&set);
+            let buf = new_buffer(&device, &[i as f32; 64]);
+            thread::spawn(move || {
+                for _ in 0..500 {
+                    set.insert(&buf);
+                    set.remove(&buf);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(raw.allocationCount(), base);
+}
+
+/// Work queued faster than it is waited for lets its finished command buffers go, and is bounded.
+#[test]
+fn in_flight_command_buffers_are_bounded() {
+    let device = device();
+    let residency_set = ResidencySet::new(&device);
+    let queue = device.new_command_queue().unwrap();
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    for _ in 0..500 {
+        drop(commands.command_encoder().unwrap());
+        commands.flush().unwrap();
+        assert!(commands.in_flight() <= 64, "{}", commands.in_flight());
+    }
+    commands.flush_and_wait_current().unwrap();
+    assert_eq!(commands.in_flight(), 0);
 }

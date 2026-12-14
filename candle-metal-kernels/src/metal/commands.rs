@@ -4,18 +4,30 @@ use crate::metal::{
 };
 use crate::MetalKernelError;
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-// Use Retained when appropriate. Gives us a more elegant way of handling memory (peaks) than autoreleasepool.
+// Owned Metal objects are held by `Retained`, which manages our references and not the thread's autorelease pool. Metal
+// autoreleases temporaries (command buffers, encoders, objects of a dispatch) onto the running thread's pool, and a Rust
+// thread has no run loop to drain it, so without a pool of ours they live as long as the thread (huggingface/candle#2271).
+// A pool is drained around every encoder (`AutoreleasePoolGuard`, held by the guards, so it spans the dispatch) and around
+// the flushes and waits (`autoreleasepool`).
 // https://docs.rs/objc2/latest/objc2/rc/struct.Retained.html
 pub type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 
 const DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER: usize = 50;
+
+/// The most committed command buffers kept in flight. Finished ones are let go at each commit; past this many the commit
+/// waits for the oldest, so that work queued faster than the GPU runs it, with no read that would wait, stays bounded
+/// (each buffer keeps the resources it names alive).
+const MAX_IN_FLIGHT: usize = 64;
 
 fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, MetalKernelError> {
     command_queue.commandBuffer().map(CommandBuffer::new).ok_or(
@@ -23,9 +35,35 @@ fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, 
     )
 }
 
+/// An autorelease pool for as long as a command guard lives, rather than for a closure as [`autoreleasepool`] gives.
+///
+/// A pool is popped on the thread that pushed it, the last pushed first. The guards that hold one are neither `Send`
+/// (their `MutexGuard`) nor two at once on a thread (they hold the one lock of [`Commands`]; two devices' guards on a
+/// thread are locals, dropped in reverse).
+struct AutoreleasePoolGuard {
+    context: *mut std::ffi::c_void,
+}
+
+impl AutoreleasePoolGuard {
+    fn new() -> Self {
+        // SAFETY: popped once, by `Drop`, on this thread (the type is not `Send`).
+        let context = unsafe { objc2::ffi::objc_autoreleasePoolPush() };
+        Self { context }
+    }
+}
+
+impl Drop for AutoreleasePoolGuard {
+    fn drop(&mut self) {
+        // SAFETY: `context` is `new`'s push, popped once, on the same thread.
+        unsafe { objc2::ffi::objc_autoreleasePoolPop(self.context) };
+    }
+}
+
 /// RAII guard for compute command encoder operations.
 pub struct CommandsGuard<'a> {
     guard: MutexGuard<'a, EntryState>,
+    /// What the encoding autoreleased, drained after the lock is let go.
+    _pool: AutoreleasePoolGuard,
 }
 
 impl AsRef<ComputeCommandEncoder> for CommandsGuard<'_> {
@@ -54,6 +92,8 @@ impl CommandsGuard<'_> {
 pub struct BlitCommandsGuard<'a> {
     _guard: MutexGuard<'a, EntryState>,
     state: BlitCommandEncoder,
+    /// What the encoding autoreleased, drained last.
+    _pool: AutoreleasePoolGuard,
 }
 
 impl<'a> AsRef<BlitCommandEncoder> for BlitCommandsGuard<'a> {
@@ -168,6 +208,7 @@ impl Commands {
     }
 
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
+        let pool = AutoreleasePoolGuard::new();
         let mut state_guard = self.state.lock().unwrap();
         let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
         let flush = count >= self.compute_per_buffer;
@@ -196,10 +237,14 @@ impl Commands {
             state_guard.current_encoder = Some(enc);
         }
 
-        Ok(CommandsGuard { guard: state_guard })
+        Ok(CommandsGuard {
+            guard: state_guard,
+            _pool: pool,
+        })
     }
 
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>, MetalKernelError> {
+        let pool = AutoreleasePoolGuard::new();
         let mut state_guard = self.state.lock().unwrap();
         let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
         let flush = count >= self.compute_per_buffer;
@@ -218,6 +263,23 @@ impl Commands {
             .current
             .blit_command_encoder(&fence, &self.prev_ce_outputs);
 
+        // The blit registers its outputs in `prev_ce_outputs` when it ends. Forget them once the
+        // GPU completes the command buffer, as `end_encoding` does for compute encoders.
+        {
+            let fence_for_cleanup = Arc::clone(&fence);
+            let map_for_cleanup = Arc::clone(&self.prev_ce_outputs);
+            let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let mut map = map_for_cleanup.lock().unwrap();
+                map.retain(|_, f| !Arc::ptr_eq(f, &fence_for_cleanup));
+            });
+            unsafe {
+                state_guard
+                    .current
+                    .as_ref()
+                    .addCompletedHandler(RcBlock::as_ptr(&block))
+            };
+        }
+
         // Wait for all prior encoder fences before any blit commands execute.
         // Required for HazardTrackingModeUntracked: GPU caches are not auto-flushed.
         {
@@ -235,7 +297,22 @@ impl Commands {
         Ok(BlitCommandsGuard {
             _guard: state_guard,
             state: encoder,
+            _pool: pool,
         })
+    }
+
+    /// The command buffers committed and not let go yet. Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.state.lock().unwrap().in_flight.len()
+    }
+
+    /// Whether the last writer of `buffer` has not been seen to complete yet (see `PrevCeOutputs`).
+    /// Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn is_tracked(&self, buffer: &Buffer) -> bool {
+        let ptr = buffer.raw_ptr() as usize;
+        self.prev_ce_outputs.lock().unwrap().contains_key(&ptr)
     }
 
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
@@ -243,6 +320,10 @@ impl Commands {
     }
 
     pub fn flush_and_wait(&self) -> Result<(), MetalKernelError> {
+        autoreleasepool(|_| self.flush_and_wait_pooled())
+    }
+
+    fn flush_and_wait_pooled(&self) -> Result<(), MetalKernelError> {
         let to_wait = {
             let mut state = self.state.lock()?;
             if self.compute_count.load(Ordering::Acquire) > 0 {
@@ -260,16 +341,13 @@ impl Commands {
         // Check earlier CBs for errors (no need to block — they're already done).
         for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
             if cb.status() == MTLCommandBufferStatus::Error {
-                let msg = cb
-                    .error()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown error".to_string());
-                return Err(MetalKernelError::CommandBufferError(msg));
+                return Err(Self::cb_error(cb));
             }
         }
 
-        self.prev_ce_outputs.lock()?.clear();
-
+        // `prev_ce_outputs` is not cleared: other threads may have submitted encoders since the
+        // snapshot above, and forgetting them would let later encoders run concurrently with them.
+        // Every encoder removes its own entries when its command buffer completes.
         Ok(())
     }
 
@@ -277,28 +355,42 @@ impl Commands {
     /// [`Self::wait_until_completed`] waits on the last in-flight buffer, which a concurrent
     /// `flush_and_wait` on another thread may already have taken, returning before our work ran.
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
+        autoreleasepool(|_| self.flush_and_wait_current_pooled())
+    }
+
+    fn flush_and_wait_current_pooled(&self) -> Result<(), MetalKernelError> {
         let cb = {
             let mut state = self.state.lock()?;
+            // Taken before the commit, which lets go of the buffers already finished, this one too when it is quick.
+            let cb = state.current.clone();
             self.commit_swap_locked(&mut state, 0)?;
-            state.in_flight.last().cloned()
+            cb
         };
-        if let Some(cb) = cb {
-            Self::ensure_completed(&cb)?;
-            // queue is FIFO: everything committed before cb is done too
-            let mut state = self.state.lock()?;
-            state
-                .in_flight
-                .retain(|c| c.status() != MTLCommandBufferStatus::Completed);
+        Self::ensure_completed(&cb)?;
+        // The queue is FIFO: everything committed before `cb` is done too. One that failed is reported here, once: what
+        // is read next may be its output, left unwritten.
+        let mut state = self.state.lock()?;
+        state
+            .in_flight
+            .retain(|c| c.status() != MTLCommandBufferStatus::Completed);
+        let failed = state
+            .in_flight
+            .iter()
+            .position(|c| c.status() == MTLCommandBufferStatus::Error);
+        match failed {
+            Some(at) => Err(Self::cb_error(&state.in_flight.remove(at))),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn flush(&self) -> Result<(), MetalKernelError> {
-        let mut state = self.state.lock()?;
-        if self.compute_count.load(Ordering::Acquire) > 0 {
-            self.commit_swap_locked(&mut state, 0)?;
-        }
-        Ok(())
+        autoreleasepool(|_| {
+            let mut state = self.state.lock()?;
+            if self.compute_count.load(Ordering::Acquire) > 0 {
+                self.commit_swap_locked(&mut state, 0)?;
+            }
+            Ok(())
+        })
     }
 
     fn commit_swap_locked(
@@ -320,6 +412,23 @@ impl Commands {
         let old_cb = std::mem::replace(&mut state.current, new_cb);
         state.in_flight.push(old_cb);
         self.compute_count.store(reset_to, Ordering::Release);
+
+        // Finished buffers go, and with them the resources they name. One that failed stays, for the next wait to report.
+        state
+            .in_flight
+            .retain(|cb| cb.status() != MTLCommandBufferStatus::Completed);
+        // Wait for the oldest still running past the bound. Its completion handlers take `prev_ce_outputs`' lock, which is
+        // not held here, and never `state`'s. A failed one is no longer running and counts for nothing.
+        let running = |cb: &CommandBuffer| cb.status() != MTLCommandBufferStatus::Error;
+        while state.in_flight.iter().filter(|cb| running(cb)).count() > MAX_IN_FLIGHT {
+            let Some(oldest) = state.in_flight.iter().position(running) else {
+                break;
+            };
+            state.in_flight[oldest].wait_until_completed();
+            if state.in_flight[oldest].status() == MTLCommandBufferStatus::Completed {
+                state.in_flight.remove(oldest);
+            }
+        }
 
         Ok(())
     }

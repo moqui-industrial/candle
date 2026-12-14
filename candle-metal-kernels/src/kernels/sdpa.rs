@@ -1,3 +1,4 @@
+use crate::metal::ComputePipeline;
 use crate::utils::EncoderProvider;
 use crate::{
     debug_group, set_params, Buffer, ComputeCommandEncoder, ConstantValues, Device, EncoderParam,
@@ -253,10 +254,25 @@ pub fn call_sdpa_full(
     Ok(())
 }
 
-/// SDPA full is supported when:
-/// - q head dim == 64, 96, 128
-/// - no mask
+/// An error where `pipeline` cannot run the 1024 threads a group the vector kernels are written for: 32 simdgroups, which
+/// gather their sums as a 32 by 32 square. With fewer registers to go round, an M1 Pro allows 832 at head size 512 for
+/// f32 and bf16, and a group past the limit gives wrong numbers with no error of Metal's.
+fn vector_threads(pipeline: &ComputePipeline, name: &str) -> Result<(), MetalKernelError> {
+    let most = pipeline.max_total_threads_per_threadgroup();
+    if most < 1024 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "{name} needs 1024 threads a group, and this GPU runs it with {most} at most"
+        )));
+    }
+    Ok(())
+}
+
+/// SDPA vector is supported when:
+/// - q head dim == 32, 64, 96, 128, 256, 512
 /// - q,k,v are contiguous
+///
+/// `mask` is an optional additive mask with the dtype of q and shape (batch, q heads, 1, kv seq),
+/// given as its buffer, its offset in bytes and its strides. A key masked with `-inf` is skipped.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_vector(
     device: &Device,
@@ -272,6 +288,7 @@ pub fn call_sdpa_vector(
     v_offset: usize,
     v_stride: &[usize],
     v_buffer: &Buffer,
+    mask: Option<(&Buffer, usize, &[usize])>,
     output: &Buffer,
     alpha: f32,
     softcapping: f32,
@@ -321,10 +338,11 @@ pub fn call_sdpa_vector(
 
     let constants = Some(ConstantValues::new(vec![(
         20,
-        Value::Bool(/* sdpa_vector_has_mask */ false),
+        Value::Bool(/* sdpa_vector_has_mask */ mask.is_some()),
     )]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, Source::Sdpa, name, constants)?;
+    vector_threads(&pipeline, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -332,22 +350,46 @@ pub fn call_sdpa_vector(
 
     // q = (bs, qhead, seq, hidden)
     // k/v = (bs, kv_head, kv_seq, hidden)
+    // mask = (bs, qhead, 1, kv_seq), passed with its key, head and batch strides.
 
-    set_params!(
-        encoder,
-        (
-            (q_buffer, q_offset),
-            (k_buffer, k_offset),
-            (v_buffer, v_offset),
-            Output::new(output),
-            gqa_factor,
-            n,
-            kstride,
-            vstride,
-            alpha,
-            softcapping
-        )
-    );
+    if let Some((mask_buffer, mask_offset, m_strides)) = mask {
+        set_params!(
+            encoder,
+            (
+                (q_buffer, q_offset),
+                (k_buffer, k_offset),
+                (v_buffer, v_offset),
+                Output::new(output),
+                gqa_factor,
+                n,
+                kstride,
+                vstride,
+                alpha,
+                softcapping,
+                (mask_buffer, mask_offset),
+                m_strides[3],
+                m_strides[1],
+                m_strides[0],
+                q_shape[1] as i32
+            )
+        );
+    } else {
+        set_params!(
+            encoder,
+            (
+                (q_buffer, q_offset),
+                (k_buffer, k_offset),
+                (v_buffer, v_offset),
+                Output::new(output),
+                gqa_factor,
+                n,
+                kstride,
+                vstride,
+                alpha,
+                softcapping
+            )
+        );
+    }
 
     let grid_dims = MTLSize {
         width: 1,
@@ -366,9 +408,10 @@ pub fn call_sdpa_vector(
 pub const SDPA_2PASS_BLOCKS: usize = 32;
 
 /// SDPA vector 2pass is supported when:
-/// - q head dim == 64, 96, 128
-/// - no mask
+/// - q head dim == 32, 64, 96, 128, 256, 512
 /// - q,k,v are contiguous
+///
+/// `mask` is as for [`call_sdpa_vector`].
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_vector_2pass(
     device: &Device,
@@ -384,6 +427,7 @@ pub fn call_sdpa_vector_2pass(
     v_offset: usize,
     v_stride: &[usize],
     v_buffer: &Buffer,
+    mask: Option<(&Buffer, usize, &[usize])>,
     output: &Buffer,
     intermediate: &Buffer,
     sums: &Buffer,
@@ -438,7 +482,7 @@ pub fn call_sdpa_vector_2pass(
 
         let constants = Some(ConstantValues::new(vec![(
             20,
-            Value::Bool(/* sdpa_vector_has_mask */ false),
+            Value::Bool(/* sdpa_vector_has_mask */ mask.is_some()),
         )]));
 
         let pipeline =
@@ -450,24 +494,50 @@ pub fn call_sdpa_vector_2pass(
 
         // q = (bs, qhead, seq, hidden)
         // k/v = (bs, kv_head, kv_seq, hidden)
+        // mask = (bs, qhead, 1, kv_seq), passed with its key, head and batch strides.
 
-        set_params!(
-            encoder,
-            (
-                (q_buffer, q_offset),
-                (k_buffer, k_offset),
-                (v_buffer, v_offset),
-                Output::new(intermediate),
-                Output::new(sums),
-                Output::new(maxs),
-                gqa_factor,
-                n,
-                kstride,
-                vstride,
-                alpha,
-                softcapping
-            )
-        );
+        if let Some((mask_buffer, mask_offset, m_strides)) = mask {
+            set_params!(
+                encoder,
+                (
+                    (q_buffer, q_offset),
+                    (k_buffer, k_offset),
+                    (v_buffer, v_offset),
+                    Output::new(intermediate),
+                    Output::new(sums),
+                    Output::new(maxs),
+                    gqa_factor,
+                    n,
+                    kstride,
+                    vstride,
+                    alpha,
+                    softcapping,
+                    (mask_buffer, mask_offset),
+                    m_strides[3],
+                    m_strides[1],
+                    m_strides[0],
+                    q_shape[1] as i32
+                )
+            );
+        } else {
+            set_params!(
+                encoder,
+                (
+                    (q_buffer, q_offset),
+                    (k_buffer, k_offset),
+                    (v_buffer, v_offset),
+                    Output::new(intermediate),
+                    Output::new(sums),
+                    Output::new(maxs),
+                    gqa_factor,
+                    n,
+                    kstride,
+                    vstride,
+                    alpha,
+                    softcapping
+                )
+            );
+        }
 
         let grid_dims = MTLSize {
             width: 1,

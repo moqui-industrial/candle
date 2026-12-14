@@ -112,6 +112,7 @@ macro_rules! primitive {
 }
 primitive!(bool);
 primitive!(usize);
+primitive!(i16);
 primitive!(i32);
 primitive!(i64);
 primitive!(u8);

@@ -101,6 +101,50 @@ impl Device {
         }
     }
 
+    /// A shared, read-only buffer over the whole pages that hold `len` bytes at `pointer`, with no copy, and where in it
+    /// `pointer` is. `owner` is what keeps the pages there: it is let go when Metal has released the buffer, which is
+    /// after the last command buffer that names it has finished, whatever this process still holds of either.
+    ///
+    /// # Safety
+    ///
+    /// The pages around the bytes must come from a mapping of whole pages (`mmap`, `vm_allocate`) and stay mapped and
+    /// unchanged for as long as `owner` lives. Nothing may write to the buffer, on the CPU or the GPU, unless the mapping
+    /// is writable.
+    pub unsafe fn new_buffer_no_copy(
+        &self,
+        pointer: *const c_void,
+        len: usize,
+        options: MTLResourceOptions,
+        owner: impl Send + Sync + 'static,
+    ) -> Result<(Buffer, usize), MetalKernelError> {
+        if len == 0 {
+            return Err(MetalKernelError::InvalidInput(
+                "a buffer over no bytes".to_string(),
+            ));
+        }
+        let page = objc2_foundation::NSPageSize();
+        let offset = pointer as usize % page;
+        let base = ptr::NonNull::new(pointer.wrapping_byte_sub(offset) as *mut c_void)
+            .ok_or_else(|| MetalKernelError::InvalidInput("Null pointer".to_string()))?;
+        let length = (offset + len).next_multiple_of(page);
+        // Taken out when it is called, rather than held for as long as Metal holds the block.
+        let owner = std::sync::Mutex::new(Some(owner));
+        let release = block2::RcBlock::new(move |_: ptr::NonNull<c_void>, _: usize| {
+            drop(owner.lock().ok().and_then(|mut owner| owner.take()));
+        });
+        let raw = unsafe {
+            self.as_ref()
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    base,
+                    length,
+                    options,
+                    Some(&release),
+                )
+        };
+        raw.map(|raw| (Buffer::new(raw), offset))
+            .ok_or_else(|| MetalKernelError::FailedToCreateResource("Buffer".to_string()))
+    }
+
     pub fn new_library_with_source(
         &self,
         source: &str,

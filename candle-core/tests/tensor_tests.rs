@@ -230,10 +230,6 @@ fn asort(device: &Device) -> Result<()> {
 
 /// Test sorting a large tensor that exceeds 1024 elements.
 fn asort_big(device: &Device) -> Result<()> {
-    // Skip on metal for now
-    if device.is_metal() {
-        return Ok(());
-    }
     const SIZE: usize = 2000;
     let data: Vec<f32> = (0..SIZE).map(|x| (SIZE - x) as f32).collect();
     let tensor = Tensor::new(data.as_slice(), device)?;
@@ -245,6 +241,108 @@ fn asort_big(device: &Device) -> Result<()> {
     let indexes = tensor.arg_sort_last_dim(false)?;
     let expected_indexes: Vec<u32> = (0..SIZE).map(|x| x as u32).collect();
     assert_eq!(indexes.to_vec1::<u32>()?, expected_indexes);
+    Ok(())
+}
+
+/// Pseudo random values spread over the range of `dtype`. They are all different for f32, u32 and
+/// i64, there are ties for the other types.
+fn asort_input(dtype: DType, rows: usize, cols: usize, device: &Device) -> Result<Tensor> {
+    let values: Vec<f64> = (0..rows * cols)
+        .map(|i| {
+            let k = ((i * 7919) % 100_003) as f64;
+            match dtype {
+                DType::U8 => k % 256.,
+                DType::F16 | DType::BF16 => k % 4001. - 2000.,
+                DType::U32 => k * 40_000.,
+                DType::I64 => k * 100_000_007. - 5e12,
+                _ => k - 50_000.,
+            }
+        })
+        .collect();
+    Tensor::from_vec(values, (rows, cols), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(device)
+}
+
+/// Checks that every row of `indexes` is a permutation of the columns that sorts the same row of
+/// `tensor`. The order of equal values is not specified.
+fn check_arg_sort(tensor: &Tensor, indexes: &Tensor, asc: bool, what: &str) -> Result<()> {
+    let values = to_vec2_f64(tensor)?;
+    let indexes = indexes.to_vec2::<u32>()?;
+    assert_eq!(indexes.len(), values.len(), "{what}");
+    for (values, indexes) in values.iter().zip(indexes.iter()) {
+        assert_eq!(indexes.len(), values.len(), "{what}");
+        let mut seen = vec![false; values.len()];
+        for &i in indexes {
+            assert!(
+                (i as usize) < values.len(),
+                "{what}: index {i} is out of range"
+            );
+            assert!(!seen[i as usize], "{what}: index {i} is repeated");
+            seen[i as usize] = true;
+        }
+        let sorted: Vec<f64> = indexes.iter().map(|&i| values[i as usize]).collect();
+        let is_sorted = sorted
+            .windows(2)
+            .all(|w| if asc { w[0] <= w[1] } else { w[0] >= w[1] });
+        assert!(is_sorted, "{what}: the indexes do not sort the values");
+    }
+    Ok(())
+}
+
+fn to_vec2_f64(tensor: &Tensor) -> Result<Vec<Vec<f64>>> {
+    tensor
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .to_vec2::<f64>()
+}
+
+/// Sorts rows from 1024 columns, the most that a single threadgroup of the metal kernel for short
+/// rows sorts, to several blocks of the sort that the metal backend uses for the longer rows. A
+/// batch of no row of these widths is sorted too.
+fn asort_big_dtypes(device: &Device) -> Result<()> {
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for cols in [1024, 1025, 2000, 4097, 16000] {
+            let tensor = asort_input(dtype, 2, cols, device)?;
+            let cpu_tensor = tensor.to_device(&Device::Cpu)?;
+            // The second row alone is a view that does not start at the start of the storage.
+            let row = tensor.narrow(0, 1, 1)?;
+            for asc in [true, false] {
+                let what = format!("{dtype:?} {cols} columns, ascending: {asc}");
+                let indexes = tensor.arg_sort_last_dim(asc)?;
+                check_arg_sort(&tensor, &indexes, asc, &what)?;
+                let indexes = row.arg_sort_last_dim(asc)?;
+                check_arg_sort(&row, &indexes, asc, &what)?;
+                // There is no gather of u8 on metal.
+                if dtype != DType::U8 {
+                    let (sorted, _) = tensor.sort_last_dim(asc)?;
+                    let (expected, _) = cpu_tensor.sort_last_dim(asc)?;
+                    assert!(to_vec2_f64(&sorted)? == to_vec2_f64(&expected)?, "{what}");
+                }
+                // The indexes are the ones of the CPU when there is no tie.
+                if matches!(dtype, DType::F32 | DType::U32 | DType::I64) {
+                    let indexes = tensor.arg_sort_last_dim(asc)?;
+                    let expected = cpu_tensor.arg_sort_last_dim(asc)?;
+                    assert!(
+                        indexes.to_vec2::<u32>()? == expected.to_vec2::<u32>()?,
+                        "{what}"
+                    );
+                }
+                // No row to sort.
+                let empty = Tensor::zeros((0, cols), dtype, device)?;
+                let indexes = empty.arg_sort_last_dim(asc)?;
+                assert_eq!(indexes.dims(), &[0, cols], "{what}");
+                assert_eq!(indexes.dtype(), DType::U32, "{what}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1970,6 +2068,18 @@ test_device!(
     tensor_send_sync_metal
 );
 
+// Not on cuda: its kernel keeps a whole row in shared memory, which limits the width of the rows.
+#[test]
+fn asort_big_dtypes_cpu() -> Result<()> {
+    asort_big_dtypes(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn asort_big_dtypes_metal() -> Result<()> {
+    asort_big_dtypes(&Device::new_metal(0)?)
+}
+
 // There was originally a bug on the CPU implementation for randn
 // https://github.com/huggingface/candle/issues/381
 #[test]
@@ -2349,6 +2459,136 @@ fn cuda_float_to_integer_casts_saturate_as_the_cpu() -> Result<()> {
             assert_eq!(got, want, "{from:?} to {to:?}");
         }
     }
+    Ok(())
+}
+
+/// Every cast between the dtypes Metal has, over a contiguous tensor and over a strided view with an offset, as on the
+/// CPU: from a float to an integer saturating (NaN to 0), between integers wrapping.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_casts_are_the_cpus() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let dtypes = [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::I64,
+        DType::I32,
+        DType::I16,
+        DType::U32,
+        DType::U8,
+    ];
+    let floats = Tensor::new(
+        &[
+            40000f32,
+            -40000.,
+            32767.5,
+            -32768.9,
+            1e10,
+            -1e10,
+            1e30,
+            -1e30,
+            2147483648.,
+            -2147483648.,
+            4294967296.,
+            300.,
+            255.9,
+            256.,
+            -1.5,
+            -1.,
+            0.7,
+            -0.7,
+            0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            7.,
+            100.,
+        ],
+        &Device::Cpu,
+    )?;
+    // Whole numbers every float dtype here holds exactly, so that a cast to one is the same on both.
+    let ints = Tensor::new(
+        &[
+            0i64,
+            1,
+            -1,
+            7,
+            -7,
+            127,
+            128,
+            -128,
+            255,
+            256,
+            -256,
+            1024,
+            -1024,
+            32768,
+            -32768,
+            65536,
+            -65536,
+            1 << 31,
+            -(1 << 31),
+            1 << 32,
+            -(1 << 32),
+            3 << 33,
+            42,
+            96,
+        ],
+        &Device::Cpu,
+    )?;
+    for from in dtypes {
+        let src = if from.is_float() { &floats } else { &ints };
+        let src = src.to_dtype(from)?.reshape((4, 6))?;
+        let views = [
+            (src.clone(), src.to_device(&device)?),
+            (
+                src.t()?.narrow(0, 1, 4)?,
+                src.to_device(&device)?.t()?.narrow(0, 1, 4)?,
+            ),
+        ];
+        for (host, gpu) in views {
+            for to in dtypes {
+                let want = host.to_dtype(to)?.flatten_all()?;
+                let got = gpu.to_dtype(to)?.to_device(&Device::Cpu)?.flatten_all()?;
+                if to.is_float() {
+                    // by bits, through f32, so that NaN agrees with NaN
+                    let bits = |t: &Tensor| -> Result<Vec<u32>> {
+                        let v = t.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                        Ok(v.iter()
+                            .map(|v| if v.is_nan() { u32::MAX } else { v.to_bits() })
+                            .collect())
+                    };
+                    assert_eq!(bits(&got)?, bits(&want)?, "{from:?} to {to:?}");
+                } else {
+                    let int = |t: &Tensor| t.to_dtype(DType::I64)?.to_vec1::<i64>();
+                    assert_eq!(int(&got)?, int(&want)?, "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// i32 and i16 on Metal: filled, set through a view, and copied out of a strided one.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_fills_and_copies_i32_and_i16() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let ones = Tensor::ones((2, 3), DType::I32, &device)?;
+    assert_eq!(ones.to_vec2::<i32>()?, [[1; 3]; 2]);
+    let full = Tensor::full(-7i16, (5,), &device)?;
+    assert_eq!(full.contiguous()?.to_vec1::<i16>()?, [-7; 5]);
+
+    let t = Tensor::from_slice(&[1i32, -2, 3, -4, 5, -6], (2, 3), &device)?;
+    assert_eq!(
+        t.t()?.contiguous()?.to_vec2::<i32>()?,
+        [[1, -4], [-2, 5], [3, -6]]
+    );
+    t.narrow(1, 1, 2)?.const_set(9i32.into())?;
+    assert_eq!(t.to_vec2::<i32>()?, [[1, 9, 9], [-4, 9, 9]]);
+    let t = Tensor::from_slice(&[1i16, -2, 3, -4], (2, 2), &device)?;
+    assert_eq!(t.t()?.contiguous()?.to_vec2::<i16>()?, [[1, 3], [-2, -4]]);
     Ok(())
 }
 
@@ -2741,7 +2981,13 @@ fn rank0_scalar_ops_parity(device: &Device) -> Result<()> {
     assert_eq!((&a + &b)?.to_scalar::<f32>()?, 8.0);
     assert_eq!((&a * &b)?.to_scalar::<f32>()?, 15.0);
     assert_eq!(a.affine(2.0, 1.0)?.to_scalar::<f32>()?, 7.0);
-    assert_eq!(a.powf(2.0)?.to_scalar::<f32>()?, 9.0);
+    // Metal's pow is within a few ulps, not exact.
+    let powf = a.powf(2.0)?.to_scalar::<f32>()?;
+    if device.is_metal() {
+        assert!((powf - 9.0).abs() < 1e-5, "{powf}");
+    } else {
+        assert_eq!(powf, 9.0);
+    }
     assert_eq!(a.elu(1.0)?.to_scalar::<f32>()?, 3.0);
     assert_eq!(a.to_dtype(DType::U32)?.to_scalar::<u32>()?, 3);
     assert_eq!(a.sum_all()?.to_scalar::<f32>()?, 3.0);

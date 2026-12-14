@@ -322,3 +322,162 @@ fn mapped_tensors_upload_to_cuda() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+mod metal {
+    use super::*;
+
+    const BLOCKS: [GgmlDType; 14] = [
+        GgmlDType::F32,
+        GgmlDType::F16,
+        GgmlDType::BF16,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+        GgmlDType::Q8_0,
+        GgmlDType::Q2K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS,
+    ];
+
+    fn bits(t: &Tensor) -> Result<Vec<u32>> {
+        let v = t.flatten_all()?.to_vec1::<f32>()?;
+        Ok(v.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// On Metal a mapped tensor is the copied one in every kernel that reads the blocks, at whatever offset its window
+    /// has in its first page: the bytes, dequantize, the embedding, and the products by each kernel a count of rows and a
+    /// shape of the weights picks (a row, a wide row by segments, a few rows, a matrix tile).
+    #[test]
+    fn mapped_tensors_match_the_copied_ones() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let scratch = Scratch::new("metal-dtypes");
+        let shapes: [&[usize]; 3] = [&[32, 512], &[24, 4096], &[70, 256]];
+        let names: Vec<Vec<String>> = BLOCKS
+            .iter()
+            .map(|d| (0..shapes.len()).map(|i| format!("{d:?}.{i}")).collect())
+            .collect();
+        let mut tensors: Vec<(&str, GgmlDType, &[usize])> = Vec::new();
+        for (dtype, names) in BLOCKS.iter().zip(&names) {
+            for (name, shape) in names.iter().zip(shapes) {
+                tensors.push((name, *dtype, shape));
+            }
+        }
+        write(&scratch, &tensors)?;
+        let (content, map) = mapped(scratch.path())?;
+        let mut offsets = std::collections::BTreeSet::new();
+        for (name, _, shape) in &tensors {
+            offsets
+                .insert((content.tensor_data_offset + content.tensor_infos[*name].offset) % 16384);
+            let a = copied(scratch.path(), name, &dev)?;
+            let b = content.tensor_mapped(&map, name, &dev)?;
+            assert!(b.is_mapped() && !a.is_mapped(), "{name}");
+            assert_eq!(
+                a.storage_size_in_bytes(),
+                b.storage_size_in_bytes(),
+                "{name}"
+            );
+            assert_eq!(a.data()?.as_ref(), b.data()?.as_ref(), "{name}");
+            assert_eq!(
+                bits(&a.dequantize(&dev)?)?,
+                bits(&b.dequantize(&dev)?)?,
+                "{name}"
+            );
+            let ids = Tensor::new(&[3u32, 0, 21], &dev)?;
+            assert_eq!(
+                bits(&a.embedding(&ids)?)?,
+                bits(&b.embedding(&ids)?)?,
+                "{name}"
+            );
+            if a.dtype() == GgmlDType::BF16 {
+                // No product by a bf16 row: `QMatMul` dequantizes it.
+                continue;
+            }
+            for rows in [1, 3, 40] {
+                let xs = Tensor::randn(0f32, 1f32, (rows, shape[1]), &dev)?;
+                assert_eq!(
+                    bits(&xs.apply_op1_no_bwd(&a)?)?,
+                    bits(&xs.apply_op1_no_bwd(&b)?)?,
+                    "{name} times {rows} rows"
+                );
+            }
+        }
+        assert!(offsets.len() > 10, "windows at many offsets: {offsets:?}");
+        Ok(())
+    }
+
+    /// The expert kernels over mapped experts, for a step's few tokens and a prompt's.
+    #[test]
+    fn mapped_experts_match_the_copied_ones() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let scratch = Scratch::new("metal-experts");
+        let dtypes = [GgmlDType::Q8_0, GgmlDType::Q4K, GgmlDType::IQ4XS];
+        let names: Vec<String> = dtypes.iter().map(|d| format!("{d:?}")).collect();
+        let shape: &[usize] = &[6, 64, 512];
+        let mut tensors: Vec<(&str, GgmlDType, &[usize])> =
+            vec![("first", GgmlDType::Q8_0, &[3, 32])];
+        tensors.extend(
+            dtypes
+                .iter()
+                .zip(&names)
+                .map(|(&d, n)| (n.as_str(), d, shape)),
+        );
+        write(&scratch, &tensors)?;
+        let (content, map) = mapped(scratch.path())?;
+        for name in &names {
+            let a = copied(scratch.path(), name, &dev)?;
+            let b = content.tensor_mapped(&map, name, &dev)?;
+            assert!(b.is_mapped());
+            for tokens in [1usize, 200] {
+                let x = Tensor::randn(0f32, 1f32, (tokens, 1, 512), &dev)?;
+                let ids: Vec<u32> = (0..tokens * 2).map(|i| (i * 5 % 6) as u32).collect();
+                let ids = Tensor::from_vec(ids, (tokens, 2), &dev)?;
+                let groups = QTensor::moe_groups(&ids, 6)?;
+                let rows = x.squeeze(1)?;
+                let grouped = |q: &QTensor| bits(&q.moe_grouped_forward(&rows, &groups)?.unwrap());
+                assert_eq!(
+                    grouped(&a)?,
+                    grouped(&b)?,
+                    "{name}, {tokens} tokens grouped"
+                );
+                assert_eq!(
+                    bits(&a.indexed_moe_forward(&x, &ids)?)?,
+                    bits(&b.indexed_moe_forward(&x, &ids)?)?,
+                    "{name}, {tokens} tokens"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The last tensor over a map dropped, the file unlinked and the caller's map gone, with the GPU's work over it not yet
+    /// run: the buffer keeps the pages until it has.
+    #[test]
+    fn a_mapped_tensor_dropped_before_the_gpu_ran_is_still_read() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        for _ in 0..20 {
+            let scratch = Scratch::new("metal-drop");
+            write(&scratch, &[("w", GgmlDType::Q8_0, &[2048, 1024])])?;
+            let want = copied(scratch.path(), "w", &dev)?;
+            let xs = Tensor::randn(0f32, 1f32, (64, 1024), &dev)?;
+            let want = bits(&xs.apply_op1_no_bwd(&want)?)?;
+            let (content, map) = mapped(scratch.path())?;
+            let weak = std::sync::Arc::downgrade(&map);
+            let got = {
+                let w = content.tensor_mapped(&map, "w", &dev)?;
+                drop(map);
+                xs.apply_op1_no_bwd(&w)?
+            };
+            drop(scratch);
+            assert!(weak.upgrade().is_some(), "the buffer holds the map");
+            assert_eq!(bits(&got)?, want);
+            dev.synchronize()?;
+            assert!(weak.upgrade().is_none(), "the map went with the buffer");
+        }
+        Ok(())
+    }
+}
