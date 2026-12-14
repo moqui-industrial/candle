@@ -98,6 +98,30 @@ trait Grid: Sized + Clone + Send + Sync {
     const KIND: GgmlDType;
     /// Unpacks the block into `out` and returns its scale: value `i` is `scale * out.scales[i / 16] * out.values[i]`.
     fn expand(&self, out: &mut Expanded) -> f32;
+
+    /// The dot product of whole blocks by the CPU's vector instructions, where this CPU has them for the type.
+    fn vec_dot_simd(_xs: &[Self], _ys: &[BlockQ8K]) -> Option<f32> {
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[path = "iq_grid_avx2.rs"]
+mod avx2;
+
+/// [`Grid::vec_dot_simd`] by an AVX2 kernel of [`avx2`], on a CPU that has AVX2 and FMA.
+macro_rules! avx2_dot {
+    ($kernel:ident) => {
+        fn vec_dot_simd(xs: &[Self], ys: &[BlockQ8K]) -> Option<f32> {
+            #[cfg(target_arch = "x86_64")]
+            if avx2::available() {
+                // SAFETY: the CPU has the instructions the kernel is compiled for.
+                return Some(unsafe { avx2::$kernel(xs, ys) });
+            }
+            let _ = (xs, ys);
+            None
+        }
+    };
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +136,8 @@ pub struct BlockIQ3s {
 const _: () = assert!(std::mem::size_of::<BlockIQ3s>() == 110);
 
 impl Grid for BlockIQ3s {
+    avx2_dot!(iq3s);
+
     const KIND: GgmlDType = GgmlDType::IQ3S;
 
     fn expand(&self, out: &mut Expanded) -> f32 {
@@ -140,6 +166,8 @@ pub struct BlockIQ3xxs {
 const _: () = assert!(std::mem::size_of::<BlockIQ3xxs>() == 98);
 
 impl Grid for BlockIQ3xxs {
+    avx2_dot!(iq3xxs);
+
     const KIND: GgmlDType = GgmlDType::IQ3XXS;
 
     fn expand(&self, out: &mut Expanded) -> f32 {
@@ -174,6 +202,8 @@ pub struct BlockIQ2s {
 const _: () = assert!(std::mem::size_of::<BlockIQ2s>() == 82);
 
 impl Grid for BlockIQ2s {
+    avx2_dot!(iq2s);
+
     const KIND: GgmlDType = GgmlDType::IQ2S;
 
     fn expand(&self, out: &mut Expanded) -> f32 {
@@ -200,6 +230,8 @@ pub struct BlockIQ2xs {
 const _: () = assert!(std::mem::size_of::<BlockIQ2xs>() == 74);
 
 impl Grid for BlockIQ2xs {
+    avx2_dot!(iq2xs);
+
     const KIND: GgmlDType = GgmlDType::IQ2XS;
 
     fn expand(&self, out: &mut Expanded) -> f32 {
@@ -225,6 +257,8 @@ pub struct BlockIQ2xxs {
 const _: () = assert!(std::mem::size_of::<BlockIQ2xxs>() == 66);
 
 impl Grid for BlockIQ2xxs {
+    avx2_dot!(iq2xxs);
+
     const KIND: GgmlDType = GgmlDType::IQ2XXS;
 
     fn expand(&self, out: &mut Expanded) -> f32 {
@@ -314,7 +348,9 @@ impl<T: Grid> GgmlType for T {
     }
 
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        Self::vec_dot_unopt(n, xs, ys)
+        let blocks = n / QK_K;
+        T::vec_dot_simd(&xs[..blocks], &ys[..blocks])
+            .unwrap_or_else(|| Self::vec_dot_unopt(n, xs, ys))
     }
 
     fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {

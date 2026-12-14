@@ -1,6 +1,9 @@
 //! Throughput of the quantized dot products over a matrix far larger than the caches, against a plain read of the same
 //! bytes: whether a CPU matvec is bound by memory or by the dot products.
 //! `cargo test -p candle-core --release --test vec_dot_bench -- --ignored --nocapture`
+use candle_core::quantized::iq_grid_quants::{
+    BlockIQ1m, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs,
+};
 use candle_core::quantized::k_quants::{
     BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, GgmlType,
 };
@@ -16,7 +19,24 @@ fn bench<T: GgmlType + Sync>(name: &str) {
         .map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0)
         .collect();
     let mut row = vec![T::zeros(); K / T::BLCK_SIZE];
-    T::from_float(&src[..K], &mut row);
+    if T::DTYPE.is_read_only() {
+        // A type with no quantizer: blocks of pseudo-random bytes (every code is a valid one).
+        let mut x = 0x9E3779B97F4A7C15u64;
+        for block in row.iter_mut() {
+            // SAFETY: the blocks are plain old data, of any bit pattern.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(block as *mut T as *mut u8, std::mem::size_of::<T>())
+            };
+            for b in bytes.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = (x >> 32) as u8;
+            }
+        }
+    } else {
+        T::from_float(&src[..K], &mut row);
+    }
     let w: Vec<T> = (0..rows).flat_map(|_| row.iter().cloned()).collect();
     let x: Vec<f32> = src[K..2 * K].to_vec();
     let mut xq = vec![T::VecDotType::zeros(); K / T::VecDotType::BLCK_SIZE];
@@ -77,5 +97,11 @@ fn vec_dot_throughput() {
     bench::<BlockQ5K>("q5k");
     bench::<BlockQ6K>("q6k");
     bench::<BlockQ8_0>("q8_0");
+    bench::<BlockIQ3s>("iq3_s");
+    bench::<BlockIQ3xxs>("iq3_xxs");
+    bench::<BlockIQ2s>("iq2_s");
+    bench::<BlockIQ2xs>("iq2_xs");
+    bench::<BlockIQ2xxs>("iq2_xxs");
+    bench::<BlockIQ1m>("iq1_m");
     let _ = std::any::type_name::<BlockQ8K>();
 }

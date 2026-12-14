@@ -2253,6 +2253,43 @@ fn grid_types_decode_as_ggml() -> Result<()> {
     Ok(())
 }
 
+/// The grid types' dot products by the CPU's vector instructions (AVX2 on x86-64, where the CPU has it) are the portable
+/// loop's: the same integer sums, added over the blocks in another order.
+#[test]
+fn grid_types_vector_dots_are_the_portable_ones() -> Result<()> {
+    use quantized::iq_grid_quants::*;
+    fn check<T: GgmlType<VecDotType = k_quants::BlockQ8K>>(dtype: GgmlDType) {
+        for blocks in [1usize, 2, 7, 64] {
+            let raw = grid_blocks(dtype, blocks);
+            let xs: Vec<T> = raw
+                .chunks_exact(std::mem::size_of::<T>())
+                // Plain old data of any bit pattern.
+                .map(|b| unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) })
+                .collect();
+            for seed in 0..4usize {
+                let act: Vec<f32> = (0..blocks * 256)
+                    .map(|i| (((i + seed * 31) * 7919 % 1009) as f32 - 504.) / 97.)
+                    .collect();
+                let mut q8 = vec![k_quants::BlockQ8K::zeros(); blocks];
+                k_quants::BlockQ8K::from_float(&act, &mut q8);
+                let n = blocks * 256;
+                let (fast, plain) = (T::vec_dot(n, &xs, &q8), T::vec_dot_unopt(n, &xs, &q8));
+                assert!(
+                    (fast - plain).abs() <= 1e-5 * plain.abs().max(1.0),
+                    "{dtype:?}, {blocks} blocks: {fast} against the portable {plain}"
+                );
+            }
+        }
+    }
+    check::<BlockIQ3s>(GgmlDType::IQ3S);
+    check::<BlockIQ3xxs>(GgmlDType::IQ3XXS);
+    check::<BlockIQ2s>(GgmlDType::IQ2S);
+    check::<BlockIQ2xs>(GgmlDType::IQ2XS);
+    check::<BlockIQ2xxs>(GgmlDType::IQ2XXS);
+    check::<BlockIQ1m>(GgmlDType::IQ1M);
+    Ok(())
+}
+
 /// Quantizing to a type that is only read is an error, not a panic.
 #[test]
 fn grid_types_are_read_only() -> Result<()> {
