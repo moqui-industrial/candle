@@ -57,6 +57,10 @@ pub struct MetalDevice {
     /// Intermediate compute buffers don't need CPU access so Private avoids coherency overhead.
     pub(crate) private_buffers: Arc<RwLock<BufferMap>>,
 
+    /// The buffers over mapped file pages ([`Self::new_mapped_buffer`]): swept as the pools are, never reused, since
+    /// their pages are read-only.
+    pub(crate) mapped_buffers: Arc<RwLock<Vec<Arc<Buffer>>>>,
+
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
     /// Heavily used by [`candle_metal_kernels`]
     pub(crate) kernels: Arc<Kernels>,
@@ -126,6 +130,15 @@ impl MetalDevice {
                 }
             });
         }
+        let mut mapped_buffers = self.mapped_buffers.write().map_err(MetalError::from)?;
+        mapped_buffers.retain(|s| {
+            if Arc::strong_count(s) == 1 {
+                self.residency_set.remove(s);
+                false
+            } else {
+                true
+            }
+        });
         Ok(())
     }
 
@@ -259,6 +272,43 @@ impl MetalDevice {
         self.residency_set.insert(&new_buffer);
         subbuffers.push(new_buffer.clone());
         Ok(new_buffer)
+    }
+
+    /// A buffer over the pages of `map` that hold `range`, with no copy, and where in it the range starts. The buffer
+    /// keeps the map alive, also past the last tensor over it while the GPU still reads it. It is read-only.
+    ///
+    /// A buffer a tensor rather than one for the whole file: a file may be longer than the longest buffer Metal makes
+    /// (20 GB on a 32 GB M1 Pro), and each goes with its own tensor.
+    pub fn new_mapped_buffer(
+        &self,
+        map: &Arc<memmap2::Mmap>,
+        range: std::ops::Range<usize>,
+    ) -> Result<(Arc<Buffer>, usize)> {
+        let Some(bytes) = map.get(range.clone()) else {
+            crate::bail!(
+                "a mapped window {range:?} is not inside the {} byte mapping",
+                map.len()
+            )
+        };
+        // SAFETY: `mmap` maps whole pages, the ones around the range's ends with it, and `map`, which the buffer keeps,
+        // holds them. Its contract is that the file does not change while it lives. The buffer is handed out for
+        // `QMetalStorage`'s weights alone, which no kernel writes.
+        let (buffer, offset) = unsafe {
+            self.device.new_buffer_no_copy(
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                RESOURCE_OPTIONS,
+                map.clone(),
+            )
+        }
+        .map_err(MetalError::from)?;
+        let buffer = Arc::new(buffer);
+        self.residency_set.insert(&buffer);
+        self.mapped_buffers
+            .write()
+            .map_err(MetalError::from)?
+            .push(buffer.clone());
+        Ok((buffer, offset))
     }
 
     pub fn allocate_zeros(&self, size_in_bytes: usize) -> Result<Arc<Buffer>> {

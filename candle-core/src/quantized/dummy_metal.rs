@@ -12,6 +12,19 @@ impl QMetalStorage {
         Err(Error::NotCompiledWithMetalSupport)
     }
 
+    pub fn from_mapped(
+        _: &MetalDevice,
+        _: &std::sync::Arc<memmap2::Mmap>,
+        _: std::ops::Range<usize>,
+        _: GgmlDType,
+    ) -> Result<Self> {
+        Err(Error::NotCompiledWithMetalSupport)
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        false
+    }
+
     pub fn dtype(&self) -> GgmlDType {
         self.dtype
     }

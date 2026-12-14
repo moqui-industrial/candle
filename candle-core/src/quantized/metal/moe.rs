@@ -79,7 +79,7 @@ impl QMetalStorage {
         let weight_bytes = experts
             .checked_mul(weight_expert_bytes)
             .ok_or_else(overflow)?;
-        if weight_bytes > self.buffer.length() {
+        if weight_bytes > self.len {
             crate::bail!("Metal indexed MoE weight shape exceeds its storage")
         }
         let input_offset = input_l.start_offset() * DType::F32.size_in_bytes();
@@ -124,7 +124,10 @@ impl QMetalStorage {
                 None => None,
             };
             let buffers = QuantizedMoeBuffers {
-                weights: BufferOffset::zero_offset(&self.buffer),
+                weights: BufferOffset {
+                    buffer: &self.buffer,
+                    offset_in_bytes: self.offset,
+                },
                 input: BufferOffset {
                     buffer: input.buffer(),
                     offset_in_bytes: input_offset,

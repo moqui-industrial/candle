@@ -14,6 +14,12 @@ pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
     buffer: Arc<Buffer>,
+    /// Where the blocks start in `buffer`, and their bytes: a buffer over mapped pages starts at a page, and a pooled
+    /// one may be longer than what it was asked for.
+    offset: usize,
+    len: usize,
+    /// Whether `buffer` is a file's mapped pages, which are read-only.
+    mapped: bool,
 }
 
 impl QMetalStorage {
@@ -28,7 +34,72 @@ impl QMetalStorage {
             buffer,
             device: device.clone(),
             dtype,
+            offset: 0,
+            len: size,
+            mapped: false,
         })
+    }
+
+    /// Storage that borrows `range` of `map` instead of copying it, the bytes of whole blocks of `dtype`: the GPU reads the
+    /// file's own pages. See [`MetalDevice::new_mapped_buffer`]. Quantizing into it gives it a buffer of its own.
+    pub fn from_mapped(
+        device: &MetalDevice,
+        map: &Arc<memmap2::Mmap>,
+        range: std::ops::Range<usize>,
+        dtype: GgmlDType,
+    ) -> Result<Self> {
+        let len = range.len();
+        if !len.is_multiple_of(dtype.type_size()) {
+            crate::bail!("a mapped {dtype:?} window of {len} bytes is not whole blocks")
+        }
+        let (buffer, offset) = device.new_mapped_buffer(map, range)?;
+        // What Metal asks of an offset it binds a buffer at, and more than any block type does.
+        if !offset.is_multiple_of(4) {
+            crate::bail!("a mapped {dtype:?} window starts {offset} bytes into its page")
+        }
+        Ok(Self {
+            buffer,
+            device: device.clone(),
+            dtype,
+            offset,
+            len,
+            mapped: true,
+        })
+    }
+
+    /// Whether the blocks are a mapped file's pages ([`Self::from_mapped`]) rather than memory of their own.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// Takes `blocks`, freshly uploaded, for its own.
+    fn replace(&mut self, buffer: Arc<Buffer>, len: usize) {
+        self.buffer = buffer;
+        self.offset = 0;
+        self.len = len;
+        self.mapped = false;
+    }
+
+    /// The blocks' buffer and where they start in it, as the kernels take them.
+    fn weights(&self) -> (&Buffer, usize) {
+        (&self.buffer, self.offset)
+    }
+
+    /// The blocks copied to a buffer the CPU reads, once the GPU has run what came before.
+    fn read_back(&self, label: &str) -> Result<Arc<Buffer>> {
+        let buffer = self
+            .device
+            .new_buffer_builder()
+            .with_size(self.len)
+            .with_label(label)
+            .build()?;
+        {
+            let mut blit = self.device.blit_command_encoder()?;
+            blit.set_label("blit_to_cpu");
+            blit.copy_from_buffer(&self.buffer, self.offset, &buffer, 0, self.len);
+        }
+        self.device.flush_and_wait_current()?;
+        Ok(buffer)
     }
 
     pub fn dtype(&self) -> GgmlDType {
@@ -39,25 +110,20 @@ impl QMetalStorage {
         &self.device
     }
 
+    /// The buffer the blocks are in, from [`Self::offset`] on.
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// Where the blocks start in [`Self::buffer`], in bytes: 0 but for a mapped window.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 
     pub fn dequantize(&self, elem_count: usize) -> Result<MetalStorage> {
         use crate::quantized::k_quants::GgmlType;
 
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_size(self.buffer.length())
-            .with_label("qstorage_dequantize_blit")
-            .build()?;
-        {
-            let mut blit = self.device.blit_command_encoder()?;
-            blit.set_label("blit_to_cpu");
-            blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, self.buffer.length());
-        }
-        self.device.flush_and_wait_current()?;
+        let buffer = self.read_back("qstorage_dequantize_blit")?;
         let mut out = vec![0.0; elem_count];
         let block_len = elem_count / self.dtype.block_size();
         match self.dtype {
@@ -152,13 +218,14 @@ impl QMetalStorage {
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(elem_count, self.dtype)?;
         qcpu_storage.quantize(&src)?;
+        let data = qcpu_storage.data()?;
         let buffer = self
             .device
             .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
+            .with_data(&data)
             .with_label("qstorage_quantized")
             .build()?;
-        self.buffer = buffer;
+        self.replace(buffer, data.len());
         Ok(())
     }
 
@@ -174,13 +241,14 @@ impl QMetalStorage {
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(elem_count, self.dtype)?;
         qcpu_storage.quantize_imatrix(&src, imatrix_weights, n_per_row)?;
+        let data = qcpu_storage.data()?;
         let buffer = self
             .device
             .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
+            .with_data(&data)
             .with_label("qstorage_quantize_imatrix")
             .build()?;
-        self.buffer = buffer;
+        self.replace(buffer, data.len());
         Ok(())
     }
 
@@ -200,13 +268,14 @@ impl QMetalStorage {
             unreachable!()
         }
 
+        let data = qcpu_storage.data()?;
         let buffer = self
             .device
             .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
+            .with_data(&data)
             .with_label("qstorage_quantize_imatrix_onto")
             .build()?;
-        self.buffer = buffer;
+        self.replace(buffer, data.len());
         Ok(())
     }
 
@@ -221,18 +290,19 @@ impl QMetalStorage {
             unreachable!()
         }
 
+        let data = qcpu_storage.data()?;
         let buffer = self
             .device
             .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
+            .with_data(&data)
             .with_label("qstorage_quantize_onto")
             .build()?;
-        self.buffer = buffer;
+        self.replace(buffer, data.len());
         Ok(())
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
-        self.buffer.length()
+        self.len
     }
 
     pub fn embedding(
@@ -279,7 +349,7 @@ impl QMetalStorage {
             hidden,
             hidden * self.dtype.type_size() / self.dtype.block_size(),
             ids_len,
-            &self.buffer,
+            self.weights(),
             ids.buffer(),
             ids_l.start_offset() * DType::U32.size_in_bytes(),
             &dst,
@@ -348,7 +418,7 @@ impl QMetalStorage {
                 k / self.dtype.block_size() * self.dtype.type_size(),
                 1,
                 8,
-                &self.buffer,
+                self.weights(),
                 (
                     storage.buffer(),
                     layout.start_offset() * storage.dtype().size_in_bytes(),
@@ -372,7 +442,7 @@ impl QMetalStorage {
                 (1, 1, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
-                &self.buffer,
+                self.weights(),
                 batch_id * n * DType::F32.size_in_bytes(),
                 &dst,
             )
@@ -442,7 +512,7 @@ impl QMetalStorage {
                 metal_kernel_dtype(self.dtype),
                 (rows, n, k),
                 k / self.dtype.block_size() * self.dtype.type_size(),
-                &self.buffer,
+                self.weights(),
                 (
                     storage.buffer(),
                     layout.start_offset() * storage.dtype().size_in_bytes(),
@@ -465,10 +535,7 @@ impl QMetalStorage {
         let src0_stride = src0_l
             .stride()
             .iter()
-            .map(|x| {
-                (*x as f32 * (self.dtype.type_size() as f32 / self.dtype.block_size() as f32))
-                    as usize
-            })
+            .map(|x| x * self.dtype.type_size() / self.dtype.block_size())
             .collect::<Vec<_>>();
 
         if src_shape.rank() > 4 {
@@ -485,7 +552,7 @@ impl QMetalStorage {
             metal_kernel_dtype(self.dtype),
             src0_l.dims(),
             &src0_stride,
-            &self.buffer,
+            self.weights(),
             src1_l.dims(),
             &src1_l
                 .stride()
@@ -552,7 +619,7 @@ impl QMetalStorage {
             k / self.dtype.block_size() * self.dtype.type_size(),
             div,
             (&groups.tiles, groups.max_tiles),
-            &self.buffer,
+            self.weights(),
             (x.buffer(), x_l.start_offset() * DType::F32.size_in_bytes()),
             &groups.order,
             &dst,
@@ -563,19 +630,8 @@ impl QMetalStorage {
     }
 
     pub fn data(&self) -> Result<Vec<u8>> {
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_size(self.buffer.length())
-            .with_label("qstorage_data_blit")
-            .build()?;
-        {
-            let mut blit = self.device.blit_command_encoder()?;
-            blit.set_label("blit_to_cpu");
-            blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, self.buffer.length());
-        }
-        self.device.flush_and_wait_current()?;
-        Ok(read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()))
+        let buffer = self.read_back("qstorage_data_blit")?;
+        Ok(read_to_vec::<u8>(&buffer, self.len))
     }
 }
 
@@ -593,6 +649,9 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
         dtype: T::DTYPE,
         device,
         buffer,
+        offset: 0,
+        len: std::mem::size_of_val(data),
+        mapped: false,
     }))
 }
 

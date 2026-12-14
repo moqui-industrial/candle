@@ -2091,6 +2091,7 @@ impl BackendDevice for MetalDevice {
             commands: Arc::new(commands),
             buffers: Arc::new(RwLock::new(HashMap::new())),
             private_buffers: Arc::new(RwLock::new(HashMap::new())),
+            mapped_buffers: Arc::new(RwLock::new(Vec::new())),
             kernels,
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),

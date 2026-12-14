@@ -142,10 +142,11 @@ impl TensorInfo {
     }
 
     /// The tensor [`Self::read`] gives, borrowed from `map` (of the whole file, as [`Content::from_mmap`] makes it)
-    /// on the CPU instead of copied: the storage keeps the map alive and reads its pages at their first use, so the
-    /// weights are page cache, not a second copy in anonymous memory. Another device copies from the map, since its
-    /// upload needs the bytes; the pages it read stay mapped into the process (its file-backed resident memory) for as
-    /// long as the map lives, so a caller that keeps the map for its CPU tensors may rather [`Self::read`] a GPU's.
+    /// on the CPU and on Metal instead of copied: the storage keeps the map alive and reads its pages at their first use,
+    /// so the weights are page cache, not a second copy in anonymous memory. On Metal the GPU reads the same pages (a
+    /// buffer over them with no copy, a tensor each). Another device copies from the map, since its upload needs the
+    /// bytes; the pages it read stay mapped into the process (its file-backed resident memory) for as long as the map
+    /// lives, so a caller that keeps the map for its CPU tensors may rather [`Self::read`] a discrete GPU's.
     pub fn read_mapped(
         &self,
         map: &Arc<memmap2::Mmap>,
@@ -179,8 +180,24 @@ impl TensorInfo {
                     device,
                 ),
             },
-            // A Metal buffer made over the map with no copy would go here (huggingface/candle#3785): one page-aligned
-            // buffer of the whole map, each tensor an offset into it.
+            // Unified memory: the GPU reads the file's pages. An empty window, or one Metal makes no buffer over, is
+            // copied.
+            Device::Metal(metal) if !range.is_empty() => {
+                match super::metal::QMetalStorage::from_mapped(
+                    metal,
+                    map,
+                    range.clone(),
+                    self.ggml_dtype,
+                ) {
+                    Ok(storage) => QTensor::new(QStorage::Metal(storage), dims),
+                    Err(_) => super::ggml_file::qtensor_from_ggml(
+                        self.ggml_dtype,
+                        &map[range],
+                        dims.to_vec(),
+                        device,
+                    ),
+                }
+            }
             // `qtensor_from_ggml` borrows the window when it is aligned for the block type and copies it when not.
             _ => super::ggml_file::qtensor_from_ggml(
                 self.ggml_dtype,
@@ -676,7 +693,7 @@ impl Content {
         tensor_info.read(reader, self.tensor_data_offset, device)
     }
 
-    /// [`Self::tensor`], borrowed from `map` on the CPU ([`TensorInfo::read_mapped`]); `map` is what
+    /// [`Self::tensor`], borrowed from `map` on the CPU and Metal ([`TensorInfo::read_mapped`]); `map` is what
     /// [`Self::from_mmap`] gives with the content.
     pub fn tensor_mapped(
         &self,

@@ -591,6 +591,8 @@ pub trait QuantizedType: Send + Sync {
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
     fn storage_size_in_bytes(&self) -> usize;
+    /// Whether the blocks are a mapped file's pages (`QStorage::from_mapped`) rather than memory of their own.
+    fn is_mapped(&self) -> bool;
     fn as_ptr(&self) -> *const u8;
     fn block_size(&self) -> usize;
     /// Quantizes `xs` into the blocks; an error on read-only (mapped) storage.
@@ -643,6 +645,10 @@ impl<T> Blocks<T> {
 }
 
 impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Blocks<T> {
+    fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped { .. })
+    }
+
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
         k_quants::matmul(mkn, lhs, self.as_slice(), dst)
     }
@@ -1107,6 +1113,16 @@ impl QTensor {
         };
         let none = crate::op::BackpropOp::none();
         Ok(crate::tensor::from_storage(storage, out_shape, none, false))
+    }
+
+    /// Whether the tensor borrows its blocks from a mapped file, on the CPU or Metal, rather than holding a copy
+    /// ([`gguf_file::TensorInfo::read_mapped`]).
+    pub fn is_mapped(&self) -> bool {
+        match &self.storage {
+            QStorage::Cpu(storage) => storage.is_mapped(),
+            QStorage::Metal(storage) => storage.is_mapped(),
+            QStorage::Cuda(_) | QStorage::Vulkan(_) => false,
+        }
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
