@@ -568,7 +568,8 @@ impl VulkanStorage {
         &self.device.inner
     }
 
-    pub(crate) fn byte_len(&self) -> usize {
+    /// The storage's whole size in bytes, whatever part of it a tensor's layout covers: what a view keeps alive.
+    pub fn byte_len(&self) -> usize {
         self.count * unit_size(self.dtype)
     }
 

@@ -142,7 +142,7 @@ fn dequantize_iq(
     let Some(kernels) = iq_kernels(dtype) else {
         return Ok(None);
     };
-    if elem_count % dtype.block_size() != 0 {
+    if !elem_count.is_multiple_of(dtype.block_size()) {
         crate::bail!("dequantize {dtype:?}: {elem_count} values are not whole blocks")
     }
     let stream = dev.cuda_stream();

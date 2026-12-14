@@ -317,7 +317,7 @@ impl VulkanStorage {
         Err(Error::NotCompiledWithVulkanSupport)
     }
 
-    pub(crate) fn byte_len(&self) -> usize {
+    pub fn byte_len(&self) -> usize {
         0
     }
 
