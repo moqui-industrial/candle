@@ -2290,6 +2290,36 @@ fn grid_types_vector_dots_are_the_portable_ones() -> Result<()> {
     Ok(())
 }
 
+/// IQ4_NL's and IQ4_XS's dot products by the CPU's vector instructions are the portable loop's, as the grid types'.
+#[test]
+fn iq4_vector_dots_are_the_portable_ones() -> Result<()> {
+    use quantized::iq_quants::{BlockIQ4nl, BlockIQ4xs};
+    fn check<T: GgmlType>(blocks_of_256: usize) {
+        let n = blocks_of_256 * 256;
+        let w: Vec<f32> = (0..n)
+            .map(|i| ((i * 7919 % 2003) as f32 - 1001.) / 313.)
+            .collect();
+        let a: Vec<f32> = (0..n)
+            .map(|i| ((i * 104729 % 1009) as f32 - 504.) / 97.)
+            .collect();
+        let mut xs = vec![T::zeros(); n / T::BLCK_SIZE];
+        T::from_float(&w, &mut xs);
+        let mut ys = vec![T::VecDotType::zeros(); n / T::VecDotType::BLCK_SIZE];
+        T::VecDotType::from_float(&a, &mut ys);
+        let (fast, plain) = (T::vec_dot(n, &xs, &ys), T::vec_dot_unopt(n, &xs, &ys));
+        assert!(
+            (fast - plain).abs() <= 1e-5 * plain.abs().max(1.0),
+            "{:?}, {n} values: {fast} against the portable {plain}",
+            T::DTYPE
+        );
+    }
+    for blocks in [1, 2, 7, 64] {
+        check::<BlockIQ4nl>(blocks);
+        check::<BlockIQ4xs>(blocks);
+    }
+    Ok(())
+}
+
 /// Quantizing to a type that is only read is an error, not a panic.
 #[test]
 fn grid_types_are_read_only() -> Result<()> {

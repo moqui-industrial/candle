@@ -11,6 +11,10 @@ use super::utils::nearest_int;
 use super::GgmlDType;
 use half::f16;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "iq_quants_avx2.rs"]
+mod avx2;
+
 /// Values per `IQ4NL` block.
 pub const QK4_NL: usize = 32;
 
@@ -199,6 +203,12 @@ impl GgmlType for BlockIQ4nl {
     }
 
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if avx2::available() {
+            let blocks = n / QK4_NL;
+            // SAFETY: the CPU has the instructions the kernel is compiled for.
+            return unsafe { avx2::iq4nl(&xs[..blocks], &ys[..blocks]) };
+        }
         Self::vec_dot_unopt(n, xs, ys)
     }
 
@@ -271,6 +281,12 @@ impl GgmlType for BlockIQ4xs {
     }
 
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if avx2::available() {
+            let blocks = n / QK_K;
+            // SAFETY: the CPU has the instructions the kernel is compiled for.
+            return unsafe { avx2::iq4xs(&xs[..blocks], &ys[..blocks]) };
+        }
         Self::vec_dot_unopt(n, xs, ys)
     }
 

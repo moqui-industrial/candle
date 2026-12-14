@@ -4,6 +4,7 @@
 use candle_core::quantized::iq_grid_quants::{
     BlockIQ1m, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs,
 };
+use candle_core::quantized::iq_quants::{BlockIQ4nl, BlockIQ4xs};
 use candle_core::quantized::k_quants::{
     BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, GgmlType,
 };
@@ -97,6 +98,8 @@ fn vec_dot_throughput() {
     bench::<BlockQ5K>("q5k");
     bench::<BlockQ6K>("q6k");
     bench::<BlockQ8_0>("q8_0");
+    bench::<BlockIQ4xs>("iq4_xs");
+    bench::<BlockIQ4nl>("iq4_nl");
     bench::<BlockIQ3s>("iq3_s");
     bench::<BlockIQ3xxs>("iq3_xxs");
     bench::<BlockIQ2s>("iq2_s");
