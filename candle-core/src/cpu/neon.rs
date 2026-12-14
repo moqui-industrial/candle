@@ -464,32 +464,42 @@ pub(crate) unsafe fn vec_sum(row: *const f32, b: *mut f32, k: usize) {
     }
 }
 
+/// Eight f16 as two f32x4, exactly.
+#[inline(always)]
+unsafe fn widen_f16(mem_addr: *const f16) -> (float32x4_t, float32x4_t) {
+    let bits = vld1q_u16(mem_addr as *const u16);
+    let (low, high): (float32x4_t, float32x4_t);
+    std::arch::asm!(
+        "fcvtl {low:v}.4s, {bits:v}.4h",
+        "fcvtl2 {high:v}.4s, {bits:v}.8h",
+        bits = in(vreg) bits,
+        low = out(vreg) low,
+        high = lateout(vreg) high,
+        options(pure, nomem, nostack),
+    );
+    (low, high)
+}
+
+/// The products and their sums in f32 on every CPU, as the other half-precision paths accumulate: with FP16 arithmetic
+/// the products were f16, which lost precision and overflowed past 65504.
 pub(crate) unsafe fn vec_dot_f16(a_row: *const f16, b_row: *const f16, c: *mut f32, k: usize) {
-    let mut sumf = 0.0f32;
-    let mut sum = CurrentCpuF16::zero_array();
-    let mut steps_since_flush = 0usize;
+    const ARR: usize = 8;
+    const STEP: usize = 4 * ARR;
+    let mut sum = [vdupq_n_f32(0.0); ARR];
     let mut i = 0;
-    while i + CurrentCpuF16::STEP <= k {
-        for j in 0..CurrentCpuF16::ARR {
-            sum[j] = CurrentCpuF16::vec_fma(
-                sum[j],
-                CurrentCpuF16::load(a_row.add(i + j * CurrentCpuF16::EPR)),
-                CurrentCpuF16::load(b_row.add(i + j * CurrentCpuF16::EPR)),
-            );
+    while i + STEP <= k {
+        for j in 0..ARR / 2 {
+            let (a_low, a_high) = widen_f16(a_row.add(i + 8 * j));
+            let (b_low, b_high) = widen_f16(b_row.add(i + 8 * j));
+            sum[2 * j] = vfmaq_f32(sum[2 * j], a_low, b_low);
+            sum[2 * j + 1] = vfmaq_f32(sum[2 * j + 1], a_high, b_high);
         }
-        steps_since_flush += 1;
-        if steps_since_flush == CurrentCpuF16::FLUSH_INTERVAL {
-            let mut partial = 0.0f32;
-            CurrentCpuF16::vec_reduce(sum, &mut partial);
-            sumf += partial;
-            sum = CurrentCpuF16::zero_array();
-            steps_since_flush = 0;
-        }
-        i += CurrentCpuF16::STEP;
+        i += STEP;
     }
-    let mut partial = 0.0f32;
-    CurrentCpuF16::vec_reduce(sum, &mut partial);
-    sumf += partial;
+    let mut sumf = 0.0f32;
+    for j in 0..ARR / 2 {
+        sumf += vaddvq_f32(vaddq_f32(sum[2 * j], sum[2 * j + 1]));
+    }
     while i < k {
         sumf += (*a_row.add(i)).to_f32() * (*b_row.add(i)).to_f32();
         i += 1;

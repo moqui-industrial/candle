@@ -75,3 +75,21 @@ fn f16_mean_all_overflowing_sum() {
         .unwrap();
     assert!((m - 1.0).abs() < 1e-3, "f16 mean of {n} ones = {m}");
 }
+
+// The f16 dot product multiplies and accumulates in f32: products past f16's largest value that cancel, and small ones
+// beside them, are kept.
+#[test]
+fn f16_dot_product_is_computed_in_f32() {
+    use candle_core::cpu::kernels::VecOps;
+    use half::f16;
+    let n = 100usize;
+    let a: Vec<f16> = (0..n).map(|_| f16::from_f32(300.)).collect();
+    let mut b: Vec<f16> = (0..n)
+        .map(|i| f16::from_f32(if i % 2 == 0 { 300. } else { -300. }))
+        .collect();
+    b[7] = f16::from_f32(-299.75);
+    let mut got = f16::ZERO;
+    // SAFETY: `n` elements in each.
+    unsafe { f16::vec_dot(a.as_ptr(), b.as_ptr(), &mut got, n) };
+    assert_eq!(got.to_f32(), 75.);
+}
