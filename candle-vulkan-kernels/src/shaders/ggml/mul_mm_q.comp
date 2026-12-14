@@ -74,7 +74,8 @@ uint a_row0 = 0;
 uint pair0 = 0;
 uint pairs = 0;
 
-#if defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS)
+#if defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ1_M) \
+    || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define LOAD_VEC_A 8
 #elif defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 #define LOAD_VEC_A 2
@@ -272,6 +273,169 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     const uint qh = (uint(data_a_packed16[ib].qh[qhi]) >> qhshift) & 0x0303;
     const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
     store_a(r, k_pair, q);
+#elif defined(DATA_A_IQ1_M)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 32;
+    const uint ib8 = idx % 32;
+    const uint ib16 = ib8 / 2;
+
+    const uint16_t[4] scales = data_a[ib].scales;
+    const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
+    const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
+    const uint sc = scales[ib8 / 8];
+    const uint qs = data_a[ib].qs[ib8];
+    const uint qh = data_a[ib].qh[ib16] >> (4 * (ib8 & 1));
+    const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
+    const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
+    const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
+
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        store_a(r, k_pair + k, vec2(dl * (bitfieldExtract(grid, 4 * k    , 2) + delta),
+                                            dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
+
+    }
+#elif defined(DATA_A_IQ2_XXS)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 32;
+    const uint ib32 = (idx % 32) / 4;
+    const uint ib8 = idx % 4;
+
+    const float d = float(data_a[ib].d);
+    const uint qs = data_a[ib].qs[8 * ib32 + ib8];
+    const uint signs = pack32(u8vec4(
+        data_a[ib].qs[8*ib32 + 4],
+        data_a[ib].qs[8*ib32 + 5],
+        data_a[ib].qs[8*ib32 + 6],
+        data_a[ib].qs[8*ib32 + 7]
+    ));
+    const float db = float(d * 0.25 * (0.5 + (signs >> 28)));
+    const uint32_t sign7 = bitfieldExtract(signs, 7 * int(ib8), 7);
+    const uint sign = sign7 | (bitCount(sign7) << 7);
+    const uvec2 grid = iq2xxs_grid[qs];
+    const vec4 grid0 = vec4(unpack8(grid.x));
+    const vec4 grid1 = vec4(unpack8(grid.y));
+
+    store_a(r, k_pair, db * vec2((sign &   1) != 0 ? -grid0.x : grid0.x,
+                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+
+    store_a(r, k_pair + 1, db * vec2((sign &   4) != 0 ? -grid0.z : grid0.z,
+                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+
+    store_a(r, k_pair + 2, db * vec2((sign &  16) != 0 ? -grid1.x : grid1.x,
+                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+
+    store_a(r, k_pair + 3, db * vec2((sign &  64) != 0 ? -grid1.z : grid1.z,
+                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+
+#elif defined(DATA_A_IQ2_XS)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 32;
+    const uint ib32 = (idx % 32) / 4;
+    const uint ib8 = idx % 4;
+
+    const float d = float(data_a[ib].d);
+    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+    const float db = float(d * 0.25 * (0.5 + scale));
+    const uint qs = data_a[ib].qs[4 * ib32 + ib8];
+    const uint sign7 = qs >> 9;
+    const uint sign = sign7 | (bitCount(sign7) << 7);
+    const uvec2 grid = iq2xs_grid[qs & 511];
+    const vec4 grid0 = vec4(unpack8(grid.x));
+    const vec4 grid1 = vec4(unpack8(grid.y));
+
+    store_a(r, k_pair, db * vec2((sign &   1) != 0 ? -grid0.x : grid0.x,
+                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+
+    store_a(r, k_pair + 1, db * vec2((sign &   4) != 0 ? -grid0.z : grid0.z,
+                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+
+    store_a(r, k_pair + 2, db * vec2((sign &  16) != 0 ? -grid1.x : grid1.x,
+                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+
+    store_a(r, k_pair + 3, db * vec2((sign &  64) != 0 ? -grid1.z : grid1.z,
+                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+
+#elif defined(DATA_A_IQ2_S)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 32;
+    const uint ib8 = idx % 32;
+    const uint ib32 = ib8 / 4;
+
+    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+    const uint qs = data_a[ib].qs[ib8];
+    const uint qh = data_a[ib].qh[ib32];
+    const uint qhshift = 2 * (ib8 % 4);
+    const uint sign = data_a[ib].qs[QUANT_K_IQ2_S / 8 + ib8];
+
+    const float d = float(data_a[ib].d);
+    const float db = float(d * 0.25 * (0.5 + scale));
+    const uvec2 grid = iq2s_grid[qs | ((qh << (8 - qhshift)) & 0x300)];
+    const vec4 grid0 = vec4(unpack8(grid.x));
+    const vec4 grid1 = vec4(unpack8(grid.y));
+
+    store_a(r, k_pair, db * vec2((sign &   1) != 0 ? -grid0.x : grid0.x,
+                                            (sign &   2) != 0 ? -grid0.y : grid0.y));
+
+    store_a(r, k_pair + 1, db * vec2((sign &   4) != 0 ? -grid0.z : grid0.z,
+                                            (sign &   8) != 0 ? -grid0.w : grid0.w));
+
+    store_a(r, k_pair + 2, db * vec2((sign &  16) != 0 ? -grid1.x : grid1.x,
+                                            (sign &  32) != 0 ? -grid1.y : grid1.y));
+
+    store_a(r, k_pair + 3, db * vec2((sign &  64) != 0 ? -grid1.z : grid1.z,
+                                            (sign & 128) != 0 ? -grid1.w : grid1.w));
+
+#elif defined(DATA_A_IQ3_XXS)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 64;
+    const uint iqs = idx % 64;
+    const uint is = QUANT_K_IQ3_XXS / 4 + 4 * (iqs / 8);
+
+    const float d = float(data_a[ib].d);
+    const uint qs = data_a[ib].qs[iqs];
+    const uint signs = pack32(u16vec2(
+        data_a_packed16[ib].qs[is/2],
+        data_a_packed16[ib].qs[is/2+1]
+    ));
+    const float db = d * 0.5 * (0.5 + (signs >> 28));
+    const uint32_t sign7 = bitfieldExtract(signs, 7 * (int(iqs / 2) % 4), 7);
+    const uint sign = (sign7 | (bitCount(sign7) << 7)) >> (4 * (idx % 2));
+    const uint grid = iq3xxs_grid[qs];
+    const vec4 v = db * vec4(unpack8(grid));
+
+    store_a(r, k_pair, vec2((sign &   1) != 0 ? -v.x : v.x,
+                                        (sign &   2) != 0 ? -v.y : v.y));
+
+    store_a(r, k_pair + 1, vec2((sign &   4) != 0 ? -v.z : v.z,
+                                        (sign &   8) != 0 ? -v.w : v.w));
+
+#elif defined(DATA_A_IQ3_S)
+    const uint k_pair = c * LOAD_VEC_A / 2;
+
+    const uint ib = idx / 64;
+    const uint iqs = idx % 64;
+    const uint iqh = iqs / 8;
+
+    const float d = float(data_a[ib].d);
+    const uint qs = data_a[ib].qs[iqs];
+    const uint qh = data_a[ib].qh[iqh];
+    const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
+    const uint scale = data_a[ib].scales[iqs / 16];
+    const i8vec2 sign01 = i8vec2(1 - (2 & i8vec2(sign << 1, sign)));
+    const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
+    const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
+    const vec4 v = db * vec4(unpack8(grid));
+
+    store_a(r, k_pair, vec2((sign &   1) != 0 ? -v.x : v.x,
+                                        (sign &   2) != 0 ? -v.y : v.y));
+
+    store_a(r, k_pair + 1, vec2((sign &   4) != 0 ? -v.z : v.z,
+                                        (sign &   8) != 0 ? -v.w : v.w));
 #elif defined(DATA_A_IQ4_XS)
     const uint k_pair = c * LOAD_VEC_A / 4;
     const uint ib = idx / 32;

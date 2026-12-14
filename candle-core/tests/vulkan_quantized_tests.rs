@@ -21,6 +21,12 @@ const TYPES: &[GgmlDType] = &[
     GgmlDType::Q6K,
     GgmlDType::IQ4NL,
     GgmlDType::IQ4XS,
+    GgmlDType::IQ3S,
+    GgmlDType::IQ3XXS,
+    GgmlDType::IQ2S,
+    GgmlDType::IQ2XS,
+    GgmlDType::IQ2XXS,
+    GgmlDType::IQ1M,
 ];
 
 /// Values in [-1, 1) from a seed, the same on every run.
@@ -38,6 +44,35 @@ fn pseudo_random(shape: &[usize], seed: u64) -> Result<Tensor> {
     Tensor::from_vec(v, shape, &Device::Cpu)
 }
 
+/// `n` blocks of a grid type (which has no quantizer: its blocks come from files), pseudo-random but for their scale:
+/// every code of these types is a valid one.
+fn grid_blocks(dtype: GgmlDType, n: usize, seed: u64) -> Vec<u8> {
+    let d = half::f16::from_f32(0.0123).to_bits();
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(n * dtype.type_size());
+    for _ in 0..n {
+        let mut block: Vec<u8> = (0..dtype.type_size())
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        if dtype == GgmlDType::IQ1M {
+            // The scale is in the high 4 bits of the last four u16.
+            for i in 0..4 {
+                let b = &mut block[48 + 2 * i + 1];
+                *b = (*b & 0xf) | (((d >> (4 * i)) & 0xf) << 4) as u8;
+            }
+        } else {
+            block[..2].copy_from_slice(&d.to_le_bytes());
+        }
+        out.extend(block);
+    }
+    out
+}
+
 /// A weight of `dtype` on the CPU and the same blocks on the device.
 fn weights(
     dtype: GgmlDType,
@@ -45,8 +80,18 @@ fn weights(
     seed: u64,
     device: &Device,
 ) -> Result<(QTensor, QTensor)> {
-    let w = pseudo_random(dims, seed)?;
-    let cpu = QTensor::quantize(&w, dtype)?;
+    let cpu = if dtype.is_read_only() {
+        let n: usize = dims.iter().product::<usize>() / dtype.block_size();
+        let raw = grid_blocks(dtype, n, seed);
+        candle_core::quantized::ggml_file::qtensor_from_ggml(
+            dtype,
+            &raw,
+            dims.to_vec(),
+            &Device::Cpu,
+        )?
+    } else {
+        QTensor::quantize(&pseudo_random(dims, seed)?, dtype)?
+    };
     let data = cpu.data()?;
     let gpu =
         candle_core::quantized::ggml_file::qtensor_from_ggml(dtype, &data, dims.to_vec(), device)?;

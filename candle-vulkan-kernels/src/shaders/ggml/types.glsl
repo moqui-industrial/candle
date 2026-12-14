@@ -1,5 +1,5 @@
 // From ggml-vulkan's vulkan-shaders/types.glsl (llama.cpp e43fe3b, MIT; see LICENSE-ggml), unchanged but for this
-// header.
+// header and the IQ grid tables, which are the constants of iq_grids.glsl here rather than a storage buffer.
 #if !defined(GGML_TYPES_COMP)
 #define GGML_TYPES_COMP
 
@@ -569,23 +569,14 @@ struct block_iq1_m_packed64 {
 #define A_TYPE_PACKED32 block_iq1_m_packed32
 #endif
 
-// IQ1/IQ2/IQ3 grid tables are read from a storage buffer and copied to shared memory by init_iq_shmem.
-// The binding and offsets must match IQ_GRID_BINDING and vk_iq_grids in ggml-vulkan.
-#define IQ_GRID_BINDING 12
-// Offsets are in bytes; divide by the element size when indexing.
-#define IQ1S_GRID_OFFSET     0
-#define IQ1S_GRID_GPU_OFFSET 4096
-#define IQ2XXS_GRID_OFFSET   12288
-#define IQ2XS_GRID_OFFSET    14336
-#define IQ2S_GRID_OFFSET     18432
-#define IQ3XXS_GRID_OFFSET   26624
-#define IQ3S_GRID_OFFSET     27648
+// IQ1/IQ2/IQ3 grid tables are the constants of iq_grids.glsl (candle: ggml reads them from a storage buffer), copied to
+// shared memory by init_iq_shmem. Offsets are in bytes; divide by the element size when indexing.
 
 #if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
 
-layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; };
+#include "iq_grids.glsl"
 
 #define IQ1S_GRID_SIZE 2048
 // The buffer packs two 16-bit grid entries per uint32, so it needs no 16-bit storage buffer support
@@ -621,7 +612,7 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
 
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
-layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uvec2 iq_grid[]; };
+#include "iq_grids.glsl"
 
 #if defined(DATA_A_IQ2_S)
 shared uvec2 iq2s_grid[1024];
@@ -741,7 +732,7 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
 
 #if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
-layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; };
+#include "iq_grids.glsl"
 
 #if defined(DATA_A_IQ3_S)
 shared uint32_t iq3s_grid[512];

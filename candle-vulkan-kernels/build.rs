@@ -55,6 +55,12 @@ const QUANT_TYPES: &[(&str, &str)] = &[
     ("q6_k", "DATA_A_Q6_K"),
     ("iq4_nl", "DATA_A_IQ4_NL"),
     ("iq4_xs", "DATA_A_IQ4_XS"),
+    ("iq3_s", "DATA_A_IQ3_S"),
+    ("iq3_xxs", "DATA_A_IQ3_XXS"),
+    ("iq2_s", "DATA_A_IQ2_S"),
+    ("iq2_xs", "DATA_A_IQ2_XS"),
+    ("iq2_xxs", "DATA_A_IQ2_XXS"),
+    ("iq1_m", "DATA_A_IQ1_M"),
 ];
 
 /// GLSL extensions a glslc may not have (Debian 13's, shaderc 2025.2, has no `GL_EXT_bfloat16`), each with a small
@@ -421,17 +427,21 @@ fn variants() -> Vec<Variant> {
     // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
     // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
     for &(t, define) in QUANT_TYPES {
-        let mv = if t.ends_with("_k") || t == "iq4_xs" {
-            match t {
-                "q2_k" => "ggml/mul_mat_vec_q2_k.comp",
-                "q3_k" => "ggml/mul_mat_vec_q3_k.comp",
-                "q4_k" => "ggml/mul_mat_vec_q4_k.comp",
-                "q5_k" => "ggml/mul_mat_vec_q5_k.comp",
-                "q6_k" => "ggml/mul_mat_vec_q6_k.comp",
-                _ => "ggml/mul_mat_vec_iq4_xs.comp",
-            }
-        } else {
-            "ggml/mul_mat_vec.comp"
+        // The K-quants and the i-quants but IQ4_NL have a mat-vec of their own; the rest share ggml's generic one.
+        let mv = match t {
+            "q2_k" => "ggml/mul_mat_vec_q2_k.comp",
+            "q3_k" => "ggml/mul_mat_vec_q3_k.comp",
+            "q4_k" => "ggml/mul_mat_vec_q4_k.comp",
+            "q5_k" => "ggml/mul_mat_vec_q5_k.comp",
+            "q6_k" => "ggml/mul_mat_vec_q6_k.comp",
+            "iq4_xs" => "ggml/mul_mat_vec_iq4_xs.comp",
+            "iq3_s" => "ggml/mul_mat_vec_iq3_s.comp",
+            "iq3_xxs" => "ggml/mul_mat_vec_iq3_xxs.comp",
+            "iq2_s" => "ggml/mul_mat_vec_iq2_s.comp",
+            "iq2_xs" => "ggml/mul_mat_vec_iq2_xs.comp",
+            "iq2_xxs" => "ggml/mul_mat_vec_iq2_xxs.comp",
+            "iq1_m" => "ggml/mul_mat_vec_iq1_m.comp",
+            _ => "ggml/mul_mat_vec.comp",
         };
         let quant = |name: String, source: &'static str| {
             Variant::new(name, source)

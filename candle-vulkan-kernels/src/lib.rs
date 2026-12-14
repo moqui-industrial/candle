@@ -106,11 +106,16 @@ mod tests {
             if !quantized {
                 assert_eq!(k.needs & narrow, 0, "{}", k.name);
             }
-            let f16 = k.name.starts_with("matmul_cm_") || k.name.starts_with("qmm_cm_");
+            // The cooperative kernels: KHR's (`_cm_`, f16 matrices: products and flash attention) and NVIDIA's
+            // workgroup-scope products (`_cm2_`, which accumulate in f16).
+            let f16 = k.name.contains("_cm_") || k.name.contains("_cm2_");
             assert_eq!(k.needs & super::NEEDS_FLOAT16 != 0, f16, "{}", k.name);
         }
         // Every quantized type has each of its forms.
-        for t in ["q4_0", "q8_0", "q4_k", "q6_k", "iq4_nl", "iq4_xs"] {
+        for t in [
+            "q4_0", "q8_0", "q4_k", "q6_k", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs", "iq2_s",
+            "iq2_xs", "iq2_xxs", "iq1_m",
+        ] {
             for form in [
                 "qmv",
                 "qmv_sg",

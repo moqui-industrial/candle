@@ -1,6 +1,7 @@
 //! Quantized tensors on a Vulkan device.
 //!
-//! The blocks of a type the device has kernels for (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL and IQ4_XS,
+//! The blocks of a type the device has kernels for (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS and the
+//! grid quantizations IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS and IQ1_M,
 //! where it has 8- and 16-bit storage and integers) live in device memory, as the file has them, and their products,
 //! dequantization, embedding lookups and experts' products run there (`vulkan_backend::quant`). An F32, F16 or BF16
 //! tensor is a dense storage of its dtype. The blocks of any other type (Q8_1, Q8_K) stay on the host, and their ops

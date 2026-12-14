@@ -37,6 +37,12 @@ pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q6K => "q6_k",
         GgmlDType::IQ4NL => "iq4_nl",
         GgmlDType::IQ4XS => "iq4_xs",
+        GgmlDType::IQ3S => "iq3_s",
+        GgmlDType::IQ3XXS => "iq3_xxs",
+        GgmlDType::IQ2S => "iq2_s",
+        GgmlDType::IQ2XS => "iq2_xs",
+        GgmlDType::IQ2XXS => "iq2_xxs",
+        GgmlDType::IQ1M => "iq1_m",
         _ => return None,
     })
 }
@@ -65,7 +71,15 @@ fn mat_vec_rows(vendor_id: u32, dtype: GgmlDType) -> u32 {
     match dtype {
         GgmlDType::Q8_0 => rm_stdq,
         GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 => 2 * rm_stdq,
-        GgmlDType::IQ4NL | GgmlDType::IQ4XS => 2 * rm_kq,
+        // ggml's rm_iq.
+        GgmlDType::IQ4NL
+        | GgmlDType::IQ4XS
+        | GgmlDType::IQ3S
+        | GgmlDType::IQ3XXS
+        | GgmlDType::IQ2S
+        | GgmlDType::IQ2XS
+        | GgmlDType::IQ2XXS
+        | GgmlDType::IQ1M => 2 * rm_kq,
         _ => rm_kq,
     }
 }
@@ -302,7 +316,7 @@ impl VulkanStorage {
         let caps = &inner.caps;
         let usable = |tile: &Tile, coopmat: bool| {
             tile.is_valid(coopmat)
-                && tile.shared_bytes(coopmat) <= caps.max_shared
+                && tile.shared_bytes(coopmat) + table_bytes(t) <= caps.max_shared
                 && tile.block <= caps.max_workgroup_invocations
                 && tile.block <= caps.max_workgroup_size_x
                 && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
@@ -534,7 +548,7 @@ impl VulkanStorage {
         }
         let usable = |tile: &Tile, coopmat: bool| {
             tile.is_valid(coopmat)
-                && tile.shared_bytes(coopmat) <= caps.max_shared
+                && tile.shared_bytes(coopmat) + table_bytes(t) <= caps.max_shared
                 && tile.block <= caps.max_workgroup_invocations
                 && tile.block <= caps.max_workgroup_size_x
                 && (!coopmat || tile.block <= caps.max_subgroup_workgroup)
@@ -830,8 +844,23 @@ fn cm2_fits(caps: &super::device::Caps, tile: &Cm2Tile, t: &str, id: bool) -> bo
         0
     };
     let rows = if id { 8 * tile.bn as usize } else { 0 };
-    let table = 64;
+    let table = table_bytes(t) as usize;
     scales + rows + table + caps.coopmat2_reserved_shared as usize <= caps.max_shared as usize
+}
+
+/// The shared memory a type's kernels fill with its lookup table at their start (types.glsl's `init_iq_shmem`): IQ4's
+/// 16 values, and the grid quantizations' codebooks (IQ1_M's in 16-bit entries).
+fn table_bytes(t: &str) -> u32 {
+    match t {
+        "iq4_nl" | "iq4_xs" => 64,
+        "iq1_m" => 2048 * 2,
+        "iq2_xxs" => 256 * 8,
+        "iq2_xs" => 512 * 8,
+        "iq2_s" => 1024 * 8,
+        "iq3_xxs" => 256 * 4,
+        "iq3_s" => 512 * 4,
+        _ => 0,
+    }
 }
 
 /// The K from which a dense quantized product takes the KHR kernel rather than the workgroup-scope one
