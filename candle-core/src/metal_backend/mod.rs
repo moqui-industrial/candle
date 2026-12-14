@@ -85,6 +85,46 @@ pub struct MetalStorage {
     dtype: DType,
 }
 
+/// The kernels that cast `from` to `to`, over contiguous and over strided elements; `None` where there is none (f64, and
+/// e4m3 but by `cast_e4m3`) or the dtype is the same. A float goes to an integer as on the CPU, saturating.
+fn cast_kernels(from: DType, to: DType) -> Option<(&'static str, &'static str)> {
+    macro_rules! to {
+        ($from:literal) => {
+            match to {
+                DType::F32 => to!($from, "f32"),
+                DType::F16 => to!($from, "f16"),
+                DType::BF16 => to!($from, "bf16"),
+                DType::I64 => to!($from, "i64"),
+                DType::I32 => to!($from, "i32"),
+                DType::I16 => to!($from, "i16"),
+                DType::U32 => to!($from, "u32"),
+                DType::U8 => to!($from, "u8"),
+                _ => None,
+            }
+        };
+        ($from:literal, $to:literal) => {
+            Some((
+                concat!("cast_", $from, "_", $to),
+                concat!("cast_", $from, "_", $to, "_strided"),
+            ))
+        };
+    }
+    if from == to {
+        return None;
+    }
+    match from {
+        DType::F32 => to!("f32"),
+        DType::F16 => to!("f16"),
+        DType::BF16 => to!("bf16"),
+        DType::I64 => to!("i64"),
+        DType::I32 => to!("i32"),
+        DType::I16 => to!("i16"),
+        DType::U32 => to!("u32"),
+        DType::U8 => to!("u8"),
+        _ => None,
+    }
+}
+
 impl BackendStorage for MetalStorage {
     type Device = MetalDevice;
 
@@ -473,16 +513,13 @@ impl BackendStorage for MetalStorage {
                     DType::BF16 => contiguous::const_set::BFLOAT,
                     DType::F32 => contiguous::const_set::FLOAT,
                     DType::I64 => contiguous::const_set::I64,
+                    DType::I32 => contiguous::const_set::I32,
+                    DType::I16 => contiguous::const_set::I16,
                     DType::U32 => contiguous::const_set::U32,
                     DType::U8 => contiguous::const_set::U8,
                     DType::F8E4M3 => crate::bail!("unsupported const-set f8e4m3"),
                     DType::F64 => crate::bail!("unsupported const-set f64"),
-                    DType::F4
-                    | DType::F6E2M3
-                    | DType::F6E3M2
-                    | DType::F8E8M0
-                    | DType::I16
-                    | DType::I32 => {
+                    DType::F4 | DType::F6E2M3 | DType::F6E3M2 | DType::F8E8M0 => {
                         return Err(Error::UnsupportedDTypeForOp(dtype, "const-set").bt())
                     }
                 };
@@ -504,16 +541,13 @@ impl BackendStorage for MetalStorage {
                     DType::BF16 => strided::const_set::BFLOAT,
                     DType::F32 => strided::const_set::FLOAT,
                     DType::I64 => strided::const_set::I64,
+                    DType::I32 => strided::const_set::I32,
+                    DType::I16 => strided::const_set::I16,
                     DType::U32 => strided::const_set::U32,
                     DType::U8 => strided::const_set::U8,
                     DType::F8E4M3 => crate::bail!("unsupported const-set f8e4m3"),
                     DType::F64 => crate::bail!("unsupported const-set f64"),
-                    DType::F4
-                    | DType::F6E2M3
-                    | DType::F6E3M2
-                    | DType::F8E8M0
-                    | DType::I16
-                    | DType::I32 => {
+                    DType::F4 | DType::F6E2M3 | DType::F6E3M2 | DType::F8E8M0 => {
                         return Err(Error::UnsupportedDTypeForOp(dtype, "const-set").bt())
                     }
                 };
@@ -535,6 +569,8 @@ impl BackendStorage for MetalStorage {
             (DType::U8, Scalar::U8(s)) => set(self, s, l),
             (DType::U32, Scalar::U32(s)) => set(self, s, l),
             (DType::I64, Scalar::I64(s)) => set(self, s, l),
+            (DType::I32, Scalar::I32(s)) => set(self, s, l),
+            (DType::I16, Scalar::I16(s)) => set(self, s, l),
             (DType::F16, Scalar::F16(s)) => set(self, s, l),
             (DType::BF16, Scalar::BF16(s)) => set(self, s, l),
             (DType::F32, Scalar::F32(s)) => set(self, s, l),
@@ -566,46 +602,11 @@ impl BackendStorage for MetalStorage {
         let encoder = device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
         if layout.is_contiguous() {
-            let kernel_name = match (self.dtype, dtype) {
-                (DType::U32, DType::BF16) => "cast_u32_bf16",
-                (DType::U32, DType::F16) => "cast_u32_f16",
-                (DType::U32, DType::F32) => "cast_u32_f32",
-                (DType::U32, DType::I64) => "cast_u32_i64",
-                (DType::U32, DType::U8) => "cast_u32_u8",
-
-                (DType::U8, DType::BF16) => "cast_u8_bf16",
-                (DType::U8, DType::F16) => "cast_u8_f16",
-                (DType::U8, DType::F32) => "cast_u8_f32",
-                (DType::U8, DType::I64) => "cast_u8_i64",
-                (DType::U8, DType::U32) => "cast_u8_u32",
-
-                (DType::F32, DType::BF16) => "cast_f32_bf16",
-                (DType::F32, DType::F16) => "cast_f32_f16",
-                (DType::F32, DType::I64) => "cast_f32_i64",
-                (DType::F32, DType::U32) => "cast_f32_u32",
-                (DType::F32, DType::U8) => "cast_f32_u8",
-
-                (DType::I64, DType::BF16) => "cast_i64_bf16",
-                (DType::I64, DType::F16) => "cast_i64_f16",
-                (DType::I64, DType::F32) => "cast_i64_f32",
-                (DType::I64, DType::U32) => "cast_i64_u32",
-                (DType::I64, DType::U8) => "cast_i64_u8",
-
-                (DType::F16, DType::BF16) => "cast_f16_bf16",
-                (DType::F16, DType::F32) => "cast_f16_f32",
-                (DType::F16, DType::I64) => "cast_f16_i64",
-                (DType::F16, DType::U32) => "cast_f16_u32",
-                (DType::F16, DType::U8) => "cast_f16_u8",
-
-                (DType::BF16, DType::F16) => "cast_bf16_f16",
-                (DType::BF16, DType::F32) => "cast_bf16_f32",
-                (DType::BF16, DType::I64) => "cast_bf16_i64",
-                (DType::BF16, DType::U32) => "cast_bf16_u32",
-                (DType::BF16, DType::U8) => "cast_bf16_u8",
-
-                (left, right) => {
-                    crate::bail!("Metal contiguous to_dtype {left:?} {right:?} not implemented")
-                }
+            let Some((kernel_name, _)) = cast_kernels(self.dtype, dtype) else {
+                crate::bail!(
+                    "Metal contiguous to_dtype {:?} {dtype:?} not implemented",
+                    self.dtype
+                )
             };
             candle_metal_kernels::call_cast_contiguous(
                 &device.device,
@@ -619,46 +620,11 @@ impl BackendStorage for MetalStorage {
             )
             .map_err(MetalError::from)?;
         } else {
-            let kernel_name = match (self.dtype, dtype) {
-                (DType::BF16, DType::F16) => "cast_bf16_f16_strided",
-                (DType::BF16, DType::F32) => "cast_bf16_f32_strided",
-                (DType::BF16, DType::I64) => "cast_bf16_i64_strided",
-                (DType::BF16, DType::U32) => "cast_bf16_u32_strided",
-                (DType::BF16, DType::U8) => "cast_bf16_u8_strided",
-
-                (DType::F16, DType::BF16) => "cast_f16_bf16_strided",
-                (DType::F16, DType::F32) => "cast_f16_f32_strided",
-                (DType::F16, DType::I64) => "cast_f16_i64_strided",
-                (DType::F16, DType::U32) => "cast_f16_u32_strided",
-                (DType::F16, DType::U8) => "cast_f16_u8_strided",
-
-                (DType::F32, DType::BF16) => "cast_f32_bf16_strided",
-                (DType::F32, DType::F16) => "cast_f32_f16_strided",
-                (DType::F32, DType::I64) => "cast_f32_i64_strided",
-                (DType::F32, DType::U32) => "cast_f32_u32_strided",
-                (DType::F32, DType::U8) => "cast_f32_u8_strided",
-
-                (DType::I64, DType::F32) => "cast_i64_f32_strided",
-                (DType::I64, DType::BF16) => "cast_i64_bf16_strided",
-                (DType::I64, DType::F16) => "cast_i64_f16_strided",
-                (DType::I64, DType::U32) => "cast_i64_u32_strided",
-                (DType::I64, DType::U8) => "cast_i64_u8_strided",
-
-                (DType::U32, DType::BF16) => "cast_u32_bf16_strided",
-                (DType::U32, DType::F16) => "cast_u32_f16_strided",
-                (DType::U32, DType::F32) => "cast_u32_f32_strided",
-                (DType::U32, DType::I64) => "cast_u32_i64_strided",
-                (DType::U32, DType::U8) => "cast_u32_u8_strided",
-
-                (DType::U8, DType::BF16) => "cast_u8_bf16_strided",
-                (DType::U8, DType::F16) => "cast_u8_f16_strided",
-                (DType::U8, DType::F32) => "cast_u8_f32_strided",
-                (DType::U8, DType::I64) => "cast_u8_i64_strided",
-                (DType::U8, DType::U32) => "cast_u8_u32_strided",
-
-                (left, right) => {
-                    crate::bail!("Metal strided to_dtype {left:?} {right:?} not implemented")
-                }
+            let Some((_, kernel_name)) = cast_kernels(self.dtype, dtype) else {
+                crate::bail!(
+                    "Metal strided to_dtype {:?} {dtype:?} not implemented",
+                    self.dtype
+                )
             };
             candle_metal_kernels::call_cast_strided(
                 &device.device,
@@ -982,10 +948,10 @@ impl BackendStorage for MetalStorage {
             // Make the kernel contiguous if not already the case.
             let mut kernel_c = self.device().zeros_impl(kernel_l.shape(), kernel.dtype())?;
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
+            let kernel_l = Layout::contiguous((1, n, k))
                 .transpose(1, 2)?
                 .broadcast_as((b, k, n))?;
-            col.matmul(kernel, (b, m, n, k), &col_l, &kernel_l)?
+            col.matmul(&kernel_c, (b, m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, l_out, n)).transpose(1, 2)?;
         let mut res_t = self.device().zeros_impl(res_l.shape(), res.dtype())?;
@@ -1185,10 +1151,10 @@ impl BackendStorage for MetalStorage {
             // Make the kernel contiguous if not already the case.
             let mut kernel_c = self.device().zeros_impl(kernel_l.shape(), kernel.dtype())?;
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
+            let kernel_l = Layout::contiguous((1, n, k))
                 .transpose(1, 2)?
                 .broadcast_as((b, k, n))?;
-            col.matmul(kernel, (b, m, n, k), &col_l, &kernel_l)?
+            col.matmul(&kernel_c, (b, m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, h_out, w_out, n))
             .transpose(1, 2)?
@@ -1613,7 +1579,10 @@ impl BackendStorage for MetalStorage {
 
     fn index_select(&self, ids: &Self, src_l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
         if !ids_l.is_contiguous() {
-            crate::bail!("Metal index_select requires contiguous ids")
+            // The kernels read the ids in a row.
+            let mut own = self.device.zeros_impl(ids_l.shape(), ids.dtype)?;
+            ids.copy_strided_src(&mut own, 0, ids_l)?;
+            return self.index_select(&own, src_l, &Layout::contiguous(ids_l.shape()), dim);
         }
         let left_size: usize = src_l.dims()[..dim].iter().product();
         let right_size: usize = src_l.dims()[dim + 1..].iter().product();
@@ -1915,6 +1884,8 @@ impl BackendStorage for MetalStorage {
                 DType::F16 => candle_metal_kernels::unary::strided::copy::HALF,
                 DType::BF16 => candle_metal_kernels::unary::strided::copy::BFLOAT,
                 DType::I64 => candle_metal_kernels::unary::strided::copy::I64,
+                DType::I32 => candle_metal_kernels::unary::strided::copy::I32,
+                DType::I16 => candle_metal_kernels::unary::strided::copy::I16,
                 DType::U32 => candle_metal_kernels::unary::strided::copy::U32,
                 DType::U8 | DType::F8E4M3 => candle_metal_kernels::unary::strided::copy::U8,
                 dtype => crate::bail!("Metal copy_strided {dtype:?} not implemented"),

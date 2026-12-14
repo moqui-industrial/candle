@@ -31,6 +31,8 @@ FILL_OP(NAME, T)          \
 FILL_OPS(u8, uchar)
 FILL_OPS(u32, uint)
 FILL_OPS(i64, long)
+FILL_OPS(i32, int)
+FILL_OPS(i16, short)
 FILL_OPS(f16, half)
 FILL_OPS(f32, float)
 

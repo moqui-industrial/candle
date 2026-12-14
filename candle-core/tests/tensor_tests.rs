@@ -2462,6 +2462,136 @@ fn cuda_float_to_integer_casts_saturate_as_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// Every cast between the dtypes Metal has, over a contiguous tensor and over a strided view with an offset, as on the
+/// CPU: from a float to an integer saturating (NaN to 0), between integers wrapping.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_casts_are_the_cpus() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let dtypes = [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::I64,
+        DType::I32,
+        DType::I16,
+        DType::U32,
+        DType::U8,
+    ];
+    let floats = Tensor::new(
+        &[
+            40000f32,
+            -40000.,
+            32767.5,
+            -32768.9,
+            1e10,
+            -1e10,
+            1e30,
+            -1e30,
+            2147483648.,
+            -2147483648.,
+            4294967296.,
+            300.,
+            255.9,
+            256.,
+            -1.5,
+            -1.,
+            0.7,
+            -0.7,
+            0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            7.,
+            100.,
+        ],
+        &Device::Cpu,
+    )?;
+    // Whole numbers every float dtype here holds exactly, so that a cast to one is the same on both.
+    let ints = Tensor::new(
+        &[
+            0i64,
+            1,
+            -1,
+            7,
+            -7,
+            127,
+            128,
+            -128,
+            255,
+            256,
+            -256,
+            1024,
+            -1024,
+            32768,
+            -32768,
+            65536,
+            -65536,
+            1 << 31,
+            -(1 << 31),
+            1 << 32,
+            -(1 << 32),
+            3 << 33,
+            42,
+            96,
+        ],
+        &Device::Cpu,
+    )?;
+    for from in dtypes {
+        let src = if from.is_float() { &floats } else { &ints };
+        let src = src.to_dtype(from)?.reshape((4, 6))?;
+        let views = [
+            (src.clone(), src.to_device(&device)?),
+            (
+                src.t()?.narrow(0, 1, 4)?,
+                src.to_device(&device)?.t()?.narrow(0, 1, 4)?,
+            ),
+        ];
+        for (host, gpu) in views {
+            for to in dtypes {
+                let want = host.to_dtype(to)?.flatten_all()?;
+                let got = gpu.to_dtype(to)?.to_device(&Device::Cpu)?.flatten_all()?;
+                if to.is_float() {
+                    // by bits, through f32, so that NaN agrees with NaN
+                    let bits = |t: &Tensor| -> Result<Vec<u32>> {
+                        let v = t.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                        Ok(v.iter()
+                            .map(|v| if v.is_nan() { u32::MAX } else { v.to_bits() })
+                            .collect())
+                    };
+                    assert_eq!(bits(&got)?, bits(&want)?, "{from:?} to {to:?}");
+                } else {
+                    let int = |t: &Tensor| t.to_dtype(DType::I64)?.to_vec1::<i64>();
+                    assert_eq!(int(&got)?, int(&want)?, "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// i32 and i16 on Metal: filled, set through a view, and copied out of a strided one.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_fills_and_copies_i32_and_i16() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let ones = Tensor::ones((2, 3), DType::I32, &device)?;
+    assert_eq!(ones.to_vec2::<i32>()?, [[1; 3]; 2]);
+    let full = Tensor::full(-7i16, (5,), &device)?;
+    assert_eq!(full.contiguous()?.to_vec1::<i16>()?, [-7; 5]);
+
+    let t = Tensor::from_slice(&[1i32, -2, 3, -4, 5, -6], (2, 3), &device)?;
+    assert_eq!(
+        t.t()?.contiguous()?.to_vec2::<i32>()?,
+        [[1, -4], [-2, 5], [3, -6]]
+    );
+    t.narrow(1, 1, 2)?.const_set(9i32.into())?;
+    assert_eq!(t.to_vec2::<i32>()?, [[1, 9, 9], [-4, 9, 9]]);
+    let t = Tensor::from_slice(&[1i16, -2, 3, -4], (2, 2), &device)?;
+    assert_eq!(t.t()?.contiguous()?.to_vec2::<i16>()?, [[1, 3], [-2, -4]]);
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_integer_to_integer_dtype_casts() -> Result<()> {
@@ -2851,7 +2981,13 @@ fn rank0_scalar_ops_parity(device: &Device) -> Result<()> {
     assert_eq!((&a + &b)?.to_scalar::<f32>()?, 8.0);
     assert_eq!((&a * &b)?.to_scalar::<f32>()?, 15.0);
     assert_eq!(a.affine(2.0, 1.0)?.to_scalar::<f32>()?, 7.0);
-    assert_eq!(a.powf(2.0)?.to_scalar::<f32>()?, 9.0);
+    // Metal's pow is within a few ulps, not exact.
+    let powf = a.powf(2.0)?.to_scalar::<f32>()?;
+    if device.is_metal() {
+        assert!((powf - 9.0).abs() < 1e-5, "{powf}");
+    } else {
+        assert_eq!(powf, 9.0);
+    }
     assert_eq!(a.elu(1.0)?.to_scalar::<f32>()?, 3.0);
     assert_eq!(a.to_dtype(DType::U32)?.to_scalar::<u32>()?, 3);
     assert_eq!(a.sum_all()?.to_scalar::<f32>()?, 3.0);

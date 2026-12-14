@@ -77,7 +77,11 @@ fn matmul_f16_long_reduction_cpu() -> Result<()> {
     assert_eq!(c.to_vec2::<f32>()?, &[[4096f32, 4096.], [4096., 4096.]]);
     let a = Tensor::ones((64, 8192), DType::F16, &Device::Cpu)?;
     let b = Tensor::ones((8192, 4), DType::F16, &Device::Cpu)?;
-    let c = a.matmul(&b)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let c = a
+        .matmul(&b)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     assert!(c.iter().all(|&x| x == 8192.), "{c:?}");
     Ok(())
 }

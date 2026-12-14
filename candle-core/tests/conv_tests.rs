@@ -96,14 +96,12 @@ fn conv1d(dev: &Device) -> Result<()> {
 }
 
 // A non-contiguous kernel (transposed, from an offset) gives what its contiguous copy gives.
-#[test]
-fn conv1d_non_contiguous_kernel_cpu() -> Result<()> {
-    let dev = Device::Cpu;
+fn conv1d_non_contiguous_kernel(dev: &Device) -> Result<()> {
     let (c_in, c_out, l_k) = (3, 4, 5);
-    let t = Tensor::arange(0f32, 2. * 3. * 16., &dev)?.reshape((2, c_in, 16))?;
+    let t = Tensor::arange(0f32, 2. * 3. * 16., dev)?.reshape((2, c_in, 16))?;
     let t = (t.cos()? * 2.)?;
     // (c_out + 1, l_k, c_in) contiguous, narrowed past its first row, then (c_out, c_in, l_k)
-    let w = Tensor::arange(0f32, ((c_out + 1) * l_k * c_in) as f32, &dev)?
+    let w = Tensor::arange(0f32, ((c_out + 1) * l_k * c_in) as f32, dev)?
         .sin()?
         .reshape((c_out + 1, l_k, c_in))?
         .narrow(0, 1, c_out)?
@@ -999,6 +997,12 @@ fn conv2d_grad_noncontiguous_kernel(dev: &Device) -> Result<()> {
 }
 
 test_device!(conv1d, conv1d_cpu, conv1d_gpu, conv1d_metal);
+test_device!(
+    conv1d_non_contiguous_kernel,
+    conv1d_non_contiguous_kernel_cpu,
+    conv1d_non_contiguous_kernel_gpu,
+    conv1d_non_contiguous_kernel_metal
+);
 test_device!(
     conv1d_small,
     conv1d_small_cpu,
