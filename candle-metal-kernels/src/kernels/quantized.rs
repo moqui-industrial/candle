@@ -24,6 +24,12 @@ pub enum GgmlDType {
     BF16,
     IQ4NL,
     IQ4XS,
+    IQ3S,
+    IQ3XXS,
+    IQ2S,
+    IQ2XS,
+    IQ2XXS,
+    IQ1M,
 }
 
 /// A matrix-vector kernel's threadgroup (its threads, two ways), the rows one takes, and the bytes of threadgroup
@@ -43,6 +49,13 @@ pub(super) fn mv_threadgroup(dtype: GgmlDType) -> (usize, usize, usize, usize) {
         GgmlDType::Q6K => (2, 32, 2, 0),
         // Two simdgroups of two rows each, with the 16 values of the codebook (a float a thread of a simdgroup).
         GgmlDType::IQ4NL | GgmlDType::IQ4XS => (4, 16, 4, 32 * 4),
+        // Two simdgroups of four rows each, with the rows of the codebook and the signs (a byte for each 7 bits) the
+        // kernel copies, if any.
+        GgmlDType::IQ3S => (4, 16, 8, 512 * 4),
+        GgmlDType::IQ3XXS => (4, 16, 8, 256 * 4 + 128),
+        GgmlDType::IQ2XS => (4, 16, 8, 512 * 8 + 128),
+        GgmlDType::IQ2XXS => (4, 16, 8, 256 * 8 + 128),
+        GgmlDType::IQ2S | GgmlDType::IQ1M => (4, 16, 8, 0),
         // Original implem uses rows
         GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::Q8K | GgmlDType::F32 => (32, 1, 8, 0),
     }
@@ -114,6 +127,12 @@ pub fn call_quantized_matmul_mv_t(
         GgmlDType::F32 => "kernel_mul_mv_f32_f32",
         GgmlDType::IQ4NL => "kernel_mul_mv_iq4_nl_f32",
         GgmlDType::IQ4XS => "kernel_mul_mv_iq4_xs_f32",
+        GgmlDType::IQ3S => "kernel_mul_mv_iq3_s_f32",
+        GgmlDType::IQ3XXS => "kernel_mul_mv_iq3_xxs_f32",
+        GgmlDType::IQ2S => "kernel_mul_mv_iq2_s_f32",
+        GgmlDType::IQ2XS => "kernel_mul_mv_iq2_xs_f32",
+        GgmlDType::IQ2XXS => "kernel_mul_mv_iq2_xxs_f32",
+        GgmlDType::IQ1M => "kernel_mul_mv_iq1_m_f32",
     };
 
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
@@ -163,6 +182,12 @@ pub fn quantized_matmul_mv_seg_kernel(dtype: GgmlDType) -> Option<&'static str> 
         GgmlDType::Q6K => Some("kernel_mul_mv_seg_q6_K_f32"),
         GgmlDType::IQ4NL => Some("kernel_mul_mv_seg_iq4_nl_f32"),
         GgmlDType::IQ4XS => Some("kernel_mul_mv_seg_iq4_xs_f32"),
+        GgmlDType::IQ3S => Some("kernel_mul_mv_seg_iq3_s_f32"),
+        GgmlDType::IQ3XXS => Some("kernel_mul_mv_seg_iq3_xxs_f32"),
+        GgmlDType::IQ2S => Some("kernel_mul_mv_seg_iq2_s_f32"),
+        GgmlDType::IQ2XS => Some("kernel_mul_mv_seg_iq2_xs_f32"),
+        GgmlDType::IQ2XXS => Some("kernel_mul_mv_seg_iq2_xxs_f32"),
+        GgmlDType::IQ1M => Some("kernel_mul_mv_seg_iq1_m_f32"),
         _ => None,
     }
 }
@@ -220,6 +245,12 @@ fn few_kernel(dtype: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q6K => Some("kernel_mul_mm_few_q6_K_f32"),
         GgmlDType::IQ4NL => Some("kernel_mul_mm_few_iq4_nl_f32"),
         GgmlDType::IQ4XS => Some("kernel_mul_mm_few_iq4_xs_f32"),
+        GgmlDType::IQ3S => Some("kernel_mul_mm_few_iq3_s_f32"),
+        GgmlDType::IQ3XXS => Some("kernel_mul_mm_few_iq3_xxs_f32"),
+        GgmlDType::IQ2S => Some("kernel_mul_mm_few_iq2_s_f32"),
+        GgmlDType::IQ2XS => Some("kernel_mul_mm_few_iq2_xs_f32"),
+        GgmlDType::IQ2XXS => Some("kernel_mul_mm_few_iq2_xxs_f32"),
+        GgmlDType::IQ1M => Some("kernel_mul_mm_few_iq1_m_f32"),
         _ => None,
     }
 }
@@ -307,6 +338,12 @@ pub fn quantized_matmul_moe_kernel(dtype: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q6K => Some("kernel_mul_mm_moe_q6_K_f32"),
         GgmlDType::IQ4NL => Some("kernel_mul_mm_moe_iq4_nl_f32"),
         GgmlDType::IQ4XS => Some("kernel_mul_mm_moe_iq4_xs_f32"),
+        GgmlDType::IQ3S => Some("kernel_mul_mm_moe_iq3_s_f32"),
+        GgmlDType::IQ3XXS => Some("kernel_mul_mm_moe_iq3_xxs_f32"),
+        GgmlDType::IQ2S => Some("kernel_mul_mm_moe_iq2_s_f32"),
+        GgmlDType::IQ2XS => Some("kernel_mul_mm_moe_iq2_xs_f32"),
+        GgmlDType::IQ2XXS => Some("kernel_mul_mm_moe_iq2_xxs_f32"),
+        GgmlDType::IQ1M => Some("kernel_mul_mm_moe_iq1_m_f32"),
         _ => None,
     }
 }
@@ -425,6 +462,12 @@ pub fn call_quantized_matmul_mm_t(
         GgmlDType::F32 => "kernel_mul_mm_f32_f32",
         GgmlDType::IQ4NL => "kernel_mul_mm_iq4_nl_f32",
         GgmlDType::IQ4XS => "kernel_mul_mm_iq4_xs_f32",
+        GgmlDType::IQ3S => "kernel_mul_mm_iq3_s_f32",
+        GgmlDType::IQ3XXS => "kernel_mul_mm_iq3_xxs_f32",
+        GgmlDType::IQ2S => "kernel_mul_mm_iq2_s_f32",
+        GgmlDType::IQ2XS => "kernel_mul_mm_iq2_xs_f32",
+        GgmlDType::IQ2XXS => "kernel_mul_mm_iq2_xxs_f32",
+        GgmlDType::IQ1M => "kernel_mul_mm_iq1_m_f32",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "qmatmul"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "qmatmul"))?,
     };
@@ -495,6 +538,12 @@ pub fn call_quantized_get_rows(
         GgmlDType::Q6K => "kernel_get_rows_q6_K",
         GgmlDType::IQ4NL => "kernel_get_rows_iq4_nl",
         GgmlDType::IQ4XS => "kernel_get_rows_iq4_xs",
+        GgmlDType::IQ3S => "kernel_get_rows_iq3_s",
+        GgmlDType::IQ3XXS => "kernel_get_rows_iq3_xxs",
+        GgmlDType::IQ2S => "kernel_get_rows_iq2_s",
+        GgmlDType::IQ2XS => "kernel_get_rows_iq2_xs",
+        GgmlDType::IQ2XXS => "kernel_get_rows_iq2_xxs",
+        GgmlDType::IQ1M => "kernel_get_rows_iq1_m",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "get_rows"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "get_rows"))?,
     };

@@ -261,6 +261,18 @@ pub fn qtensor_from_ggml(
         GgmlDType::IQ4XS => {
             from_raw_data::<super::BlockIQ4xs>(raw_data, size_in_bytes, dims, device)
         }
+        GgmlDType::IQ3S => from_raw_data::<super::BlockIQ3s>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::IQ3XXS => {
+            from_raw_data::<super::BlockIQ3xxs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::IQ2S => from_raw_data::<super::BlockIQ2s>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::IQ2XS => {
+            from_raw_data::<super::BlockIQ2xs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::IQ2XXS => {
+            from_raw_data::<super::BlockIQ2xxs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::IQ1M => from_raw_data::<super::BlockIQ1m>(raw_data, size_in_bytes, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }

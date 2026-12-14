@@ -693,6 +693,12 @@ impl QCudaStorage {
             GgmlDType::Q8K => deq::<crate::quantized::BlockQ8K>(&buffer, block_len, &mut out),
             GgmlDType::IQ4NL => deq::<crate::quantized::BlockIQ4nl>(&buffer, block_len, &mut out),
             GgmlDType::IQ4XS => deq::<crate::quantized::BlockIQ4xs>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3S => deq::<crate::quantized::BlockIQ3s>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3XXS => deq::<crate::quantized::BlockIQ3xxs>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2S => deq::<crate::quantized::BlockIQ2s>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2XS => deq::<crate::quantized::BlockIQ2xs>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2XXS => deq::<crate::quantized::BlockIQ2xxs>(&buffer, block_len, &mut out),
+            GgmlDType::IQ1M => deq::<crate::quantized::BlockIQ1m>(&buffer, block_len, &mut out),
         }
 
         self.device
@@ -700,7 +706,7 @@ impl QCudaStorage {
     }
 
     pub fn dequantize_f16(&self, elem_count: usize) -> Result<CudaStorage> {
-        if matches!(self.dtype, GgmlDType::IQ4NL | GgmlDType::IQ4XS) {
+        if matches!(self.dtype, GgmlDType::IQ4NL | GgmlDType::IQ4XS) || self.dtype.is_read_only() {
             // No CUDA kernels for these yet: dequantize on the host, then convert on the device.
             use crate::backend::BackendStorage;
             let f32 = self.dequantize(elem_count)?;

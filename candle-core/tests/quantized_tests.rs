@@ -1225,6 +1225,8 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
         // Not from the ggml repo: measured with the port of its quantizer (no importance weights).
         GgmlDType::IQ4NL => 0.0028,
         GgmlDType::IQ4XS => 0.0026,
+        d if d.is_read_only() => candle_core::bail!("{d:?} has no quantizer to measure"),
+        d => candle_core::bail!("no reference error for {d:?}"),
     };
     Ok(err)
 }
@@ -2136,6 +2138,134 @@ fn dequantize_iq4_blocks() -> Result<()> {
     Ok(())
 }
 
+/// The types read from files alone: the grid quantizations below 4 bits.
+const GRID_TYPES: [GgmlDType; 6] = [
+    GgmlDType::IQ3S,
+    GgmlDType::IQ3XXS,
+    GgmlDType::IQ2S,
+    GgmlDType::IQ2XS,
+    GgmlDType::IQ2XXS,
+    GgmlDType::IQ1M,
+];
+
+/// `n` blocks of a grid type, pseudo-random but for their scale (0.0123): every code of these types is a valid one.
+fn grid_blocks(dtype: GgmlDType, n: usize) -> Vec<u8> {
+    let d = half::f16::from_f32(0.0123).to_bits();
+    let mut x = 0x9E3779B97F4A7C15u64;
+    let mut byte = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    };
+    let mut out = Vec::with_capacity(n * dtype.type_size());
+    for _ in 0..n {
+        let mut block: Vec<u8> = (0..dtype.type_size()).map(|_| byte()).collect();
+        if dtype == GgmlDType::IQ1M {
+            // The scale is in the high 4 bits of the last four u16.
+            for i in 0..4 {
+                let b = &mut block[48 + 2 * i + 1];
+                *b = (*b & 0xf) | (((d >> (4 * i)) & 0xf) << 4) as u8;
+            }
+        } else {
+            block[..2].copy_from_slice(&d.to_le_bytes());
+        }
+        out.extend(block);
+    }
+    out
+}
+
+/// The grid types decode as ggml does, bit for bit, and their dot products with quantized activations are its own: the
+/// hashes (FNV-1a of the f32s' bytes) and the dots are of llama.cpp's `dequantize_row_*` and `ggml_vec_dot_*_q8_K` (at
+/// e43fe3b) over the same blocks.
+#[test]
+fn grid_types_decode_as_ggml() -> Result<()> {
+    use quantized::iq_grid_quants::*;
+    const N: usize = 64 * 256;
+    fn dot<T: GgmlType<VecDotType = k_quants::BlockQ8K>>(raw: &[u8], act: &[f32]) -> f32 {
+        let blocks: Vec<T> = raw
+            .chunks_exact(std::mem::size_of::<T>())
+            // Plain old data of any bit pattern.
+            .map(|b| unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) })
+            .collect();
+        let mut q8 = vec![k_quants::BlockQ8K::zeros(); N / 256];
+        k_quants::BlockQ8K::from_float(act, &mut q8);
+        T::vec_dot(N, &blocks, &q8)
+    }
+    let act: Vec<f32> = (0..N)
+        .map(|i| ((i * 37 % 101) as f32 - 50.) / 50.)
+        .collect();
+    for (dtype, hash, want, dot) in [
+        (
+            GgmlDType::IQ3S,
+            0x3deea7e88e501488u64,
+            -49.677_27f32,
+            dot::<BlockIQ3s> as fn(&[u8], &[f32]) -> f32,
+        ),
+        (
+            GgmlDType::IQ3XXS,
+            0xeba91a44df101168,
+            -149.837_55,
+            dot::<BlockIQ3xxs>,
+        ),
+        (
+            GgmlDType::IQ2S,
+            0x7d4eb160c0c76f09,
+            -11.707_682,
+            dot::<BlockIQ2s>,
+        ),
+        (
+            GgmlDType::IQ2XS,
+            0x86df92f64d7be45f,
+            29.182_56,
+            dot::<BlockIQ2xs>,
+        ),
+        (
+            GgmlDType::IQ2XXS,
+            0x52873c86db1605fa,
+            95.991_08,
+            dot::<BlockIQ2xxs>,
+        ),
+        (
+            GgmlDType::IQ1M,
+            0x22f29e2bc2b6468e,
+            3.042_532_2,
+            dot::<BlockIQ1m>,
+        ),
+    ] {
+        let raw = grid_blocks(dtype, N / 256);
+        let storage = quantized::QStorage::from_data(Cow::Borrowed(&raw), &Device::Cpu, dtype)?;
+        let got = quantized::QTensor::new(storage, (N,))?
+            .dequantize(&Device::Cpu)?
+            .to_vec1::<f32>()?;
+        let got = got.iter().flat_map(|v| v.to_le_bytes());
+        let got = got.fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        assert_eq!(got, hash, "{dtype:?} decodes otherwise than ggml");
+        let got = dot(&raw, &act);
+        // The sums are the same integers, rounded to f32 in another order.
+        assert!(
+            (got - want).abs() < 1e-4,
+            "{dtype:?}: {got} for ggml's {want}"
+        );
+    }
+    Ok(())
+}
+
+/// Quantizing to a type that is only read is an error, not a panic.
+#[test]
+fn grid_types_are_read_only() -> Result<()> {
+    let w = Tensor::zeros((2, 256), DType::F32, &Device::Cpu)?;
+    for dtype in GRID_TYPES {
+        assert!(dtype.is_read_only());
+        assert!(quantized::QTensor::quantize(&w, dtype).is_err());
+        assert!(quantized::QTensor::quantize_onto(&w, dtype, &Device::Cpu).is_err());
+        assert!(quantized::QTensor::quantize_imatrix(&w, &[1.; 256], dtype).is_err());
+    }
+    Ok(())
+}
+
 /// The CPU's indexed (mixture-of-experts) matmul gives each chosen expert's own quantized matmul, for an input row
 /// per token and per choice.
 #[test]
@@ -2395,11 +2525,20 @@ fn quantized_products_metal() -> Result<()> {
         GgmlDType::Q8_0,
         GgmlDType::IQ4NL,
         GgmlDType::IQ4XS,
-    ] {
+    ]
+    .into_iter()
+    .chain(GRID_TYPES)
+    {
         // Qwen4's shapes: the experts' projections, and rows not a multiple of a kernel's.
         for (n, k) in [(64usize, 512usize), (260, 1024), (33, 256), (20, 8192)] {
-            let w = Tensor::randn(0f32, 1.0, (experts * n, k), cpu)?;
-            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let q = if dtype.is_read_only() {
+                let raw = grid_blocks(dtype, experts * n * k / 256);
+                let storage = quantized::QStorage::from_data(Cow::Owned(raw), cpu, dtype)?;
+                quantized::QTensor::new(storage, (experts * n, k))?
+            } else {
+                let w = Tensor::randn(0f32, 1.0, (experts * n, k), cpu)?;
+                quantized::QTensor::quantize(&w, dtype)?
+            };
             let dense = q.dequantize(cpu)?;
             let on_gpu = |shape: &[usize]| -> Result<quantized::QMatMul> {
                 let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;

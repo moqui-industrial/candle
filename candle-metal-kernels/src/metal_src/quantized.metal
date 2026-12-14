@@ -7583,6 +7583,102 @@ static inline void unpack_seg(device const block_iq4_xs * b, short il, thread ha
     offset = 0.f;
 }
 
+// The grid types: the values with their signs in q (an integer, exact in half), the block's multiplier in scale.
+static inline half4 signed4(uint row, uint signs) {
+    return select(half4(as_type<uchar4>(row)), -half4(as_type<uchar4>(row)), (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
+}
+
+// 8 signs of 7 stored bits: the eighth makes the number of negatives even.
+static inline uint even_signs(uint bits) {
+    bits &= 127;
+    return bits | ((popcount(bits) & 1) << 7);
+}
+
+static inline void unpack_seg(device const block_iq3_s * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const short ib32 = il/2;
+    const short half16 = il&1;
+    device const uchar * qs = b->qs + 4*il;
+    device const uchar * signs = b->signs + 2*il;
+    const uint qh = b->qh[ib32] >> 4*half16;
+    q[0] = signed4(iq3s_grid[qs[0] | ((qh << 8) & 256)], signs[0]);
+    q[1] = signed4(iq3s_grid[qs[1] | ((qh << 7) & 256)], signs[0] >> 4);
+    q[2] = signed4(iq3s_grid[qs[2] | ((qh << 6) & 256)], signs[1]);
+    q[3] = signed4(iq3s_grid[qs[3] | ((qh << 5) & 256)], signs[1] >> 4);
+    scale = (float)b->d * (1 + 2*((b->scales[ib32/2] >> 4*(ib32&1)) & 0xf));
+    offset = 0.f;
+}
+
+static inline void unpack_seg(device const block_iq3_xxs * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const short ib32 = il/2;
+    device const uchar * qs = b->qs + 4*il;
+    device const ushort * g = (device const ushort *)(b->qs + QK_K/4) + 2*ib32;
+    const uint aux = g[0] | ((uint)g[1] << 16);
+    const uint s0 = even_signs(aux >> 14*(il&1));
+    const uint s1 = even_signs(aux >> (14*(il&1) + 7));
+    q[0] = signed4(iq3xxs_grid[qs[0]], s0);
+    q[1] = signed4(iq3xxs_grid[qs[1]], s0 >> 4);
+    q[2] = signed4(iq3xxs_grid[qs[2]], s1);
+    q[3] = signed4(iq3xxs_grid[qs[3]], s1 >> 4);
+    scale = (float)b->d * (0.5f + (aux >> 28)) * 0.5f;
+    offset = 0.f;
+}
+
+static inline void signed8x2(uint2 row0, uint signs0, uint2 row1, uint signs1, thread half4x4 & q) {
+    q[0] = signed4(row0.x, signs0);
+    q[1] = signed4(row0.y, signs0 >> 4);
+    q[2] = signed4(row1.x, signs1);
+    q[3] = signed4(row1.y, signs1 >> 4);
+}
+
+static inline void unpack_seg(device const block_iq2_s * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const short ib32 = il/2;
+    device const uchar * qs = b->qs + 2*il;
+    device const uchar * signs = qs + QK_K/8;
+    const uint qh = b->qh[ib32] >> 4*(il&1);
+    signed8x2(as_type<uint2>(iq2s_grid[qs[0] | ((qh << 8) & 0x300)]), signs[0],
+              as_type<uint2>(iq2s_grid[qs[1] | ((qh << 6) & 0x300)]), signs[1], q);
+    scale = (float)b->d * (0.5f + ((b->scales[ib32] >> 4*(il&1)) & 0xf)) * 0.25f;
+    offset = 0.f;
+}
+
+static inline void unpack_seg(device const block_iq2_xs * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const uint q0 = b->qs[2*il];
+    const uint q1 = b->qs[2*il + 1];
+    signed8x2(as_type<uint2>(iq2xs_grid[q0 & 511]), even_signs(q0 >> 9),
+              as_type<uint2>(iq2xs_grid[q1 & 511]), even_signs(q1 >> 9), q);
+    scale = (float)b->d * (0.5f + ((b->scales[il/2] >> 4*(il&1)) & 0xf)) * 0.25f;
+    offset = 0.f;
+}
+
+static inline void unpack_seg(device const block_iq2_xxs * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const ushort * p = b->qs + 4*(il/2);
+    const ushort rows = p[il&1];
+    const uint aux = p[2] | ((uint)p[3] << 16);
+    signed8x2(as_type<uint2>(iq2xxs_grid[rows & 0xff]), even_signs(aux >> 14*(il&1)),
+              as_type<uint2>(iq2xxs_grid[rows >> 8]), even_signs(aux >> (14*(il&1) + 7)), q);
+    scale = (float)b->d * (0.5f + (aux >> 28)) * 0.25f;
+    offset = 0.f;
+}
+
+// Its values are -1, 0 and 1 moved an eighth up or down, by the 8.
+static inline void unpack_seg(device const block_iq1_m * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const short ib32 = il/2;
+    device const ushort * sc = (device const ushort *)b->scales;
+    device const uchar * qs = b->qs + 2*il;
+    const uint qh = b->qh[il];
+    const half m0 = qh & 0x08 ? -1.125h : -0.875h;
+    const half m1 = qh & 0x80 ? -1.125h : -0.875h;
+    const uchar4 g0 = as_type<uchar4>(iq1s_grid_gpu[qs[0] | ((qh << 8) & 0x700)]);
+    const uchar4 g1 = as_type<uchar4>(iq1s_grid_gpu[qs[1] | ((qh << 4) & 0x700)]);
+    q[0] = half4(g0 & 0xf) + m0;
+    q[1] = half4(g0 >> 4) + m0;
+    q[2] = half4(g1 & 0xf) + m1;
+    q[3] = half4(g1 >> 4) + m1;
+    const ushort d = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+    scale = (float)as_type<half>(d) * (2*((sc[ib32/2] >> (6*(ib32&1) + 3*(il&1))) & 7) + 1);
+    offset = 0.f;
+}
+
 static inline float seg_dot(thread const half4x4 & q, thread const float4x4 & x) {
     return dot(float4(q[0]), x[0]) + dot(float4(q[1]), x[1]) + dot(float4(q[2]), x[2]) + dot(float4(q[3]), x[3]);
 }
@@ -7866,6 +7962,12 @@ template [[host_name("kernel_mul_mm_routed_q5_K_f32")]] kernel mat_mm_routed_t k
 template [[host_name("kernel_mul_mm_routed_q6_K_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_q6_K, QK_NL, dequantize_q6_K>;
 template [[host_name("kernel_mul_mm_routed_iq4_nl_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq4_nl, 2, dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_routed_iq4_xs_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
+template [[host_name("kernel_mul_mm_routed_iq3_s_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq3_s, QK_NL, dequantize_iq3_s>;
+template [[host_name("kernel_mul_mm_routed_iq3_xxs_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq3_xxs, QK_NL, dequantize_iq3_xxs>;
+template [[host_name("kernel_mul_mm_routed_iq2_s_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq2_s, QK_NL, dequantize_iq2_s>;
+template [[host_name("kernel_mul_mm_routed_iq2_xs_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq2_xs, QK_NL, dequantize_iq2_xs>;
+template [[host_name("kernel_mul_mm_routed_iq2_xxs_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mm_routed_iq1_m_f32")]] kernel mat_mm_routed_t kernel_mul_mm_routed<block_iq1_m, QK_NL, dequantize_iq1_m>;
 
 //
 // get rows
@@ -7968,6 +8070,12 @@ template [[host_name("kernel_mul_mv_seg_q5_K_f32")]]    kernel mul_mv_seg_q8_0_t
 template [[host_name("kernel_mul_mv_seg_q6_K_f32")]]    kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_q6_K,   QK_NL>;
 template [[host_name("kernel_mul_mv_seg_iq4_nl_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq4_nl, 2>;
 template [[host_name("kernel_mul_mv_seg_iq4_xs_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq4_xs, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq3_s_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq3_s, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq3_xxs_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq3_xxs, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq2_s_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq2_s, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq2_xs_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq2_xs, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq2_xxs_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq2_xxs, QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq1_m_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq1_m, QK_NL>;
 
 typedef decltype(kernel_mul_mm_few<block_q8_0, 2, dequantize_q8_0>) mul_mm_few_t;
 
@@ -7977,6 +8085,12 @@ template [[host_name("kernel_mul_mm_few_q5_K_f32")]]    kernel mul_mm_few_t kern
 template [[host_name("kernel_mul_mm_few_q6_K_f32")]]    kernel mul_mm_few_t kernel_mul_mm_few<block_q6_K,   QK_NL, dequantize_q6_K>;
 template [[host_name("kernel_mul_mm_few_iq4_nl_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq4_nl, 2,     dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_few_iq4_xs_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
+template [[host_name("kernel_mul_mm_few_iq3_s_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq3_s, QK_NL, dequantize_iq3_s>;
+template [[host_name("kernel_mul_mm_few_iq3_xxs_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq3_xxs, QK_NL, dequantize_iq3_xxs>;
+template [[host_name("kernel_mul_mm_few_iq2_s_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq2_s, QK_NL, dequantize_iq2_s>;
+template [[host_name("kernel_mul_mm_few_iq2_xs_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq2_xs, QK_NL, dequantize_iq2_xs>;
+template [[host_name("kernel_mul_mm_few_iq2_xxs_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mm_few_iq1_m_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq1_m, QK_NL, dequantize_iq1_m>;
 
 typedef decltype(kernel_mul_mm_moe<block_q4_0, 2, dequantize_q4_0>) mat_mm_moe_t;
 
@@ -7986,6 +8100,12 @@ template [[host_name("kernel_mul_mm_moe_q5_K_f32")]]    kernel mat_mm_moe_t kern
 template [[host_name("kernel_mul_mm_moe_q6_K_f32")]]    kernel mat_mm_moe_t kernel_mul_mm_moe<block_q6_K,   QK_NL, dequantize_q6_K>;
 template [[host_name("kernel_mul_mm_moe_iq4_nl_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq4_nl, 2,     dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_moe_iq4_xs_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
+template [[host_name("kernel_mul_mm_moe_iq3_s_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq3_s, QK_NL, dequantize_iq3_s>;
+template [[host_name("kernel_mul_mm_moe_iq3_xxs_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq3_xxs, QK_NL, dequantize_iq3_xxs>;
+template [[host_name("kernel_mul_mm_moe_iq2_s_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq2_s, QK_NL, dequantize_iq2_s>;
+template [[host_name("kernel_mul_mm_moe_iq2_xs_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq2_xs, QK_NL, dequantize_iq2_xs>;
+template [[host_name("kernel_mul_mm_moe_iq2_xxs_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq2_xxs, QK_NL, dequantize_iq2_xxs>;
+template [[host_name("kernel_mul_mm_moe_iq1_m_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq1_m, QK_NL, dequantize_iq1_m>;
 
 //
 // matrix-vector multiplication

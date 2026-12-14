@@ -1,6 +1,7 @@
 use crate::{
     backend::BackendStorage, CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
 };
+use iq_grid_quants::{BlockIQ1m, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs};
 use iq_quants::{BlockIQ4nl, BlockIQ4xs};
 use k_quants::*;
 use memmap2::Mmap;
@@ -16,6 +17,8 @@ mod dummy_metal;
 pub mod ggml_file;
 pub mod gguf_file;
 pub mod imatrix_file;
+pub mod iq_grid_quants;
+mod iq_grid_tables;
 pub mod iq_quants;
 pub mod k_quants;
 #[cfg(feature = "metal")]
@@ -174,6 +177,12 @@ impl QStorage {
                 GgmlDType::Q8K => metal::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::IQ4NL => metal::load_quantized(d, as_t_slice::<BlockIQ4nl>(data)),
                 GgmlDType::IQ4XS => metal::load_quantized(d, as_t_slice::<BlockIQ4xs>(data)),
+                GgmlDType::IQ3S => metal::load_quantized(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ3XXS => metal::load_quantized(d, as_t_slice::<BlockIQ3xxs>(data)),
+                GgmlDType::IQ2S => metal::load_quantized(d, as_t_slice::<BlockIQ2s>(data)),
+                GgmlDType::IQ2XS => metal::load_quantized(d, as_t_slice::<BlockIQ2xs>(data)),
+                GgmlDType::IQ2XXS => metal::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
+                GgmlDType::IQ1M => metal::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(data)),
             },
             Device::Cuda(d) => match dtype {
@@ -193,6 +202,12 @@ impl QStorage {
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::IQ4NL => cuda::load_quantized(d, as_t_slice::<BlockIQ4nl>(data)),
                 GgmlDType::IQ4XS => cuda::load_quantized(d, as_t_slice::<BlockIQ4xs>(data)),
+                GgmlDType::IQ3S => cuda::load_quantized(d, as_t_slice::<BlockIQ3s>(data)),
+                GgmlDType::IQ3XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ3xxs>(data)),
+                GgmlDType::IQ2S => cuda::load_quantized(d, as_t_slice::<BlockIQ2s>(data)),
+                GgmlDType::IQ2XS => cuda::load_quantized(d, as_t_slice::<BlockIQ2xs>(data)),
+                GgmlDType::IQ2XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
+                GgmlDType::IQ1M => cuda::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
             Device::Vulkan(d) => Ok(Self::Vulkan(vulkan::QVulkanStorage::from_data(
@@ -394,6 +409,12 @@ pub enum GgmlDType {
     Q8K,
     IQ4NL,
     IQ4XS,
+    IQ3S,
+    IQ3XXS,
+    IQ2S,
+    IQ2XS,
+    IQ2XXS,
+    IQ1M,
 }
 
 impl GgmlDType {
@@ -415,6 +436,12 @@ impl GgmlDType {
             15 => Self::Q8K,
             20 => Self::IQ4NL,
             23 => Self::IQ4XS,
+            16 => Self::IQ2XXS,
+            17 => Self::IQ2XS,
+            18 => Self::IQ3XXS,
+            21 => Self::IQ3S,
+            22 => Self::IQ2S,
+            29 => Self::IQ1M,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             30 => Self::BF16,
             _ => crate::bail!("unknown dtype for tensor {u}"),
@@ -440,6 +467,12 @@ impl GgmlDType {
             Self::Q8K => 15,
             Self::IQ4NL => 20,
             Self::IQ4XS => 23,
+            Self::IQ3S => 21,
+            Self::IQ3XXS => 18,
+            Self::IQ2S => 22,
+            Self::IQ2XS => 17,
+            Self::IQ2XXS => 16,
+            Self::IQ1M => 29,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             Self::BF16 => 30,
         }
@@ -470,6 +503,21 @@ impl GgmlDType {
                 BlockIQ4xs::zeros();
                 elem_count / BlockIQ4xs::BLCK_SIZE
             ]),
+            Self::IQ3S => owned(vec![BlockIQ3s::zeros(); elem_count / BlockIQ3s::BLCK_SIZE]),
+            Self::IQ3XXS => owned(vec![
+                BlockIQ3xxs::zeros();
+                elem_count / BlockIQ3xxs::BLCK_SIZE
+            ]),
+            Self::IQ2S => owned(vec![BlockIQ2s::zeros(); elem_count / BlockIQ2s::BLCK_SIZE]),
+            Self::IQ2XS => owned(vec![
+                BlockIQ2xs::zeros();
+                elem_count / BlockIQ2xs::BLCK_SIZE
+            ]),
+            Self::IQ2XXS => owned(vec![
+                BlockIQ2xxs::zeros();
+                elem_count / BlockIQ2xxs::BLCK_SIZE
+            ]),
+            Self::IQ1M => owned(vec![BlockIQ1m::zeros(); elem_count / BlockIQ1m::BLCK_SIZE]),
             Self::BF16 => owned(vec![bf16::zeros(); elem_count]),
         }
     }
@@ -493,6 +541,12 @@ impl GgmlDType {
             Self::Q8K => owned(as_t_slice::<BlockQ8K>(data).to_vec()),
             Self::IQ4NL => owned(as_t_slice::<BlockIQ4nl>(data).to_vec()),
             Self::IQ4XS => owned(as_t_slice::<BlockIQ4xs>(data).to_vec()),
+            Self::IQ3S => owned(as_t_slice::<BlockIQ3s>(data).to_vec()),
+            Self::IQ3XXS => owned(as_t_slice::<BlockIQ3xxs>(data).to_vec()),
+            Self::IQ2S => owned(as_t_slice::<BlockIQ2s>(data).to_vec()),
+            Self::IQ2XS => owned(as_t_slice::<BlockIQ2xs>(data).to_vec()),
+            Self::IQ2XXS => owned(as_t_slice::<BlockIQ2xxs>(data).to_vec()),
+            Self::IQ1M => owned(as_t_slice::<BlockIQ1m>(data).to_vec()),
             Self::BF16 => owned(as_t_slice::<bf16>(data).to_vec()),
         }
     }
@@ -521,6 +575,12 @@ impl GgmlDType {
             Self::Q8K => mapped_blocks::<BlockQ8K>(map, range),
             Self::IQ4NL => mapped_blocks::<BlockIQ4nl>(map, range),
             Self::IQ4XS => mapped_blocks::<BlockIQ4xs>(map, range),
+            Self::IQ3S => mapped_blocks::<BlockIQ3s>(map, range),
+            Self::IQ3XXS => mapped_blocks::<BlockIQ3xxs>(map, range),
+            Self::IQ2S => mapped_blocks::<BlockIQ2s>(map, range),
+            Self::IQ2XS => mapped_blocks::<BlockIQ2xs>(map, range),
+            Self::IQ2XXS => mapped_blocks::<BlockIQ2xxs>(map, range),
+            Self::IQ1M => mapped_blocks::<BlockIQ1m>(map, range),
             Self::BF16 => mapped_blocks::<bf16>(map, range),
         }
     }
@@ -546,6 +606,12 @@ impl GgmlDType {
             Self::Q8K => std::mem::size_of::<BlockQ8K>(),
             Self::IQ4NL => std::mem::size_of::<BlockIQ4nl>(),
             Self::IQ4XS => std::mem::size_of::<BlockIQ4xs>(),
+            Self::IQ3S => std::mem::size_of::<BlockIQ3s>(),
+            Self::IQ3XXS => std::mem::size_of::<BlockIQ3xxs>(),
+            Self::IQ2S => std::mem::size_of::<BlockIQ2s>(),
+            Self::IQ2XS => std::mem::size_of::<BlockIQ2xs>(),
+            Self::IQ2XXS => std::mem::size_of::<BlockIQ2xxs>(),
+            Self::IQ1M => std::mem::size_of::<BlockIQ1m>(),
         }
     }
 
@@ -563,7 +629,19 @@ impl GgmlDType {
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => k_quants::QK_K,
             Self::IQ4NL => iq_quants::QK4_NL,
             Self::IQ4XS => k_quants::QK_K,
+            Self::IQ3S | Self::IQ3XXS | Self::IQ2S | Self::IQ2XS | Self::IQ2XXS | Self::IQ1M => {
+                k_quants::QK_K
+            }
         }
+    }
+
+    /// Whether blocks of this type only come from files: there is no quantizer for it here, and quantizing to it is an
+    /// error.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::IQ3S | Self::IQ3XXS | Self::IQ2S | Self::IQ2XS | Self::IQ2XXS | Self::IQ1M
+        )
     }
 }
 
@@ -848,6 +926,13 @@ impl std::fmt::Debug for QTensor {
     }
 }
 
+fn check_quantizes(dtype: GgmlDType) -> Result<()> {
+    if dtype.is_read_only() {
+        crate::bail!("{dtype:?} has no quantizer: its tensors are read from files")
+    }
+    Ok(())
+}
+
 fn check_shape(shape: &Shape, block_size: usize) -> Result<()> {
     let dims = shape.dims();
     if dims.is_empty() {
@@ -876,6 +961,7 @@ impl QTensor {
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
         let shape = src.shape();
         let block_size = dtype.block_size();
+        check_quantizes(dtype)?;
         check_shape(shape, block_size)?;
         // force_contiguous (not contiguous) always copies, so a non-zero layout
         // offset (e.g. from narrow().contiguous() on an already-contiguous
@@ -919,6 +1005,7 @@ impl QTensor {
 
         let shape = src.shape();
         let block_size = dtype.block_size();
+        check_quantizes(dtype)?;
         check_shape(shape, block_size)?;
         // force_contiguous (not contiguous) always copies, resolving a non-zero
         // layout offset before the raw storage reaches the quantizer, which
@@ -968,6 +1055,7 @@ impl QTensor {
         }
         let shape = src.shape();
         let block_size = dtype.block_size();
+        check_quantizes(dtype)?;
         check_shape(shape, block_size)?;
         // force_contiguous (not contiguous) always copies, resolving a non-zero
         // layout offset before the raw storage reaches the quantizer, which
@@ -1003,6 +1091,7 @@ impl QTensor {
         }
         let shape = src.shape();
         let block_size = dtype.block_size();
+        check_quantizes(dtype)?;
         check_shape(shape, block_size)?;
         // force_contiguous (not contiguous) always copies, resolving a non-zero
         // layout offset before the raw storage reaches the quantizer, which

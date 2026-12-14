@@ -195,6 +195,30 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockIQ4xs> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIQ4xs::to_float(&vec, &mut out);
             }
+            GgmlDType::IQ3S => {
+                let vec: Vec<crate::quantized::BlockIQ3s> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ3s::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ3XXS => {
+                let vec: Vec<crate::quantized::BlockIQ3xxs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ3xxs::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2S => {
+                let vec: Vec<crate::quantized::BlockIQ2s> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2s::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2XS => {
+                let vec: Vec<crate::quantized::BlockIQ2xs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2xs::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2XXS => {
+                let vec: Vec<crate::quantized::BlockIQ2xxs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2xxs::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ1M => {
+                let vec: Vec<crate::quantized::BlockIQ1m> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ1m::to_float(&vec, &mut out);
+            }
         }
 
         let buffer = self
@@ -682,6 +706,12 @@ fn metal_kernel_dtype(value: GgmlDType) -> candle_metal_kernels::GgmlDType {
         GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
         GgmlDType::IQ4NL => candle_metal_kernels::GgmlDType::IQ4NL,
         GgmlDType::IQ4XS => candle_metal_kernels::GgmlDType::IQ4XS,
+        GgmlDType::IQ3S => candle_metal_kernels::GgmlDType::IQ3S,
+        GgmlDType::IQ3XXS => candle_metal_kernels::GgmlDType::IQ3XXS,
+        GgmlDType::IQ2S => candle_metal_kernels::GgmlDType::IQ2S,
+        GgmlDType::IQ2XS => candle_metal_kernels::GgmlDType::IQ2XS,
+        GgmlDType::IQ2XXS => candle_metal_kernels::GgmlDType::IQ2XXS,
+        GgmlDType::IQ1M => candle_metal_kernels::GgmlDType::IQ1M,
     }
 }
 

@@ -79,6 +79,12 @@ fn format_kernels(dtype: GgmlDType) -> Result<FormatKernels, MetalKernelError> {
         GgmlDType::Q6K => entry!("q6_K", 2, 32, 2),
         GgmlDType::IQ4NL => entry!("iq4_nl", 4, 16, 4),
         GgmlDType::IQ4XS => entry!("iq4_xs", 4, 16, 4),
+        GgmlDType::IQ3S => entry!("iq3_s", 4, 16, 8),
+        GgmlDType::IQ3XXS => entry!("iq3_xxs", 4, 16, 8),
+        GgmlDType::IQ2S => entry!("iq2_s", 4, 16, 8),
+        GgmlDType::IQ2XS => entry!("iq2_xs", 4, 16, 8),
+        GgmlDType::IQ2XXS => entry!("iq2_xxs", 4, 16, 8),
+        GgmlDType::IQ1M => entry!("iq1_m", 4, 16, 8),
         GgmlDType::F16 => entry!("f16", 32, 1, 1),
         GgmlDType::F32 => entry!("f32", 32, 1, 1),
         GgmlDType::BF16 | GgmlDType::Q8_1 | GgmlDType::Q8K => {
