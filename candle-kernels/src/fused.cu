@@ -217,17 +217,21 @@ extern "C" __global__ void add_gated_f32(const float *base, const float *y, cons
 }
 
 // Per-head RMS norms of queries and keys, then GPT-NeoX rotary embedding over each head's first `rot` dims (pairs i
-// and i + rot/2) at positions pos0 + t. qg is (T, H, 2D), each head's query then its gate; k is (T, Hk, D). Writes q
-// (T, H, D) and k_out (T, Hk, D). One block of D threads per (token, head), queries' heads first.
-extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, const float *q_norm, const float *k_norm,
-                                            const float *inv_freq, float *q, float *k_out, int T, int H, int Hk, int D,
-                                            int rot, int pos0, float eps) {
+// and i + rot/2). q_in is (T, H, QS), each head's query first in its QS values (its gate after it, with 2D of them); k
+// is (T, Hk, D). Writes q (T, H, D) and k_out (T, Hk, D). One block of D threads per (token, head), queries' heads
+// first. The angles are positions pos0 + t by `fa`, the inverse frequencies (rot/2), or when GIVEN their cosines `fa`
+// and sines `fb`, (T, rot/2) each.
+template <bool GIVEN>
+__device__ __forceinline__ void qk_norm_rope(const float *q_in, const float *k, const float *q_norm,
+                                             const float *k_norm, const float *fa, const float *fb, float *q,
+                                             float *k_out, int T, int H, int Hk, int D, int QS, int rot, int pos0,
+                                             float eps) {
     const int b = blockIdx.x;
     const int j = threadIdx.x;
     const bool is_q = b < T * H;
     const int t = is_q ? b / H : (b - T * H) / Hk;
     const int head = is_q ? b % H : (b - T * H) % Hk;
-    const float x = is_q ? qg[((size_t)t * H + head) * 2 * D + j] : k[((size_t)t * Hk + head) * D + j];
+    const float x = is_q ? q_in[((size_t)t * H + head) * QS + j] : k[((size_t)t * Hk + head) * D + j];
     __shared__ float red[32];
     __shared__ float y[1024];
     float sq = x * x;
@@ -255,8 +259,15 @@ extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, con
     const int half = rot / 2;
     if (j < rot) {
         const int i = j < half ? j : j - half;
-        const float angle = (float)(pos0 + t) * inv_freq[i];
-        const float c = cosf(angle), s = sinf(angle);
+        float c, s;
+        if (GIVEN) {
+            c = fa[(size_t)t * half + i];
+            s = fb[(size_t)t * half + i];
+        } else {
+            const float angle = (float)(pos0 + t) * fa[i];
+            c = cosf(angle);
+            s = sinf(angle);
+        }
         out = j < half ? y[j] * c - y[j + half] * s : y[j - half] * s + y[j] * c;
     }
     if (is_q) {
@@ -264,6 +275,21 @@ extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, con
     } else {
         k_out[((size_t)t * Hk + head) * D + j] = out;
     }
+}
+
+// At positions pos0 + t, the queries with their gates: qg (T, H, 2D).
+extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, const float *q_norm, const float *k_norm,
+                                            const float *inv_freq, float *q, float *k_out, int T, int H, int Hk, int D,
+                                            int rot, int pos0, float eps) {
+    qk_norm_rope<false>(qg, k, q_norm, k_norm, inv_freq, nullptr, q, k_out, T, H, Hk, D, 2 * D, rot, pos0, eps);
+}
+
+// With each token's angles given (a batch's padded positions, an image's three-part ones): cos and sin (T, rot/2).
+extern "C" __global__ void qk_norm_rope_cos_sin_f32(const float *q_in, const float *k, const float *q_norm,
+                                                    const float *k_norm, const float *cos, const float *sin, float *q,
+                                                    float *k_out, int T, int H, int Hk, int D, int QS, int rot,
+                                                    float eps) {
+    qk_norm_rope<true>(q_in, k, q_norm, k_norm, cos, sin, q, k_out, T, H, Hk, D, QS, rot, 0, eps);
 }
 
 // A cache element as f32, and back.

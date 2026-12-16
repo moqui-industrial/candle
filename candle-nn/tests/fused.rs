@@ -274,9 +274,9 @@ fn attention_of(
     close(&q, &q_want, "qk_norm_rope q")?;
     close(&kr, &k_want, "qk_norm_rope k")?;
 
-    // The same with the angles given (their cos and sin, from the CPU), the queries with their gates and without (on
-    // the CPU and Vulkan, which have it).
-    if device.is_cpu() || device.is_vulkan() {
+    // The same with the angles given (their cos and sin, from the CPU), the queries with their gates and without (Metal
+    // does not have it).
+    if !device.is_metal() {
         use candle_nn::fused::qk_norm_rope_cos_sin;
         let cpu = &Device::Cpu;
         let pos = Tensor::arange(pos0 as u32, (pos0 + t) as u32, cpu)?.to_dtype(DType::F32)?;

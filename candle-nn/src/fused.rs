@@ -1389,8 +1389,8 @@ impl candle::CustomOp2 for QkNormRope {
 /// of the queries in `q` `(T, heads * head_dim)` (or `(T, heads * 2 * head_dim)`, each head's query then its gate) and
 /// of `k` `(T, kv_heads * head_dim)`, then GPT-NeoX rotary embedding over each head's first `rot` dims, token `t`'s pair
 /// `i` turned by `cos[t][i]` and `sin[t][i]` (`cos` and `sin` `(T, rot / 2)`), as a decoder layer whose angles were
-/// computed for it (a batch's padded positions) has them. Returns `q` `(T, heads, head_dim)` and `k` `(T, kv_heads,
-/// head_dim)`. On the CPU and Vulkan.
+/// computed for it (a batch's padded positions, an image's three-part ones) has them. Returns `q` `(T, heads, head_dim)`
+/// and `k` `(T, kv_heads, head_dim)`. On the CPU, CUDA and Vulkan.
 #[allow(clippy::too_many_arguments)]
 pub fn qk_norm_rope_cos_sin(
     q: &Tensor,
@@ -1574,6 +1574,82 @@ impl candle::CustomOp2 for QkNormRopeCosSin {
         crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
             self.cpu_fwd(&c[0], l1, &c[1], l2)
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let what = "qk_norm_rope_cos_sin";
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        } = self.shape;
+        if !d.is_multiple_of(32) {
+            candle::bail!("{what}: heads of {d}, not a multiple of 32")
+        }
+        let t = self.t;
+        let dev = s1.device.clone();
+        let (q, k) = (gpu::view(s1, l1, what)?, gpu::view(s2, l2, what)?);
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (c_s, c_l) = self.cos.storage_and_layout();
+        let (s_s, s_l) = self.sin.storage_and_layout();
+        let (qn, kn, cos, sin) = (
+            gpu::held(&qn_s, qn_l, what)?,
+            gpu::held(&kn_s, kn_l, what)?,
+            gpu::held(&c_s, c_l, what)?,
+            gpu::held(&s_s, s_l, what)?,
+        );
+        let n = t * (heads + kv_heads) * d;
+        // SAFETY: the kernel writes every query and key element.
+        let dst = unsafe { dev.alloc::<f32>(n)? };
+        let (qo, ko) = (dst.slice(0..t * heads * d), dst.slice(t * heads * d..n));
+        let func = dev.get_or_load_func("qk_norm_rope_cos_sin_f32", &kernels::FUSED)?;
+        let (t_i, h_i, hk_i, d_i, qs_i, r_i) = (
+            t as i32,
+            heads as i32,
+            kv_heads as i32,
+            d as i32,
+            self.qs as i32,
+            rot as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&q);
+        b.arg(&k);
+        b.arg(&qn);
+        b.arg(&kn);
+        b.arg(&cos);
+        b.arg(&sin);
+        b.arg(&qo);
+        b.arg(&ko);
+        b.arg(&t_i);
+        b.arg(&h_i);
+        b.arg(&hk_i);
+        b.arg(&d_i);
+        b.arg(&qs_i);
+        b.arg(&r_i);
+        b.arg(&self.eps);
+        let cfg = LaunchConfig {
+            grid_dim: ((t * (heads + kv_heads)) as u32, 1, 1),
+            block_dim: (d as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(dst, dev),
+            Shape::from(n),
+        ))
     }
 }
 
