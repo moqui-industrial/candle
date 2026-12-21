@@ -43,6 +43,24 @@ fn fits(n: usize) -> bool {
     u32::try_from(n).is_ok()
 }
 
+/// A single decoded token only launches one workgroup per query head. Split long rows to
+/// expose enough parallel work, using fewer splits as more queries are verified together.
+/// Each scratch row holds D unnormalized values, a maximum and sum, padded to four floats.
+fn decode_splits(t: usize, heads: usize, d: usize, past: usize, selected: usize) -> usize {
+    const MAX_FLOATS: usize = (4 << 20) / std::mem::size_of::<f32>();
+    let keys = if selected == 0 { past } else { selected };
+    if !(1..=16).contains(&t) || heads == 0 || keys < 1024 {
+        return 1;
+    }
+    let rows = t * heads;
+    1024usize
+        .div_ceil(rows)
+        .max(keys.div_ceil(16384))
+        .min(keys / 256)
+        .min(MAX_FLOATS / rows / (d + 4))
+        .clamp(1, 32)
+}
+
 /// The shapes of [`VulkanStorage::qk_norm_rope`]: `heads` query heads and `kv_heads` key heads of `head_dim` for `t`
 /// tokens at positions `pos0..`, rotary over the first `rot` dims of each.
 #[derive(Debug, Clone, Copy)]
@@ -958,11 +976,22 @@ impl VulkanStorage {
             return Ok(None);
         };
         let lanes = lanes as usize;
-        let slots = (256 / lanes).clamp(1, 8);
-        if hk == 0 || heads % hk != 0 || d % lanes != 0 || d / lanes > 32 || pos0 + t > cap {
+        let caps = &self.inner().caps;
+        let block = caps
+            .max_workgroup_invocations
+            .min(caps.max_workgroup_size_x)
+            .min(caps.max_subgroup_workgroup)
+            .min(256);
+        let slots = (block as usize / lanes).min(8);
+        if slots == 0
+            || hk == 0
+            || heads % hk != 0
+            || d % lanes != 0
+            || d / lanes > 32
+            || pos0 + t > cap
+        {
             return Ok(None);
         }
-        let caps = &self.inner().caps;
         if 4 * slots * d + 8 * slots + 1024 > caps.max_shared as usize || !fits(t * heads * d) {
             return Ok(None);
         }
@@ -979,12 +1008,6 @@ impl VulkanStorage {
             .u(c_off)
             .u(g_off)
             .u(sel_off);
-        let specs = [
-            (lanes * slots) as u32,
-            lanes as u32,
-            slots as u32,
-            (d / lanes) as u32,
-        ];
         let bufs = [
             &self.buffer,
             &cache.0.buffer,
@@ -992,6 +1015,76 @@ impl VulkanStorage {
             sel_buf,
             &out.buffer,
         ];
+        // Each 16-head group shares a KV row, including on sparse prompts.
+        // Keep f32 queries and weights for decode and small verification batches.
+        if t >= 32
+            && heads / hk == 16
+            && d == 128
+            && matches!(lanes, 16 | 32 | 64)
+            && caps.coopmat_f16 == Some([16, 16, 16])
+            && caps.max_shared >= 8192
+            && cache.0.dtype == DType::F16
+            && c_off % 8 == 0
+        {
+            let grouped = "attention_gqa_f16";
+            if self
+                .run_fused(grouped, &[lanes as u32], &bufs, push.clone(), t * hk)?
+                .is_some()
+            {
+                return Ok(Some(out));
+            }
+        }
+        let specs = [
+            (lanes * slots) as u32,
+            lanes as u32,
+            slots as u32,
+            (d / lanes) as u32,
+        ];
+        let rows = t * heads;
+        let splits = decode_splits(t, heads, d, pos0, n_sel);
+        if splits > 1 && caps.max_bindings >= 5 && block >= 128 {
+            let inner = self.inner();
+            if let (Some(first), Some(reduce), Some([x, y])) = (
+                inner.kernel(name),
+                inner.kernel("attention_gated_reduce_f32"),
+                self.device.grid(rows),
+            ) {
+                let Ok(partial) = self
+                    .device
+                    .alloc_storage(rows * splits * (d + 4), DType::F32)
+                else {
+                    return Ok(self
+                        .run_fused(name, &specs, &bufs, push, rows)?
+                        .map(|()| out));
+                };
+                inner.dispatch_with(
+                    first,
+                    &specs,
+                    &[
+                        &self.buffer,
+                        &cache.0.buffer,
+                        &qg.0.buffer,
+                        sel_buf,
+                        &partial.buffer,
+                    ],
+                    &push.0,
+                    [x, y, splits as u32],
+                )?;
+                let merge = Push::default()
+                    .u(rows as u32)
+                    .u(d as u32)
+                    .u(splits as u32)
+                    .u(g_off);
+                inner.dispatch_with(
+                    reduce,
+                    &[],
+                    &[&partial.buffer, &qg.0.buffer, &out.buffer],
+                    &merge.0,
+                    [x, y, 1],
+                )?;
+                return Ok(Some(out));
+            }
+        }
         Ok(self
             .run_fused(name, &specs, &bufs, push, t * heads)?
             .map(|()| out))

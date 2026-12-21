@@ -7,6 +7,8 @@
 //
 // A workgroup a (head, token), of NSLOT subgroups of L lanes (the subgroup size); each subgroup takes every NSLOT-th
 // position with an online softmax, and they are merged at the end. A lane holds DPL = D / L consecutive dims.
+// For a long decode the z dimension splits the cache into disjoint ranges. Keep each
+// range the same across heads and queries for cache locality; only the last range has a causal edge.
 
 #include "fused.glsl"
 
@@ -58,10 +60,14 @@ void main() {
     }
     const uint keys = p.cache_off + kvh * p.cap * D + lane * DPL;
     const uint values = p.cache_off + (p.hk + kvh) * p.cap * D + lane * DPL;
-    const uint n = p.n_sel > 0 ? p.n_sel : p.pos0 + t + 1;
+    const uint splits = gl_NumWorkGroups.z;
+    const uint part = gl_WorkGroupID.z;
+    const uint span = splits > 1 ? (p.n_sel > 0 ? p.n_sel : p.pos0) / splits : 0;
+    const uint n = part + 1 < splits ? (part + 1) * span
+                                    : (p.n_sel > 0 ? p.n_sel : p.pos0 + t + 1);
     float m = LOWEST;
     float l = 0.0;
-    for (uint jj = slot; jj < n; jj += NSLOT) {
+    for (uint jj = part * span + slot; jj < n; jj += NSLOT) {
         // the same for the whole subgroup
         const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.n_sel + jj] : jj;
         if (j == 0xffffffffu) {
@@ -99,11 +105,20 @@ void main() {
         total += ml[w].y * by[w];
     }
     const uint gate = p.qg_off + (t * p.h + h) * 2 * D + D;
+    const uint base = (wg * splits + part) * (D + 4);
+    if (splits > 1 && gl_LocalInvocationID.x == 0) {
+        o[base + D] = big;
+        o[base + D + 1] = total;
+    }
     for (uint d = gl_LocalInvocationID.x; d < D; d += gl_WorkGroupSize.x) {
         float acc_d = 0.0;
         for (uint w = 0; w < NSLOT; w++) {
             acc_d += acc_of[w * D + d] * by[w];
         }
-        o[(t * p.h + h) * D + d] = acc_d / total * sigmoid_f(qg[gate + d]);
+        if (splits > 1) {
+            o[base + d] = acc_d;
+        } else {
+            o[wg * D + d] = acc_d / total * sigmoid_f(qg[gate + d]);
+        }
     }
 }

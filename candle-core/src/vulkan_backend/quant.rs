@@ -22,6 +22,32 @@ const MAX_GROUPS_Y: usize = 65535;
 /// The tiled product's step along K (mul_mm_q.comp's BK): a block of the 32-value types.
 const QMM_BK: u32 = 32;
 
+/// For a short Q4_K verification batch, the usual 32-by-32 tile spends at least
+/// half its multiplies on padding. Use ggml's narrow KHR tile instead: two
+/// subgroups each compute 16 output channels by 16 tokens. The K loop, f16
+/// shared operands and f32 accumulators are unchanged.
+fn dense_coopmat_tile(
+    t: &str,
+    tokens: usize,
+    regular: Tile,
+    usable: impl Fn(&Tile) -> bool,
+) -> Option<Tile> {
+    if t == "q4_k" && tokens > MAT_VEC_MAX_ROWS && tokens <= 16 && regular.warp == 32 {
+        let narrow = Tile {
+            block: 2 * regular.warp,
+            bm: 32,
+            bn: 16,
+            wm: 16,
+            wn: 16,
+            ..regular
+        };
+        if usable(&narrow) {
+            return Some(narrow);
+        }
+    }
+    usable(&regular).then_some(regular)
+}
+
 /// The kernels' name for a GGML type with quantized kernels.
 pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
     Some(match dtype {
@@ -325,16 +351,12 @@ impl VulkanStorage {
             tile.bk = QMM_BK;
             tile
         };
-        let cooperative = caps
-            .coopmat_f16
-            .and_then(|shape| {
-                let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
-                Some((
-                    kernel,
-                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1)),
-                ))
-            })
-            .filter(|(_, tile)| usable(tile, true));
+        let cooperative = caps.coopmat_f16.and_then(|shape| {
+            let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
+            let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1));
+            let tile = dense_coopmat_tile(t, m, regular, |tile| usable(tile, true))?;
+            Some((kernel, tile))
+        });
         let (kernel, tile) = match cooperative {
             Some(c) => c,
             None => {
@@ -1004,5 +1026,56 @@ fn mat_vec_grid(n: usize, rows: u32, max_x: usize) -> (u32, u32) {
         (groups as u32, 1)
     } else {
         (groups.div_ceil(64) as u32, 64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_q4k_tile_only_for_short_cooperative_products() {
+        for shape in [[16, 16, 16], [16, 16, 8], [8, 8, 16]] {
+            for tokens in [8, 9, 15, 16, 17, 32, 512] {
+                let mut base = coopmat_tile(shape, 32, 6656, tokens, 1);
+                base.bk = QMM_BK;
+                let tile = dense_coopmat_tile("q4_k", tokens, base, |t| t.is_valid(true)).unwrap();
+                assert_eq!([tile.tm, tile.tn, tile.tk], shape);
+                assert_eq!(tile.bk, QMM_BK);
+                if (9..=16).contains(&tokens) {
+                    assert_eq!((tile.bm, tile.bn, tile.wm, tile.wn), (32, 16, 16, 16));
+                    assert_eq!(tile.block, 64);
+                } else {
+                    assert_eq!(
+                        (tile.bm, tile.bn, tile.block),
+                        (base.bm, base.bn, base.block)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_q4k_tile_keeps_the_regular_and_scalar_fallbacks() {
+        for warp in [8, 32, 64] {
+            let mut base = coopmat_tile([16, 16, 16], warp, 6656, 16, 1);
+            base.bk = QMM_BK;
+            let limited = |t: &Tile| t.block <= warp && t.is_valid(true);
+            assert_eq!(
+                dense_coopmat_tile("q4_k", 16, base, limited).unwrap().bn,
+                32
+            );
+            assert!(dense_coopmat_tile("q4_k", 16, base, |_| false).is_none());
+            assert_eq!(
+                dense_coopmat_tile("q6_k", 16, base, |_| true).unwrap().bn,
+                32
+            );
+            if warp != 32 {
+                assert_eq!(
+                    dense_coopmat_tile("q4_k", 16, base, |_| true).unwrap().bn,
+                    32
+                );
+            }
+        }
     }
 }

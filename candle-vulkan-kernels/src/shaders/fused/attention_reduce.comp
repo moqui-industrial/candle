@@ -1,0 +1,42 @@
+#version 450
+// Merge the online-softmax states of attention.comp in f32. Padding-only splits have zero weight.
+// One workgroup per (query, head); normalize and apply the gate only after merging.
+
+#include "fused.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform Params {
+    uint rows;
+    uint d;
+    uint splits;
+    uint qg_off;
+} p;
+
+layout(binding = 0) readonly buffer Partials { float partials[]; };
+layout(binding = 1) readonly buffer G { float qg[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+void main() {
+    const uint row = workgroup_index();
+    if (row >= p.rows) {
+        return;
+    }
+    const uint stride = p.d + 4;
+    const uint base = row * p.splits * stride;
+    float big = LOWEST;
+    for (uint i = 0; i < p.splits; ++i) {
+        big = max(big, partials[base + i * stride + p.d]);
+    }
+    const uint gate = p.qg_off + (2 * row + 1) * p.d;
+    for (uint d = gl_LocalInvocationID.x; d < p.d; d += gl_WorkGroupSize.x) {
+        float acc = 0.0;
+        float total = 0.0;
+        for (uint i = 0; i < p.splits; ++i) {
+            const uint start = base + i * stride;
+            const float by = exp(partials[start + p.d] - big);
+            acc += by * partials[start + d];
+            total += by * partials[start + p.d + 1];
+        }
+        o[row * p.d + d] = acc / total * sigmoid_f(qg[gate + d]);
+    }
+}

@@ -413,6 +413,17 @@ fn variants() -> Vec<Variant> {
                 .need(exts),
         );
     }
+    v.push(
+        Variant::new("attention_gqa_f16".into(), "fused/attention_gqa.comp")
+            .define("A_KIND=K_F16")
+            .define("NATIVE_F16")
+            .need(EXT_16BIT)
+            .requires("GL_KHR_cooperative_matrix"),
+    );
+    v.push(Variant::new(
+        "attention_gated_reduce_f32".into(),
+        "fused/attention_reduce.comp",
+    ));
     // Attention of a few queries over a key/value cache, in two passes.
     v.push(Variant::new("sdpa_vec_split_f32".into(), "sdpa_vec.comp").define("SPLIT"));
     v.push(Variant::new("sdpa_vec_reduce_f32".into(), "sdpa_vec.comp").define("REDUCE"));

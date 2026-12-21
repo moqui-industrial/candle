@@ -1,0 +1,140 @@
+#version 450
+// Gated prompt attention for GQA16, D=128. One subgroup handles the 16 query heads of
+// a single token that share one KV head. This works even when each token selects a
+// different set of keys. As in sdpa_flash_cm.comp (see LICENSE-ggml), use f16 operands,
+// f32 dot products and online softmax, and discover the accumulator layout at runtime.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "fused.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint h;
+    uint hk;
+    uint cap;
+    uint pos0;
+    uint n_sel;
+    float scale;
+    uint q_off;
+    uint cache_off;
+    uint qg_off;
+    uint sel_off;
+} p;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer C { A_T cache[]; };
+layout(binding = 2) readonly buffer G { float qg[]; };
+layout(binding = 3) readonly buffer S { uint sel[]; };
+layout(binding = 4) writeonly buffer O { float o[]; };
+
+const uint D = 128;
+const uint STRIDE = D + 8;
+shared float16_t tile[16 * STRIDE];
+shared float scores[16 * 24];
+shared float16_t prob[16 * 24];
+shared uint index_s[16];
+shared float alpha[16], denom[16];
+
+void load_tile(uint base) {
+    for (uint i = gl_LocalInvocationIndex; i < 16 * D; i += gl_WorkGroupSize.x) {
+        uint j = index_s[i / D];
+        float x = j < p.cap ? A_LOAD(cache[base + j * D + i % D]) : 0.0;
+        tile[i / D * STRIDE + i % D] = float16_t(x);
+    }
+}
+
+void main() {
+    uint t = workgroup_index() / p.hk;
+    uint kvh = workgroup_index() % p.hk;
+    if (t >= p.t) return;
+    uint head = t * p.h + kvh * 16;
+    uint tid = gl_LocalInvocationIndex;
+    uint n = p.n_sel > 0 ? p.n_sel : p.pos0 + t + 1;
+    for (uint i = tid; i < 16 * D; i += gl_WorkGroupSize.x)
+        tile[i / D * STRIDE + i % D] = float16_t(q[p.q_off + head * D + i]);
+    for (uint i = tid; i < 256; i += gl_WorkGroupSize.x)
+        scores[i] = float(i);
+    barrier();
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> where;
+    coopMatLoad(where, scores, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qf[D / 16];
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[D / 16];
+    [[unroll]] for (uint d = 0; d < D / 16; d++) {
+        coopMatLoad(qf[d], tile, d * 16, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    float m = LOWEST;
+    float l = 0.0;
+    for (uint j0 = 0; j0 < n; j0 += 16) {
+        barrier();
+        if (tid < 16) {
+            uint j = j0 + tid;
+            index_s[tid] = j >= n ? 0xffffffffu :
+                (p.n_sel > 0 ? sel[p.sel_off + t * n + j] : j);
+        }
+        barrier();
+        // Consecutive rows (including a complete sliding window) can be
+        // loaded directly. Holes and partial tiles need zero filling.
+        uint first = index_s[0];
+        bool direct = subgroupMin(uint(tid >= 16 || index_s[tid % 16] == first + tid)) != 0
+            && first < p.cap && p.cap - first >= 16;
+        if (!direct) load_tile(p.cache_off + kvh * p.cap * D);
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint d = 0; d < D / 16; d++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kf;
+            if (direct)
+                coopMatLoad(kf, cache, p.cache_off + (kvh * p.cap + first) * D + d * 16, D, gl_CooperativeMatrixLayoutColumnMajor);
+            else
+                coopMatLoad(kf, tile, d * 16, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            s = coopMatMulAdd(qf[d], kf, s);
+        }
+        coopMatStore(s, scores, 0, 24, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (tid < 16) {
+            float mx = m;
+            float row[16];
+            [[unroll]] for (uint i = 0; i < 16; i++) {
+                row[i] = scores[tid * 24 + i] * p.scale;
+                if (index_s[i] < p.cap) mx = max(mx, row[i]);
+            }
+            float a = exp(m - mx);
+            l *= a;
+            [[unroll]] for (uint i = 0; i < 16; i++) {
+                float w = index_s[i] < p.cap ? exp(row[i] - mx) : 0.0;
+                l += w;
+                prob[tid * 24 + i] = float16_t(w);
+            }
+            alpha[tid] = a;
+            denom[tid] = l;
+            m = mx;
+        }
+        if (!direct) load_tile(p.cache_off + (p.hk + kvh) * p.cap * D);
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pf;
+        coopMatLoad(pf, prob, 0, 24, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint d = 0; d < D / 16; d++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vf;
+            if (direct)
+                coopMatLoad(vf, cache, p.cache_off + ((p.hk + kvh) * p.cap + first) * D + d * 16, D, gl_CooperativeMatrixLayoutRowMajor);
+            else
+                coopMatLoad(vf, tile, d * 16, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint e = 0; e < acc[d].length(); e++)
+                acc[d][e] *= alpha[uint(where[e]) / 16];
+            acc[d] = coopMatMulAdd(pf, vf, acc[d]);
+        }
+    }
+    [[unroll]] for (uint d = 0; d < D / 16; d++) {
+        [[unroll]] for (uint e = 0; e < acc[d].length(); e++) {
+            uint h = uint(where[e]) / 16;
+            uint x = d * 16 + uint(where[e]) % 16;
+            float g = qg[p.qg_off + (head + h) * 2 * D + D + x];
+            o[(head + h) * D + x] = acc[d][e] * sigmoid_f(g) / max(denom[h], 1.0);
+        }
+    }
+}

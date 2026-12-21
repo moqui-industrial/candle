@@ -166,6 +166,26 @@ fn products_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// A narrow Q4_K verification batch at Glimmer's hidden width. Cover a partial
+/// output tile, the last full column tile and the switch back to a wider tile.
+#[test]
+fn narrow_q4k_products() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (n, k) = (65, 6656);
+    let (cpu, gpu) = weights(GgmlDType::Q4K, &[n, k], 71, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    for m in [15, 16, 17] {
+        let x = pseudo_random(&[m, k], 72)?;
+        let before = vulkan::fallback_counts();
+        let got = mm.forward(&x.to_device(&device)?)?;
+        no_fallbacks(&before, "narrow Q4_K");
+        let err = relative_error(&reference(&cpu, &x)?, &got)?;
+        assert!(err < 1e-3, "Q4_K {m}x{k} by {n}: {err}");
+    }
+    Ok(())
+}
+
 /// The product with a residual added (`QMatMul::forward_add`): in one dispatch for a few rows, the product and then
 /// the sum for many, against the CPU's product plus the residual; batched input (b, t, k).
 #[test]
