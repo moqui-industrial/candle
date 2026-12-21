@@ -29,6 +29,7 @@ layout(push_constant) uniform Params {
     uint cache_off;
     uint qg_off;
     uint sel_off;
+    uint sel_stride;
 } p;
 
 layout(binding = 0) readonly buffer Q { float q[]; };
@@ -69,7 +70,7 @@ void main() {
     float l = 0.0;
     for (uint jj = part * span + slot; jj < n; jj += NSLOT) {
         // the same for the whole subgroup
-        const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.n_sel + jj] : jj;
+        const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.sel_stride + jj] : jj;
         if (j == 0xffffffffu) {
             continue;
         }

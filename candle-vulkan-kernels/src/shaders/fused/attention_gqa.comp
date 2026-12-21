@@ -23,6 +23,7 @@ layout(push_constant) uniform Params {
     uint cache_off;
     uint qg_off;
     uint sel_off;
+    uint sel_stride;
 } p;
 
 layout(binding = 0) readonly buffer Q { float q[]; };
@@ -74,7 +75,7 @@ void main() {
         if (tid < 16) {
             uint j = j0 + tid;
             index_s[tid] = j >= n ? 0xffffffffu :
-                (p.n_sel > 0 ? sel[p.sel_off + t * n + j] : j);
+                (p.n_sel > 0 ? sel[p.sel_off + t * p.sel_stride + j] : j);
         }
         barrier();
         // Consecutive rows (including a complete sliding window) can be

@@ -291,6 +291,20 @@ impl VulkanStorage {
                 None => return Ok(false),
             },
         };
+        // Distribute the final sums across lanes without changing their order.
+        // The specialized kernel expects one or four full 32-lane subgroups.
+        let kernel = if t == "q4_k"
+            && (2..=MAT_VEC_MAX_ROWS).contains(&m)
+            && add.is_none()
+            && caps.subgroup_size == 32
+            && matches!(block, 32 | 128)
+            && block <= caps.max_subgroup_workgroup
+            && caps.subgroup_arithmetic
+        {
+            inner.kernel("qmv_sg_mrow_q4_k").unwrap_or(kernel)
+        } else {
+            kernel
+        };
         let rows = mat_vec_rows(inner.info.vendor_id, dtype);
         let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
         let push = Push::default()
@@ -355,6 +369,20 @@ impl VulkanStorage {
             let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
             let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1));
             let tile = dense_coopmat_tile(t, m, regular, |tile| usable(tile, true))?;
+            // Load each Q4_K header and packed word once for two 32-column
+            // groups. Keep the small tile for devices short on shared memory.
+            if t == "q4_k" && k >= 4096 && tile.warp == 32 && shape == [16, 16, 16] {
+                let paired = Tile { bk: 64, ..tile };
+                let full = m.is_multiple_of(tile.bn as usize) && n.is_multiple_of(tile.bm as usize);
+                let name = if full {
+                    "qmm_pair_full_q4_k"
+                } else {
+                    "qmm_pair_q4_k"
+                };
+                if let Some(fast) = inner.kernel(name).filter(|_| usable(&paired, true)) {
+                    return Some((fast, paired));
+                }
+            }
             Some((kernel, tile))
         });
         let (kernel, tile) = match cooperative {

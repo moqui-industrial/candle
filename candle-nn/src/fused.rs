@@ -2033,7 +2033,13 @@ pub fn attention_gated_selected(
                     sel.dtype()
                 )
             }
-            Some(sel.contiguous()?)
+            // A sliding window unfolded from a single index vector. Both
+            // Vulkan kernels can read the overlapping rows without a copy.
+            Some(if q.device().is_vulkan() && sel.stride() == [1, 1] {
+                sel.clone()
+            } else {
+                sel.contiguous()?
+            })
         }
         None => None,
     };

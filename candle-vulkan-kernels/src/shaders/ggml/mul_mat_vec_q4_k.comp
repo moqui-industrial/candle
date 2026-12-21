@@ -1,6 +1,6 @@
 #version 450
-// From ggml-vulkan's vulkan-shaders/mul_mat_vec_q4_k.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), unchanged but for this
-// header.
+// From ggml-vulkan's vulkan-shaders/mul_mat_vec_q4_k.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml).
+// The Q4_K_MROW variant packs the header load and distributes the final sums among lanes.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
@@ -10,10 +10,55 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+#ifdef Q4_K_MROW
+// A Q4_K superblock occupies nine 16-byte words, starting with its two f16 scales
+// and 12 scale/min bytes. The per-lane quant loads below retain the same layout.
+layout(binding = 0) readonly buffer A_HEADER { uvec4 headers[]; };
+
+// For one or four 32-lane subgroups. The original reduction writes one partial
+// per subgroup and output, then lane 0 adds *all* outputs. Keep the addition
+// order for each output, but give each its own lane, adjacent in shared memory.
+shared float partial[4][NUM_COLS * NUM_ROWS];
+
+void finish_mrow(uint d_offset, uint first_row, uint num_rows, uint tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            float value = subgroupAdd(temp[j][n]);
+            if (gl_NumSubgroups == 1) {
+                if (tid == 0 && n < num_rows)
+                    STORE_D(j*p.batch_stride_d + d_offset + first_row + n, 0.0 + value);
+            } else if (gl_SubgroupInvocationID == 0) {
+                partial[gl_SubgroupID][j * NUM_ROWS + n] = value;
+            }
+        }
+    }
+    if (gl_NumSubgroups == 1) return;
+    barrier();
+    if (tid < NUM_COLS * NUM_ROWS && tid % NUM_ROWS < num_rows) {
+        float value = 0.0;
+        [[unroll]] for (uint s = 0; s < 4; ++s)
+            value += partial[s][tid];
+        STORE_D((tid / NUM_ROWS)*p.batch_stride_d + d_offset + first_row + tid % NUM_ROWS, value);
+    }
+}
+#endif
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
 
+#ifdef Q4_K_MROW
+    // A static trip count keeps temp[j][n] indexable at specialization time.
+    // A short final tile repeats its last weight row but skips the extra stores.
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        const uint ib0 = a_offset + (first_row + min(n, num_rows - 1))*num_blocks_per_row;
+        const uvec4 header = headers[(ib0 + i) * 9];
+        const FLOAT_TYPEV2 dm = unpackHalf2x16(header.x);
+        const uint shift = 16 * v_im;
+        const uint32_t scale0_u32 = (header.y >> shift) & 0xffffu;
+        const uint32_t scale4_u32 = (header.z >> shift) & 0xffffu;
+        const uint32_t scale8_u32 = (header.w >> shift) & 0xffffu;
+#else
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
         const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib0 + i].dm);
@@ -21,6 +66,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
         const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
         const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
+#endif
 
         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
@@ -118,12 +164,20 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
         calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
 
+#ifdef Q4_K_MROW
+    finish_mrow(d_offset, first_row, num_rows, tid);
+#else
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
+#ifdef Q4_K_MROW
+    if (first_row < p.stride_d)
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+#else
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
         compute_outputs(first_row, NUM_ROWS);
@@ -133,4 +187,5 @@ void main() {
         }
         compute_outputs(first_row, p.stride_d - first_row);
     }
+#endif
 }

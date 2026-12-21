@@ -5,7 +5,7 @@
 //! kernel does not cover the case (a dtype, a layout, a size past 32 bits, a device without the subgroup operations the
 //! reductions use), so that the op runs on the CPU instead, counted as a fallback.
 
-use super::{nn::row_block, Push, VulkanStorage, WG_SIZE};
+use super::{nn::row_block, Plan, Push, VulkanStorage, WG_SIZE};
 use crate::{DType, Layout, Result};
 use std::sync::Arc;
 
@@ -924,6 +924,63 @@ impl VulkanStorage {
         self.run_fused(name, &[], &bufs, push, (2 * n).div_ceil(WG_SIZE))
     }
 
+    /// Convert a dense prompt's live E4M3 keys and values just once for all its queries. Every
+    /// finite E4M3 value fits f16 exactly. The packed scratch has a different head stride than
+    /// the cache, and no start offset. Beyond the scratch limit keep reading the cache in place.
+    fn grouped_fp8(
+        &self,
+        cache: (&Self, &Layout),
+        qg: &Self,
+        out: &Self,
+        shape: AttentionShape,
+        push: Push,
+    ) -> Result<bool> {
+        let inner = self.inner();
+        let caps = &inner.caps;
+        if caps.max_bindings < 5
+            || caps.max_workgroup_invocations < WG_SIZE as u32
+            || caps.max_workgroup_size_x < WG_SIZE as u32
+        {
+            return Ok(false);
+        }
+        let (hk, d, live) = (shape.kv_heads, shape.head_dim, shape.pos0 + shape.t);
+        let layout = Layout::new(
+            (2 * hk, live, d).into(),
+            vec![shape.cap * d, d, 1],
+            cache.1.start_offset(),
+        );
+        let Some(plan) = Plan::new(layout.shape(), &[&layout]) else {
+            return Ok(false);
+        };
+        let (Some(cast), Some(grouped), Some(cast_grid), Some([x, y])) = (
+            inner.kernel("unary_f8e4m3_f16"),
+            inner.kernel("attention_gqa_f16"),
+            self.device.grid((plan.n as usize).div_ceil(WG_SIZE)),
+            self.device.grid(shape.t * hk),
+        ) else {
+            return Ok(false);
+        };
+        let Some(bytes) = (plan.n as usize).checked_mul(2) else {
+            return Ok(false);
+        };
+        self.device.with_scratch(bytes, |kv| {
+            inner.dispatch(
+                cast,
+                0,
+                &[&cache.0.buffer, kv],
+                &plan.unary_push(0., 0.).0,
+                cast_grid,
+            )?;
+            inner.dispatch_with(
+                grouped,
+                &[caps.subgroup_size],
+                &[&self.buffer, kv, &qg.buffer, &self.buffer, &out.buffer],
+                &push.0,
+                [x, y, 1],
+            )
+        })
+    }
+
     /// candle-nn's `attention_gated` and `attention_gated_selected`: q (`self`, (t, heads, head_dim)) over the cache
     /// (2, kv_heads, cap, head_dim) of f32, f16 or e4m3, gated by the second half of each head of `qg` (t, heads * 2 *
     /// head_dim), token `i` seeing positions up to `pos0 + i` or those of its row of `sel` (t, n_sel) u32: (t, heads *
@@ -962,15 +1019,35 @@ impl VulkanStorage {
             return Ok(None);
         };
         // The selection: its rows' width, or none (the queries bound in its place, read by none).
-        let (sel_buf, sel_off, n_sel) = match sel {
+        let (sel_buf, sel_off, n_sel, sel_stride) = match sel {
             Some((s, sl)) => {
-                let n_sel = sl.shape().elem_count().checked_div(t).unwrap_or(0);
-                match at(s, sl, DType::U32, t * n_sel) {
-                    Some(off) if n_sel > 0 => (&s.buffer, off, n_sel),
-                    _ => return Ok(None),
+                let &[rows, width] = sl.dims() else {
+                    return Ok(None);
+                };
+                if rows != t || t == 0 || width == 0 || s.dtype != DType::U32 {
+                    return Ok(None);
                 }
+                // Consecutive windows share all but one index. Check the physical
+                // extent of the view, which can be much smaller than rows * width.
+                let stride = if sl.stride() == [1, 1] {
+                    1
+                } else if sl.is_contiguous() {
+                    width
+                } else {
+                    return Ok(None);
+                };
+                let off = sl.start_offset();
+                if (t - 1)
+                    .checked_mul(stride)
+                    .and_then(|v| v.checked_add(width))
+                    .and_then(|v| v.checked_add(off))
+                    .is_none_or(|end| end > s.count || !fits(end))
+                {
+                    return Ok(None);
+                }
+                (&s.buffer, off as u32, width, stride)
             }
-            None => (&self.buffer, 0, 0),
+            None => (&self.buffer, 0, 0, 0),
         };
         let Some(lanes) = self.subgroups_planned() else {
             return Ok(None);
@@ -996,18 +1073,22 @@ impl VulkanStorage {
             return Ok(None);
         }
         let out = self.device.alloc_storage(t * heads * d, DType::F32)?;
-        let push = Push::default()
-            .u(t as u32)
-            .u(heads as u32)
-            .u(hk as u32)
-            .u(cap as u32)
-            .u(pos0 as u32)
-            .u(n_sel as u32)
-            .f(scale)
-            .u(q_off)
-            .u(c_off)
-            .u(g_off)
-            .u(sel_off);
+        let params = |capacity: usize, offset| {
+            Push::default()
+                .u(t as u32)
+                .u(heads as u32)
+                .u(hk as u32)
+                .u(capacity as u32)
+                .u(pos0 as u32)
+                .u(n_sel as u32)
+                .f(scale)
+                .u(q_off)
+                .u(offset)
+                .u(g_off)
+                .u(sel_off)
+                .u(sel_stride as u32)
+        };
+        let push = params(cap, c_off);
         let bufs = [
             &self.buffer,
             &cache.0.buffer,
@@ -1023,14 +1104,23 @@ impl VulkanStorage {
             && matches!(lanes, 16 | 32 | 64)
             && caps.coopmat_f16 == Some([16, 16, 16])
             && caps.max_shared >= 8192
-            && cache.0.dtype == DType::F16
-            && c_off % 8 == 0
         {
-            let grouped = "attention_gqa_f16";
-            if self
-                .run_fused(grouped, &[lanes as u32], &bufs, push.clone(), t * hk)?
-                .is_some()
-            {
+            let ran = match cache.0.dtype {
+                DType::F16 if c_off % 8 == 0 => self
+                    .run_fused(
+                        "attention_gqa_f16",
+                        &[lanes as u32],
+                        &bufs,
+                        push.clone(),
+                        t * hk,
+                    )?
+                    .is_some(),
+                DType::F8E4M3 if n_sel == 0 => {
+                    self.grouped_fp8(cache, qg.0, &out, shape, params(pos0 + t, 0))?
+                }
+                _ => false,
+            };
+            if ran {
                 return Ok(Some(out));
             }
         }
@@ -1049,40 +1139,36 @@ impl VulkanStorage {
                 inner.kernel("attention_gated_reduce_f32"),
                 self.device.grid(rows),
             ) {
-                let Ok(partial) = self
-                    .device
-                    .alloc_storage(rows * splits * (d + 4), DType::F32)
-                else {
-                    return Ok(self
-                        .run_fused(name, &specs, &bufs, push, rows)?
-                        .map(|()| out));
-                };
-                inner.dispatch_with(
-                    first,
-                    &specs,
-                    &[
-                        &self.buffer,
-                        &cache.0.buffer,
-                        &qg.0.buffer,
-                        sel_buf,
-                        &partial.buffer,
-                    ],
-                    &push.0,
-                    [x, y, splits as u32],
-                )?;
-                let merge = Push::default()
-                    .u(rows as u32)
-                    .u(d as u32)
-                    .u(splits as u32)
-                    .u(g_off);
-                inner.dispatch_with(
-                    reduce,
-                    &[],
-                    &[&partial.buffer, &qg.0.buffer, &out.buffer],
-                    &merge.0,
-                    [x, y, 1],
-                )?;
-                return Ok(Some(out));
+                let bytes = rows * splits * (d + 4) * std::mem::size_of::<f32>();
+                if self.device.with_scratch(bytes, |partial| {
+                    inner.dispatch_with(
+                        first,
+                        &specs,
+                        &[
+                            &self.buffer,
+                            &cache.0.buffer,
+                            &qg.0.buffer,
+                            sel_buf,
+                            partial,
+                        ],
+                        &push.0,
+                        [x, y, splits as u32],
+                    )?;
+                    let merge = Push::default()
+                        .u(rows as u32)
+                        .u(d as u32)
+                        .u(splits as u32)
+                        .u(g_off);
+                    inner.dispatch_with(
+                        reduce,
+                        &[],
+                        &[partial, &qg.0.buffer, &out.buffer],
+                        &merge.0,
+                        [x, y, 1],
+                    )
+                })? {
+                    return Ok(Some(out));
+                }
             }
         }
         Ok(self

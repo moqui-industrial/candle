@@ -466,6 +466,13 @@ fn variants() -> Vec<Variant> {
         };
         v.push(quant(format!("qmv_{t}"), mv));
         v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
+        if t == "q4_k" {
+            v.push(
+                quant("qmv_sg_mrow_q4_k".into(), mv)
+                    .define("USE_SUBGROUP_ADD=1")
+                    .define("Q4_K_MROW=1"),
+            );
+        }
         // The same with a residual added as the result is stored (ggml's MUL_MAT_ADD).
         v.push(quant(format!("qmv_add_{t}"), mv).define("FUSE_ADD"));
         v.push(
@@ -486,6 +493,19 @@ fn variants() -> Vec<Variant> {
                 .define("COOPMAT")
                 .requires("GL_KHR_cooperative_matrix"),
         );
+        if t == "q4_k" {
+            for (name, full) in [("qmm_pair_q4_k", false), ("qmm_pair_full_q4_k", true)] {
+                let kernel = quant(name.into(), "ggml/mul_mm_q.comp")
+                    .define("COOPMAT")
+                    .define("PAIR_K")
+                    .requires("GL_KHR_cooperative_matrix");
+                v.push(if full {
+                    kernel.define("FAST_STORE")
+                } else {
+                    kernel
+                });
+            }
+        }
         v.push(quant(format!("qmm_id_{t}"), "ggml/mul_mm_q.comp").define("MUL_MAT_ID"));
         v.push(
             quant(format!("qmm_id_cm_{t}"), "ggml/mul_mm_q.comp")

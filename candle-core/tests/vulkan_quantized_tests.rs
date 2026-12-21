@@ -166,6 +166,27 @@ fn products_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// Both the direct cooperative stores and the bounded stores at a prompt
+/// tail, with nonzero input offset and distinct scales in each half-block.
+#[test]
+fn paired_q4k_products() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let k = 4096;
+    for (m, n) in [(16, 64), (64, 128), (65, 127), (37, 65)] {
+        let (cpu, gpu) = weights(GgmlDType::Q4K, &[n, k], 139, &device)?;
+        let input = pseudo_random(&[m * k + 4], 49)?;
+        let rows = |data: &Tensor| data.narrow(0, 4, m * k)?.reshape((m, k));
+        let x = rows(&input)?;
+        let before = vulkan::fallback_counts();
+        let got = QMatMul::from_qtensor(gpu)?.forward(&rows(&input.to_device(&device)?)?)?;
+        no_fallbacks(&before, "paired Q4_K");
+        let err = relative_error(&reference(&cpu, &x)?, &got)?;
+        assert!(err < 1e-3, "Q4_K {m}x{k} by {n}: {err}");
+    }
+    Ok(())
+}
+
 /// A narrow Q4_K verification batch at Glimmer's hidden width. Cover a partial
 /// output tile, the last full column tile and the switch back to a wider tile.
 #[test]

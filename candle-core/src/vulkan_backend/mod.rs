@@ -149,7 +149,7 @@ use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape};
 use device::{Buffer, DeviceInner};
 use memory::MemKind;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use crate::vulkan_shared::{
     fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
@@ -166,12 +166,16 @@ pub use quant::MoeTiles;
 const MAX_DIMS: usize = 6;
 /// The workgroup size of every kernel (the shaders' WG_SIZE).
 const WG_SIZE: usize = 256;
+/// Bound the workspace retained by a device and its clones. A larger op takes its ordinary kernel.
+const SCRATCH_BYTES: usize = 32 << 20;
 
 /// A Vulkan device. Every `VulkanDevice` of one ordinal shares one logical device, queue and memory
 /// pool.
 #[derive(Clone)]
 pub struct VulkanDevice {
     inner: Arc<DeviceInner>,
+    // Buffer owns an Arc<DeviceInner>. Keeping it here, outside DeviceInner, avoids a reference cycle.
+    scratch: Arc<Mutex<Option<Buffer>>>,
 }
 
 impl std::fmt::Debug for VulkanDevice {
@@ -247,6 +251,34 @@ impl VulkanDevice {
             count,
             dtype,
         })
+    }
+
+    /// Borrow scratch for one sequence of dispatches. Keep the lock until the final reader is recorded:
+    /// another thread must not overwrite the result between the passes. The queue's ordinary range
+    /// barriers order the next writer after that reader, including across batch boundaries.
+    /// Return false if the allocation cannot fit. Once recording starts, propagate any error.
+    fn with_scratch(
+        &self,
+        bytes: usize,
+        record: impl FnOnce(&Buffer) -> Result<()>,
+    ) -> Result<bool> {
+        if !(1..=SCRATCH_BYTES).contains(&bytes) {
+            return Ok(false);
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.as_ref().is_none_or(|b| b.size() < bytes as u64) {
+            // Grow geometrically as attention's live prefix lengthens.
+            *scratch = None;
+            let Ok(buf) = self
+                .inner
+                .alloc(MemKind::Device, bytes.next_power_of_two() as u64)
+            else {
+                return Ok(false);
+            };
+            *scratch = Some(buf);
+        }
+        record(scratch.as_ref().expect("allocated above"))?;
+        Ok(true)
     }
 
     fn upload_new(&self, bytes: &[u8], count: usize, dtype: DType) -> Result<VulkanStorage> {
@@ -408,6 +440,20 @@ struct Plan {
 }
 
 impl Plan {
+    /// Input walk and scalar arguments for unary.comp (including casts into scratch).
+    fn unary_push(&self, p0: f32, p1: f32) -> Push {
+        Push::default()
+            .u(self.n)
+            .u(self.rank)
+            .u(self.flags)
+            .u(self.offsets[0])
+            .u(0)
+            .f(p0)
+            .f(p1)
+            .arr(&self.dims)
+            .arr(&self.strides[0])
+    }
+
     /// None where the merged shape has more than MAX_DIMS dimensions or an offset does not fit in
     /// u32.
     fn new(shape: &Shape, layouts: &[&Layout]) -> Option<Plan> {
@@ -728,16 +774,7 @@ impl VulkanStorage {
             .device
             .alloc_storage((plan.n as usize).max(capacity), out_dtype)?;
         if plan.n > 0 {
-            let push = Push::default()
-                .u(plan.n)
-                .u(plan.rank)
-                .u(plan.flags)
-                .u(plan.offsets[0])
-                .u(0)
-                .f(p0)
-                .f(p1)
-                .arr(&plan.dims)
-                .arr(&plan.strides[0]);
+            let push = plan.unary_push(p0, p1);
             self.inner()
                 .dispatch(kernel, op, &[&self.buffer, &out.buffer], &push.0, grid)?;
         }
@@ -1435,6 +1472,7 @@ impl BackendDevice for VulkanDevice {
     fn new(ordinal: usize) -> Result<Self> {
         Ok(Self {
             inner: device::device(ordinal)?,
+            scratch: Default::default(),
         })
     }
 
@@ -1538,6 +1576,26 @@ mod tests {
     use super::*;
     use crate::{Device, Tensor};
 
+    #[test]
+    fn scratch_is_bounded_and_reused_by_clones() -> Result<()> {
+        let Device::Vulkan(dev) = crate::test_utils::vulkan_test_device()? else {
+            unreachable!()
+        };
+        let clone = dev.clone();
+        let mut allocation = None;
+        assert!(dev.with_scratch(4097, |b| {
+            assert!(b.size() >= 4097);
+            allocation = Some((b.vk_buffer(), b.offset()));
+            Ok(())
+        })?);
+        assert!(!clone.with_scratch(SCRATCH_BYTES + 1, |_| unreachable!())?);
+        assert!(clone.with_scratch(1024, |b| {
+            assert_eq!(allocation, Some((b.vk_buffer(), b.offset())));
+            Ok(())
+        })?);
+        Ok(())
+    }
+
     /// A new block that would pass the memory budget gives the kept blocks back first, on a driver that would not
     /// refuse it: here the budget is capped just past what the process uses, with a block kept.
     #[test]
@@ -1553,6 +1611,7 @@ mod tests {
         }
         let device = Device::Vulkan(VulkanDevice {
             inner: inner.clone(),
+            scratch: Default::default(),
         });
         // 40 MiB, a dedicated block, freed and kept
         let a = Tensor::zeros(10 << 20, crate::DType::F32, &device)?;
@@ -1590,6 +1649,7 @@ mod tests {
         let inner = device::private_device(ordinal)?;
         let device = Device::Vulkan(VulkanDevice {
             inner: inner.clone(),
+            scratch: Default::default(),
         });
         let x = Tensor::arange(0f32, 8., &device)?;
         let y = (x.exp()? + 1.)?;
@@ -1658,6 +1718,7 @@ mod tests {
         let inner = device::private_device(ordinal)?;
         let device = Device::Vulkan(VulkanDevice {
             inner: inner.clone(),
+            scratch: Default::default(),
         });
         let x = Tensor::arange(0f32, 64., &device)?;
         device.synchronize()?;
