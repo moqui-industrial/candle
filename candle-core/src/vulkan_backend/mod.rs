@@ -167,7 +167,8 @@ const MAX_DIMS: usize = 6;
 /// The workgroup size of every kernel (the shaders' WG_SIZE).
 const WG_SIZE: usize = 256;
 /// Bound the workspace retained by a device and its clones. A larger op takes its ordinary kernel.
-const SCRATCH_BYTES: usize = 32 << 20;
+/// A Glimmer global layer converts 1 KiB per live token, up to a 128k prompt.
+const SCRATCH_BYTES: usize = 128 << 20;
 
 /// A Vulkan device. Every `VulkanDevice` of one ordinal shares one logical device, queue and memory
 /// pool.
