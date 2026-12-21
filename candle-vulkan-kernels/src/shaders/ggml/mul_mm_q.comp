@@ -109,7 +109,7 @@ shared SH_T buf_a[BM * SH_STRIDE];
 shared SH_T buf_b[BN * SH_STRIDE];
 #endif
 
-#if defined(COOPMAT)
+#if defined(COOPMAT) && !defined(FAST_STORE)
 shared float stage[TM * TN * (BLOCK_SIZE / WARP)];
 #endif
 
@@ -504,8 +504,15 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
 #endif
 }
 
+#ifdef PREFETCH_Q4_K
+#include "q4_k_prefetch.glsl"
+#endif
+
 void load_tiles(uint ir, uint ic, uint block) {
     const uint tid = gl_LocalInvocationID.x;
+#ifdef PREFETCH_Q4_K
+    stage_weights(ir, block);
+#else
     [[unroll]] for (uint i = 0; i < (BM * BK / LOAD_VEC_A + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
         const uint e = i * BLOCK_SIZE + tid;
         if ((BM * BK / LOAD_VEC_A) % BLOCK_SIZE != 0 && e >= BM * BK / LOAD_VEC_A) {
@@ -516,6 +523,7 @@ void load_tiles(uint ir, uint ic, uint block) {
         // A row past M reads A's last row: its results are not stored.
         load_a(r, c, a_row0 + min(ir * BM + r, p.M - 1), block);
     }
+#endif
     // B is read 16 bytes at a time: its offset and row stride are multiples of 4 (the host makes them so; K, whole
     // blocks, always is).
     [[unroll]] for (uint i = 0; i < (BN * BK / 4 + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
@@ -586,9 +594,15 @@ void main() {
         sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
     }
 
+#ifdef PREFETCH_Q4_K
+    fetch_weights(ir, 0);
+#endif
     for (uint block = 0; block < p.K; block += BK) {
         load_tiles(ir, ic, block);
         barrier();
+#ifdef PREFETCH_Q4_K
+        if (block + BK < p.K) fetch_weights(ir, block + BK);
+#endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             // The warp's B matrices once a step, each multiplied by each of its A matrices.
             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {

@@ -374,6 +374,20 @@ impl VulkanStorage {
             if t == "q4_k" && k >= 4096 && tile.warp == 32 && shape == [16, 16, 16] {
                 let paired = Tile { bk: 64, ..tile };
                 let full = m.is_multiple_of(tile.bn as usize) && n.is_multiple_of(tile.bm as usize);
+                // Four K steps share the eight scale/min pairs for each row.
+                // The direct store needs no output staging, only A and B tiles.
+                let scratch = (paired.bm + paired.bn) * (paired.bk + 8) * 2 + paired.bm * 8 * 8;
+                if full
+                    && m >= 128
+                    && n >= 1024
+                    && caps.max_shared >= scratch
+                    && (paired.bm * 8).is_multiple_of(paired.block)
+                    && usable(&paired, true)
+                {
+                    if let Some(fast) = inner.kernel("qmm_pair_prefetch_q4_k") {
+                        return Some((fast, paired));
+                    }
+                }
                 let name = if full {
                     "qmm_pair_full_q4_k"
                 } else {

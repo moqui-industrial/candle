@@ -106,9 +106,11 @@ mod tests {
             if !quantized {
                 assert_eq!(k.needs & narrow, 0, "{}", k.name);
             }
-            // The cooperative kernels: KHR's (`_cm_`, f16 matrices: products and flash attention) and NVIDIA's
-            // workgroup-scope products (`_cm2_`, which accumulate in f16).
-            let f16 = k.name.contains("_cm_") || k.name.contains("_cm2_");
+            // KHR and NVIDIA cooperative products and attention use half operands.
+            let f16 = k.name.contains("_cm_")
+                || k.name.contains("_cm2_")
+                || k.name.starts_with("qmm_pair_")
+                || k.name == "attention_gqa_f16";
             assert_eq!(k.needs & super::NEEDS_FLOAT16 != 0, f16, "{}", k.name);
         }
         // Every quantized type has each of its forms.

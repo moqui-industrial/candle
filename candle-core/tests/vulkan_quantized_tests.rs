@@ -173,7 +173,15 @@ fn paired_q4k_products() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
     let k = 4096;
-    for (m, n) in [(16, 64), (64, 128), (65, 127), (37, 65)] {
+    // Include full prefetch tiles at both 64x64 and 128x128.
+    for (m, n) in [
+        (16, 64),
+        (64, 128),
+        (65, 127),
+        (37, 65),
+        (128, 1024),
+        (256, 4096),
+    ] {
         let (cpu, gpu) = weights(GgmlDType::Q4K, &[n, k], 139, &device)?;
         let input = pseudo_random(&[m * k + 4], 49)?;
         let rows = |data: &Tensor| data.narrow(0, 4, m * k)?.reshape((m, k));
@@ -352,6 +360,8 @@ fn relative_error(want: &Tensor, got: &Tensor) -> Result<f32> {
         .to_device(&Device::Cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
+    assert_eq!(w.len(), g.len());
+    assert!(w.iter().chain(&g).all(|x| x.is_finite()));
     let scale = w.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
     Ok(w.iter()
         .zip(&g)
