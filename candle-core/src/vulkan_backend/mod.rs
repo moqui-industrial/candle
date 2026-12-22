@@ -197,6 +197,12 @@ impl std::fmt::Debug for VulkanDevice {
 }
 
 impl VulkanDevice {
+    /// Submit recorded commands so they can run during independent host
+    /// work. This does not wait for completion. Reads still wait as usual.
+    pub fn submit_pending(&self) -> Result<()> {
+        self.inner.submit_pending()
+    }
+
     /// This device's description.
     pub fn info(&self) -> &VulkanDeviceInfo {
         &self.inner.info

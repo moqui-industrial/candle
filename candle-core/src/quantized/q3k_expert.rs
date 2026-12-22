@@ -13,23 +13,70 @@ pub(super) fn supported() -> bool {
         && is_x86_feature_detected!("fma")
 }
 
+// A scaled Q3_K level lies in [-124, 128], so a bias of 127 fits
+// the full range in one unsigned byte. Cancel the bias once per
+// activation, in the same eight integer lanes as the AVX2 dot.
+#[repr(C, align(64))]
+pub(super) struct Act {
+    qs: [i8; 256],
+    correction: __m256i,
+    d: f32,
+}
+
+pub(super) fn prepare(xs: &[f32]) -> Vec<Act> {
+    use rayon::prelude::*;
+    assert!(supported());
+    xs.par_chunks_exact(256)
+        .map(|v| {
+            use super::k_quants::GgmlType;
+            let mut q = BlockQ8K::zeros();
+            BlockQ8K::from_float(v, std::slice::from_mut(&mut q));
+            // SAFETY: supported() checked the required CPU features.
+            unsafe { prepare_block(&q) }
+        })
+        .collect()
+}
+
+#[target_feature(enable = "avx512vnni,avx512bw,avx512dq,avx2,fma")]
+fn prepare_block(x: &BlockQ8K) -> Act {
+    let mut sum = _mm512_setzero_si512();
+    for bytes in x.qs.as_chunks::<64>().0 {
+        // SAFETY: the unaligned load covers one complete chunk.
+        let q = unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) };
+        sum = _mm512_dpbusd_epi32(sum, _mm512_set1_epi8(127), q);
+    }
+    let correction = _mm256_add_epi32(
+        _mm512_castsi512_si256(sum),
+        _mm512_extracti64x4_epi64::<1>(sum),
+    );
+    Act {
+        qs: x.qs,
+        correction,
+        d: x.d,
+    }
+}
+
 #[target_feature(enable = "avx512vnni,avx512bw,avx512dq,avx2,fma")]
 pub(super) fn rows(
     weights: &[BlockQ3K],
     kb: usize,
     rows: Range<usize>,
-    acts: &[BlockQ8K],
+    acts: &[Act],
     pairs: &[usize],
     divisor: usize,
     mut put: impl FnMut(usize, usize, f32),
 ) {
+    // Rows are reused across all groups of routed tokens for this expert.
+    let decoded: Vec<_> = weights[rows.start * kb..rows.end * kb]
+        .iter()
+        .map(|b| unpack(b))
+        .collect();
     for group in pairs.chunks(6) {
         macro_rules! tile {
             ($count:literal) => {{
-                let xs: [&[BlockQ8K]; $count] =
+                let xs: [&[Act]; $count] =
                     std::array::from_fn(|i| &acts[group[i] / divisor * kb..][..kb]);
-                for row in rows.clone() {
-                    let w = &weights[row * kb..][..kb];
+                for (row, w) in rows.clone().zip(decoded.chunks_exact(kb)) {
                     for (&pair, v) in group.iter().zip(dot(w, xs)) {
                         put(pair, row, v);
                     }
@@ -47,65 +94,85 @@ pub(super) fn rows(
     }
 }
 
+struct RowBlock {
+    values: [__m512i; 4],
+    d: f32,
+}
+
+#[target_feature(enable = "avx512vnni,avx512bw,avx512dq,avx2,fma")]
+fn unpack(b: &BlockQ3K) -> RowBlock {
+    // SAFETY: the packed arrays contain exactly 64 and 32 bytes.
+    let packed = unsafe { _mm512_loadu_si512(b.qs.as_ptr().cast()) };
+    let mask = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(b.hmask.as_ptr().cast()) });
+    let [lo, hi, extra] =
+        std::array::from_fn(|i| u32::from_le_bytes(b.scales.as_chunks::<4>().0[i]));
+    let mut values = [_mm512_setzero_si512(); 4];
+    for part in 0..4 {
+        let nibble = if part % 2 == 0 { lo } else { hi } >> (4 * (part / 2));
+        let sc = (nibble & 0x0f0f0f0f) | (((extra >> (2 * part)) & 0x03030303) << 4);
+        let sc = _mm_sub_epi8(_mm_cvtsi32_si128(sc as i32), _mm_set1_epi8(32));
+        let sc = _mm512_permutexvar_epi16(
+            _mm512_set_epi16(
+                3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ),
+            _mm512_cvtepi8_epi16(_mm256_castsi128_si256(sc)),
+        );
+        let bytes = if part < 2 {
+            _mm512_shuffle_i64x2::<0x44>(packed, packed)
+        } else {
+            _mm512_shuffle_i64x2::<0xee>(packed, packed)
+        };
+        let shift = 4 * (part % 2);
+        let shifts = _mm512_mask_blend_epi32(
+            0xff00,
+            _mm512_set1_epi32(shift),
+            _mm512_set1_epi32(shift + 2),
+        );
+        let low = _mm512_and_si512(_mm512_srlv_epi32(bytes, shifts), _mm512_set1_epi8(3));
+        let bits = _mm512_mask_blend_epi8(
+            0xffffffff00000000,
+            _mm512_set1_epi8(1 << (part * 2)),
+            _mm512_set1_epi8(2 << (part * 2)),
+        );
+        let codes = _mm512_mask_add_epi8(
+            low,
+            _mm512_test_epi8_mask(mask, bits),
+            low,
+            _mm512_set1_epi8(4),
+        );
+        // Each byte is (code - 4) * scale + 127. The low byte's
+        // result is in [3, 255], so there is no carry to its neighbor.
+        let levels = _mm512_sub_epi16(codes, _mm512_set1_epi16(0x0404));
+        values[part as usize] =
+            _mm512_add_epi16(_mm512_mullo_epi16(levels, sc), _mm512_set1_epi16(0x7f7f));
+    }
+    RowBlock {
+        values,
+        d: b.d.to_f32(),
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx512vnni,avx512bw,avx512dq,avx2,fma")]
-fn dot<const N: usize>(w: &[BlockQ3K], xs: [&[BlockQ8K]; N]) -> [f32; N] {
+fn dot<const N: usize>(w: &[RowBlock], xs: [&[Act]; N]) -> [f32; N] {
     let mut acc = [_mm256_setzero_ps(); N];
     for (i, b) in w.iter().enumerate() {
-        // SAFETY: the packed arrays contain exactly 64 and 32 bytes.
-        let packed = unsafe { _mm512_loadu_si512(b.qs.as_ptr().cast()) };
-        let mask = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(b.hmask.as_ptr().cast()) });
-        let [lo, hi, extra] =
-            std::array::from_fn(|i| u32::from_le_bytes(b.scales.as_chunks::<4>().0[i]));
-        let mut sums = [_mm512_setzero_si512(); N];
-        for part in 0..4 {
-            let nibble = if part % 2 == 0 { lo } else { hi } >> (4 * (part / 2));
-            let sc = (nibble & 0x0f0f0f0f) | (((extra >> (2 * part)) & 0x03030303) << 4);
-            let sc = _mm_sub_epi8(_mm_cvtsi32_si128(sc as i32), _mm_set1_epi8(32));
-            let sc = _mm512_permutexvar_epi16(
-                _mm512_set_epi16(
-                    3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
-                    0, 0, 0, 0, 0, 0,
-                ),
-                _mm512_cvtepi8_epi16(_mm256_castsi128_si256(sc)),
-            );
-            let bytes = if part < 2 {
-                _mm512_shuffle_i64x2::<0x44>(packed, packed)
-            } else {
-                _mm512_shuffle_i64x2::<0xee>(packed, packed)
-            };
-            let shift = 4 * (part % 2);
-            let shifts = _mm512_mask_blend_epi32(
-                0xff00,
-                _mm512_set1_epi32(shift),
-                _mm512_set1_epi32(shift + 2),
-            );
-            let low = _mm512_and_si512(_mm512_srlv_epi32(bytes, shifts), _mm512_set1_epi8(3));
-            let bits = _mm512_mask_blend_epi8(
-                0xffffffff00000000,
-                _mm512_set1_epi8(1 << (part * 2)),
-                _mm512_set1_epi8(2 << (part * 2)),
-            );
-            let high =
-                _mm512_maskz_mov_epi8(!_mm512_test_epi8_mask(mask, bits), _mm512_set1_epi8(4));
-            for j in 0..N {
-                // SAFETY: each chunk covers 64 of the 256 activation bytes.
-                let q = unsafe {
-                    _mm512_loadu_si512(xs[j][i].qs.as_ptr().add(part as usize * 64).cast())
-                };
-                let v =
-                    _mm512_sub_epi16(_mm512_maddubs_epi16(low, q), _mm512_maddubs_epi16(high, q));
-                sums[j] = _mm512_dpwssd_epi32(sums[j], v, sc);
-            }
-        }
         for j in 0..N {
-            // Fold before conversion and keep AVX2's block and FMA order.
-            let sum = _mm256_add_epi32(
-                _mm512_castsi512_si256(sums[j]),
-                _mm512_extracti64x4_epi64::<1>(sums[j]),
+            let a = &xs[j][i];
+            let mut sum = _mm512_setzero_si512();
+            for (&values, chunk) in b.values.iter().zip(a.qs.as_chunks::<64>().0) {
+                // SAFETY: Act has four full aligned chunks at offset zero.
+                let q = unsafe { _mm512_load_si512(chunk.as_ptr().cast()) };
+                sum = _mm512_dpbusd_epi32(sum, values, q);
+            }
+            let folded = _mm256_add_epi32(
+                _mm512_castsi512_si256(sum),
+                _mm512_extracti64x4_epi64::<1>(sum),
             );
-            let scale = _mm256_set1_ps(xs[j][i].d * b.d.to_f32());
-            acc[j] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(sum), acc[j]);
+            let dots = _mm256_sub_epi32(folded, a.correction);
+            let scale = _mm256_set1_ps(a.d * b.d);
+            acc[j] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dots), acc[j]);
         }
     }
     std::array::from_fn(|j| hsum_float_8(acc[j]))
@@ -129,11 +196,24 @@ fn grouped_q3k_matches_individual_dots() -> crate::Result<()> {
         let k = kb * 256;
         let w = Blocks::Owned(
             (0..experts * n * kb)
-                .map(|_| BlockQ3K {
-                    hmask: std::array::from_fn(|_| rand()),
-                    qs: std::array::from_fn(|_| rand()),
-                    scales: std::array::from_fn(|_| rand()),
-                    d: half::f16::from_f32(rand() as i8 as f32 / 1024.),
+                .map(|i| {
+                    if i % 11 == 0 {
+                        // Adjacent scale groups exercise +128 and -124 in the
+                        // scaled levels. The bias must keep both in a byte.
+                        BlockQ3K {
+                            hmask: [0; 32],
+                            qs: [0; 64],
+                            scales: std::array::from_fn(|i| if i % 2 == 0 { 0 } else { 255 }),
+                            d: half::f16::ONE,
+                        }
+                    } else {
+                        BlockQ3K {
+                            hmask: std::array::from_fn(|_| rand()),
+                            qs: std::array::from_fn(|_| rand()),
+                            scales: std::array::from_fn(|_| rand()),
+                            d: half::f16::from_f32(rand() as i8 as f32 / 1024.),
+                        }
+                    }
                 })
                 .collect(),
         );

@@ -461,6 +461,7 @@ fn strided_copies() -> Result<()> {
 #[test]
 fn batching_and_lifetimes() -> Result<()> {
     let device = dev()?;
+    let queue = device.as_vulkan_device()?;
     let mut c = Tensor::arange(0f32, 1000., &Device::Cpu)?.affine(1e-3, 0.)?;
     let mut g = c.to_device(&device)?;
     for i in 0..600 {
@@ -468,6 +469,11 @@ fn batching_and_lifetimes() -> Result<()> {
         let k = (i % 7) as f64 * 0.01;
         c = ((c.affine(0.999, k)? * 0.5)? + 0.25)?.tanh()?;
         g = ((g.affine(0.999, k)? * 0.5)? + 0.25)?.tanh()?;
+        if i % 37 == 0 {
+            queue.submit_pending()?;
+            // An empty batch must also be safe to submit.
+            queue.submit_pending()?;
+        }
     }
     agree(&c, &g, 1e-4)?;
     // Allocations after the frees reuse memory without corrupting live tensors.

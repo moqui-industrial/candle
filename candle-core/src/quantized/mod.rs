@@ -883,9 +883,27 @@ where
             };
             return Ok(());
         }
+        // Q3_K uses its own aligned activation blocks. Prepare directly
+        // from the input rather than allocating a second set of Q8_K rows.
+        #[cfg(target_arch = "x86_64")]
+        let q3 = if batch >= EXPERT_MAJOR_FROM
+            && T::DTYPE == GgmlDType::Q3K
+            && ids.len() / 2 >= n_experts
+            && q3k_expert::supported()
+        {
+            use std::any::Any;
+            (self as &dyn Any)
+                .downcast_ref::<Blocks<k_quants::BlockQ3K>>()
+                .map(|w| (w.as_slice(), q3k_expert::prepare(lhs)))
+        } else {
+            None
+        };
+        let input_blocks = batch * x_rows * kxb;
+        #[cfg(target_arch = "x86_64")]
+        let input_blocks = if q3.is_some() { 0 } else { input_blocks };
         // Each input row quantized once, for all the experts that read it.
         // A decode step's few rows are quantized here: waking the pool for them costs more than the work.
-        let mut xq = vec![T::VecDotType::zeros(); batch * x_rows * kxb];
+        let mut xq = vec![T::VecDotType::zeros(); input_blocks];
         if batch * x_rows <= 16 {
             for (q, x) in xq.chunks_mut(kxb).zip(lhs.chunks(k)) {
                 T::VecDotType::from_float(x, q);
@@ -937,18 +955,6 @@ where
         } else {
             None
         };
-        #[cfg(target_arch = "x86_64")]
-        let q3 = if T::DTYPE == GgmlDType::Q3K
-            && ids.len() / 2 >= n_experts
-            && q3k_expert::supported()
-        {
-            use std::any::Any;
-            (self as &dyn Any)
-                .downcast_ref::<Blocks<k_quants::BlockQ3K>>()
-                .zip((&xq as &dyn Any).downcast_ref::<Vec<k_quants::BlockQ8K>>())
-        } else {
-            None
-        };
         let out = dst.as_mut_ptr() as usize;
         tasks.par_iter().for_each(|&(expert, slice)| {
             let rows = slice * EXPERT_ROWS_PER_TASK..((slice + 1) * EXPERT_ROWS_PER_TASK).min(n);
@@ -968,8 +974,8 @@ where
                 return;
             }
             #[cfg(target_arch = "x86_64")]
-            if let Some((w, acts)) = q3 {
-                let weights = &w.as_slice()[expert * n * kb..][..n * kb];
+            if let Some((w, acts)) = &q3 {
+                let weights = &w[expert * n * kb..][..n * kb];
                 let divisor = if x_rows == 1 { topk } else { 1 };
                 // SAFETY: q3 requires supported() above.
                 unsafe { q3k_expert::rows(weights, kb, rows, acts, &pairs[expert], divisor, put) };
@@ -1824,16 +1830,25 @@ impl QTensor {
                         self.shape
                     )
                 }
-                let lhs = x
-                    .to_dtype(crate::DType::F32)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?;
                 let ids = ids
                     .to_dtype(crate::DType::U32)?
                     .flatten_all()?
                     .to_vec1::<u32>()?;
                 let mut dst = vec![0f32; batch * topk * n];
-                s.indexed_matmul_t((n_experts, n, k), &lhs, x_rows, &ids, topk, &mut dst)?;
+                let mut run = |lhs: &[f32]| {
+                    s.indexed_matmul_t((n_experts, n, k), lhs, x_rows, &ids, topk, &mut dst)
+                };
+                let input = x.to_dtype(crate::DType::F32)?.flatten_all()?;
+                // Avoid cloning an entire expanded prompt for the down projection.
+                if input.device().is_cpu() && input.is_contiguous() {
+                    let (storage, layout) = input.storage_and_layout();
+                    let Storage::Cpu(cpu) = &*storage else {
+                        unreachable!()
+                    };
+                    run(&cpu.as_slice::<f32>()?[layout.start_offset()..][..input.elem_count()])?;
+                } else {
+                    run(&input.to_vec1::<f32>()?)?;
+                }
                 Tensor::from_vec(dst, (batch, topk, n), x.device())
             }
             #[cfg(feature = "metal")]

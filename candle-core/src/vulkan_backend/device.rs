@@ -2127,6 +2127,11 @@ impl DeviceInner {
         Ok(())
     }
 
+    pub(crate) fn submit_pending(&self) -> Result<()> {
+        self.check_lost()?;
+        self.submit(&mut lock(&self.exec))
+    }
+
     /// Submits what is recorded and waits until the device has run everything.
     pub(crate) fn wait_idle(&self) -> Result<()> {
         self.check_lost()?;

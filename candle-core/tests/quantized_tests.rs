@@ -2345,6 +2345,7 @@ fn indexed_moe_forward_cpu() -> Result<()> {
         vec![4u32, 0, 2, 4, 1, 3, 0, 2, 3, 4, 2, 0],
     ];
     for (dtype, ids) in [
+        GgmlDType::Q3K,
         GgmlDType::Q4K,
         GgmlDType::Q5K,
         GgmlDType::Q6K,
@@ -2363,7 +2364,8 @@ fn indexed_moe_forward_cpu() -> Result<()> {
             quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
         let ids = Tensor::from_vec(ids.clone(), (batch, topk), dev)?;
         for x_rows in [1, topk] {
-            let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), dev)?;
+            // The borrowed CPU input must respect a nonzero storage offset.
+            let x = Tensor::randn(0f32, 1.0, (batch + 2, x_rows, k), dev)?.narrow(0, 1, batch)?;
             let got = qw.indexed_moe_forward(&x, &ids)?;
             assert_eq!(got.dims(), [batch, topk, n]);
             let ids_v = ids.to_vec2::<u32>()?;
