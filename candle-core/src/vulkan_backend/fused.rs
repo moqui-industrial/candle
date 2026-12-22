@@ -1139,7 +1139,8 @@ impl VulkanStorage {
         let rows = t * heads;
         // Qwen4's dense prompt. Reuse the exact half conversion across all
         // queries. Keep the same f32 dot products, softmax and accumulation.
-        if t >= 64
+        if caps.stage_fp8_256
+            && t >= 64
             && d == 256
             && n_sel == 0
             && cache.0.dtype == DType::F8E4M3

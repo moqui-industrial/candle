@@ -73,6 +73,11 @@
 //! result's largest magnitude against 2.5e-4; at K = 2048, 3.1e-3 against 2.8e-4). Its decode functions take buffer device addresses, so every
 //! buffer of such a device has one.
 //!
+//! Set `CANDLE_VULKAN_STAGE_FP8_256=1` before opening a device to convert live FP8 keys and
+//! values once per dense gated prompt with 256-wide heads and at least 64 tokens. The temporary
+//! FP16 buffer saves repeated conversions. The alternate shader can round attention differently
+//! and change generated tokens. By default these prompts read FP8 directly.
+//!
 //! # Errors
 //!
 //! An op's commands run after it returns, when their batch is submitted. If a submission fails (or

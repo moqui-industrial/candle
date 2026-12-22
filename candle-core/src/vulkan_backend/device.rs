@@ -358,6 +358,8 @@ pub(crate) struct Caps {
     /// prompt products (ggml's mul_mm_cm2): only where `CANDLE_VULKAN_COOPMAT2=1` asked for them when the device
     /// opened, as they accumulate in f16 (the module's docs).
     pub(crate) coopmat2: bool,
+    /// Stage dense FP8 prompts with 256-wide heads via a live FP16 scratch buffer.
+    pub(crate) stage_fp8_256: bool,
     /// The shared memory the workgroup-scope matrices keep of a workgroup's, in bytes.
     pub(crate) coopmat2_reserved_shared: u32,
     /// NVIDIA's count of streaming multiprocessors (`VK_NV_shader_sm_builtins`), which the workgroup-scope products'
@@ -1074,6 +1076,7 @@ impl DeviceInner {
             coopmat_f16,
             coopmat_bf16,
             coopmat2,
+            stage_fp8_256: std::env::var("CANDLE_VULKAN_STAGE_FP8_256").is_ok_and(|v| v == "1"),
             coopmat2_reserved_shared: pcm2.workgroup_scope_reserved_shared_memory,
             shader_cores: psm.shader_sm_count,
             max_shared: limits.max_compute_shared_memory_size,
