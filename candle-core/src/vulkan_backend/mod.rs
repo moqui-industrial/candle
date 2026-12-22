@@ -163,7 +163,9 @@ pub use crate::vulkan_shared::{
 pub use device::{
     list_devices, save_pipeline_caches, set_pipeline_cache_path, take_profile, validation_errors,
 };
-pub use fused::{gated_delta_product, AttentionShape, DeltaShape, HeadsShape};
+pub use fused::{
+    gated_delta_product, gated_delta_product_steps, AttentionShape, DeltaShape, HeadsShape,
+};
 pub use nn::RopeKind;
 pub use quant::MoeTiles;
 

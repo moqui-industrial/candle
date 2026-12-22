@@ -692,6 +692,53 @@ fn device_grouping_preserves_rows() -> Result<()> {
     Ok(())
 }
 
+/// Narrow up and wide down products used during token verification. Pad
+/// each expert by four rows to force the ordinary path on the same data.
+#[test]
+fn iq1_m_indexed_verification_matches_unpacked_experts() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (experts, n, topk) = (3, 48, 10);
+    let dtype = GgmlDType::IQ1M;
+    for (k, rows) in [(768, 1), (4096, topk)] {
+        let (cpu, gpu) = weights(dtype, &[experts, n, k], 87, &device)?;
+        let mut padded = Vec::new();
+        let bytes = k / dtype.block_size() * dtype.type_size();
+        for expert in cpu.data()?.chunks_exact(n * bytes) {
+            padded.extend_from_slice(expert);
+            padded.extend_from_slice(&expert[..4 * bytes]);
+        }
+        let old = candle_core::quantized::ggml_file::qtensor_from_ggml(
+            dtype,
+            &padded,
+            vec![experts, n + 4, k],
+            &device,
+        )?;
+        for tokens in 1..=4 {
+            let ids: Vec<u32> = (0..=tokens * topk).map(|i| (i % experts) as u32).collect();
+            let ids = Tensor::from_vec(ids, tokens * topk + 1, &Device::Cpu)?;
+            let ids_g = ids
+                .to_device(&device)?
+                .narrow(0, 1, tokens * topk)?
+                .reshape((tokens, topk))?;
+            let x = pseudo_random(&[tokens + 1, rows, k], 321)?;
+            let xg = x.to_device(&device)?.narrow(0, 1, tokens)?;
+            let want = reference_moe(
+                &cpu,
+                &x.narrow(0, 1, tokens)?,
+                &ids_g.to_device(&Device::Cpu)?,
+            )?;
+            let before = vulkan::fallback_counts();
+            let got = gpu.indexed_moe_forward(&xg, &ids_g)?;
+            let regular = old.indexed_moe_forward(&xg, &ids_g)?.narrow(2, 0, n)?;
+            no_fallbacks(&before, "IQ1_M verification");
+            close(&want, &got, 1e-4, "IQ1_M indexed verification")?;
+            close(&regular, &got, 0., "IQ1_M reduction order")?;
+        }
+    }
+    Ok(())
+}
+
 /// The wide IQ3 tiles, with a partial last output tile, two superblocks
 /// along K and more than 32 pairs for one expert. Give the others 15, 16
 /// and 17 pairs to cover skipping the second 16-column matrix exactly

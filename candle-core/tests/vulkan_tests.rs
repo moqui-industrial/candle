@@ -1159,7 +1159,7 @@ fn gated_delta_product_preserves_prefix_and_column_order() -> Result<()> {
     let mut input = vec![0f32; 3 * 16896];
     // After a decay by 1/2, update the same unit key three times with
     // beta=1/2 and values 1, 2, 3. Read back the selected value column.
-    for x in input.chunks_exact_mut(16896).skip(1) {
+    for x in input.as_chunks_mut::<16896>().0.iter_mut().skip(1) {
         x[head * 128 + key] = 1.;
         for j in 0..3 {
             x[(1 + j) * 3072 + head * 128 + key] = 1.;
@@ -1196,6 +1196,14 @@ fn gated_delta_product_preserves_prefix_and_column_order() -> Result<()> {
         &Tensor::cat(&[a, b], 0)?,
         1e-6,
     )?;
+    let (read, states) =
+        vulkan::gated_delta_product_steps(&x, &alpha, &beta, &params, &state)?.unwrap();
+    agree(&read.to_device(&Device::Cpu)?, &out, 1e-6)?;
+    assert_eq!(states.dims(), [2, 24, 64, 128]);
+    agree(&states.i(0)?.to_device(&Device::Cpu)?, &prefix, 1e-6)?;
+    agree(&states.i(1)?.to_device(&Device::Cpu)?, &end, 1e-6)?;
+    let (_, resumed) = run(1, &states.i(0)?)?;
+    agree(&resumed.to_device(&Device::Cpu)?, &end, 1e-6)?;
     agree(&next.to_device(&Device::Cpu)?, &end, 1e-6)?;
     assert_eq!(
         state
@@ -1218,6 +1226,7 @@ fn gated_delta_product_preserves_prefix_and_column_order() -> Result<()> {
         alpha.repeat((256, 1))?,
         beta.repeat((256, 1))?,
     );
+    assert!(vulkan::gated_delta_product_steps(&x, &alpha, &beta, &params, &state)?.is_none());
     let (all, _) = vulkan::gated_delta_product(&x, &alpha, &beta, &params, &state)?.unwrap();
     assert_eq!(all.dims(), [512, 1536]);
     let last = all.i((511, head * 64 + col))?.to_scalar::<f32>()?;

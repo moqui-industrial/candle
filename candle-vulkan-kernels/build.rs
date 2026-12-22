@@ -513,6 +513,19 @@ fn variants() -> Vec<Variant> {
                 .define("MUL_MAT_ID=1")
                 .define("USE_SUBGROUP_ADD=1"),
         );
+        if t == "iq1_m" {
+            for (name, width, reduce) in [
+                ("up", 768, "USE_SUBGROUP_ADD_NO_SHMEM=1"),
+                ("down", 4096, "USE_SUBGROUP_ADD=1"),
+            ] {
+                v.push(
+                    quant(format!("qmv_id_sg_{name}_{t}"), mv)
+                        .define("MUL_MAT_ID=1")
+                        .define(format!("IQ1M_K={width}"))
+                        .define(reduce),
+                );
+            }
+        }
         v.push(quant(format!("qrows_{t}"), "ggml/get_rows_quant.comp"));
         v.push(quant(format!("qmm_{t}"), "ggml/mul_mm_q.comp"));
         v.push(

@@ -1,6 +1,6 @@
 #version 450
-// From ggml-vulkan's vulkan-shaders/mul_mat_vec_iq1_m.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), unchanged but for this
-// header.
+// From ggml-vulkan's vulkan-shaders/mul_mat_vec_iq1_m.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), with packed
+// loads and a shared lookup table across independent subgroups for narrow experts.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
@@ -24,10 +24,22 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
     // Loop over rows in the superblock
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         // Load per-block scales and shift for quantization
+#ifdef IQ1M_K
+        // Four 16-bit scales, high nibbles forming the common half scale.
+        const uint lo = data_a_packed32[ibi].scales[0];
+        const uint hi = data_a_packed32[ibi].scales[1];
+        const uint bits = ((lo >> 12) & 15) | ((lo >> 24) & 240)
+                        | ((hi >> 4) & 3840) | ((hi >> 16) & 61440);
+        const float d = unpackHalf2x16(bits).x;
+        const uint sc = (sc_index < 2 ? lo : hi) >> (16 * (sc_index & 1) + sc_shift);
+        const uint packed_qh = data_a_packed16[ibi].qh[ib32];
+        const uint packed_qs = data_a_packed32[ibi].qs[ib32];
+#else
         const uint16_t[4] scales = data_a[ibi].scales;
         const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
         const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
         const uint sc = data_a[ibi].scales[sc_index] >> sc_shift;
+#endif
 
         // Temporary caches for decoding
         FLOAT_TYPE dl_cache[4];
@@ -37,8 +49,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
         // Precompute the multiplier and lookup values for 4 sub-blocks
         [[unroll]] for (uint l = 0; l < 4; ++l) {
             dl_cache[l] = FLOAT_TYPE(d * (2 * bitfieldExtract(sc, 3 * int(l / 2), 3) + 1));
+#ifdef IQ1M_K
+            const uint qh = packed_qh >> (4 * l);
+            const uint qs = (packed_qs >> (8 * l)) & 255;
+#else
             const uint qh = data_a[ibi].qh[qh_base + l / 2] >> (4 * (l & 1));
             const uint qs = data_a[ibi].qs[qs_base + l];
+#endif
             gvf_cache[l] = iq1s_grid[qs | ((qh & 7) << 8)];
             delta_cache[l] = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
         }
@@ -97,11 +114,20 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
 
+#ifdef IQ1M_K
+    const uint num_blocks_per_row = IQ1M_K / QUANT_K;
+#else
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+#endif
 
     // 8 threads are used to process each block
+#if IQ1M_K == 768
+    const uint blocks_per_wg = 4;
+    const uint tid = gl_SubgroupInvocationID;
+#else
     const uint blocks_per_wg = gl_WorkGroupSize.x/8;
     const uint tid = gl_LocalInvocationID.x;
+#endif
     const uint itid = tid % 8;  // 0...7
     const uint ix = tid / 8;
 
@@ -118,10 +144,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
-
+    const uint tile = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
     init_iq_shmem(gl_WorkGroupSize);
-
+#if IQ1M_K == 768
+    if (tile >= p.stride_d / (4 * NUM_ROWS)) return; // a split X/Z grid may have padding
+    // Each subgroup owns four rows and reduces them in its own lanes.
+    compute_outputs(NUM_ROWS * (tile * 4 + gl_SubgroupID), NUM_ROWS);
+#elif IQ1M_K == 4096
+    if (tile >= p.stride_d / NUM_ROWS) return;
+    compute_outputs(NUM_ROWS * tile, NUM_ROWS);
+#else
+    const uint first_row = NUM_ROWS * tile;
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
         compute_outputs(first_row, NUM_ROWS);
@@ -131,4 +164,5 @@ void main() {
         }
         compute_outputs(first_row, p.stride_d - first_row);
     }
+#endif
 }

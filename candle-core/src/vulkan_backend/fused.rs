@@ -1435,11 +1435,36 @@ pub fn gated_delta_product(
     params: &crate::Tensor,
     state: &crate::Tensor,
 ) -> Result<Option<(crate::Tensor, crate::Tensor)>> {
+    gated_delta_product_impl(qkv, alpha, beta, params, state, false)
+}
+
+/// Verify up to four tokens in one GDP pass. Returns the readouts and
+/// (tokens, 24, 64, 128) states, so the caller can commit any prefix
+/// without replaying the recurrence. The input state remains immutable.
+pub fn gated_delta_product_steps(
+    qkv: &crate::Tensor,
+    alpha: &crate::Tensor,
+    beta: &crate::Tensor,
+    params: &crate::Tensor,
+    state: &crate::Tensor,
+) -> Result<Option<(crate::Tensor, crate::Tensor)>> {
+    gated_delta_product_impl(qkv, alpha, beta, params, state, true)
+}
+
+fn gated_delta_product_impl(
+    qkv: &crate::Tensor,
+    alpha: &crate::Tensor,
+    beta: &crate::Tensor,
+    params: &crate::Tensor,
+    state: &crate::Tensor,
+    steps: bool,
+) -> Result<Option<(crate::Tensor, crate::Tensor)>> {
     use crate::{op::BackpropOp, Storage, Tensor};
     let &[t, 16896] = qkv.dims() else {
         return Ok(None);
     };
     if !(1..=512).contains(&t)
+        || (steps && t > 4)
         || alpha.dims() != [t, 24]
         || beta.dims() != [t, 72]
         || params.dims() != [2, 24]
@@ -1478,11 +1503,13 @@ pub fn gated_delta_product(
     };
     let factors = x.device.alloc_storage(t * 24 * 8, DType::F32)?;
     let out = x.device.alloc_storage(t * 1536, DType::F32)?;
-    let next = x.device.alloc_storage(24 * 64 * 128, DType::F32)?;
+    let rows = if steps { t } else { 1 };
+    let next = x.device.alloc_storage(rows * 24 * 64 * 128, DType::F32)?;
     let specs = [lanes, 64 / lanes];
     let push = offsets
         .into_iter()
-        .fold(Push::default().u(t as u32), Push::u);
+        .fold(Push::default().u(t as u32), Push::u)
+        .u(steps as u32);
     inner.dispatch_with(
         prepare,
         &specs,
@@ -1513,7 +1540,11 @@ pub fn gated_delta_product(
         Tensor::from_storage(Storage::Vulkan(out), (t, 1536), BackpropOp::none(), false),
         Tensor::from_storage(
             Storage::Vulkan(next),
-            (24, 64, 128),
+            if steps {
+                vec![t, 24, 64, 128]
+            } else {
+                vec![24, 64, 128]
+            },
             BackpropOp::none(),
             false,
         ),

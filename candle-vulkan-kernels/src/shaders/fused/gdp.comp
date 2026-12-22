@@ -15,6 +15,7 @@ layout(push_constant) uniform Params {
     uint beta_off;
     uint params_off;
     uint state_off;
+    uint steps;
 } p;
 layout(binding = 0) readonly buffer QKV { vec2 x[]; };
 
@@ -84,7 +85,12 @@ void main() {
         [[unroll]] for (uint r = 0; r < R; ++r) readout += dot(s[r], x[q + r] * norm.x);
         readout = subgroupAdd(readout);
         if (lane == 0) y[t * 1536 + c] = readout * inversesqrt(128.0);
+        if (p.steps != 0) {
+            [[unroll]] for (uint r = 0; r < R; ++r) updated[t * 98304 + base + r] = s[r];
+        }
     }
-    [[unroll]] for (uint r = 0; r < R; ++r) updated[base + r] = s[r];
+    if (p.steps == 0) {
+        [[unroll]] for (uint r = 0; r < R; ++r) updated[base + r] = s[r];
+    }
 }
 #endif

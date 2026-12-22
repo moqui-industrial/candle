@@ -1029,7 +1029,29 @@ impl VulkanStorage {
             return Ok(Some(out));
         }
         let rows = mat_vec_rows(inner.info.vendor_id, dtype);
-        let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
+        // IQ1_M's 768-wide up projection can share the 4 KiB codebook across
+        // four independent subgroups. Each still computes the same four rows.
+        // At width 4096 all four subgroups cooperate on each set of four rows.
+        let (kernel, block, tile) = if dtype == GgmlDType::IQ1M
+            && matches!((k, block), (768, 32) | (4096, 128))
+            && n.is_multiple_of(16)
+            && inner.info.vendor_id == 0x10de
+            && caps.subgroup_size == 32
+            && caps.max_subgroup_workgroup >= 128
+            && caps.subgroup_arithmetic
+        {
+            let name = if k == 768 {
+                "qmv_id_sg_up_iq1_m"
+            } else {
+                "qmv_id_sg_down_iq1_m"
+            };
+            inner.kernel(name).map_or((kernel, block, rows), |fast| {
+                (fast, 128, if k == 768 { 4 * rows } else { rows })
+            })
+        } else {
+            (kernel, block, rows)
+        };
+        let (gx, gz) = mat_vec_grid(n, tile, caps.max_groups_x as usize);
         let total = tokens * topk;
         let mut base = 0;
         while base < total {
