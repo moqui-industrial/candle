@@ -626,11 +626,25 @@ impl VulkanStorage {
         let cooperative = caps
             .coopmat_f16
             .and_then(|shape| {
-                let kernel = inner.kernel(&format!("qmm_id_cm_{t}"))?;
-                Some((
-                    kernel,
-                    with_bk(coopmat_tile(shape, caps.subgroup_size, n, MOE_TILE_COLS, 1)),
-                ))
+                let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, MOE_TILE_COLS, 1));
+                // Qwen4 routes a prompt across many experts. Eight subgroups
+                // reuse the same 32 routed input rows across 128 output rows,
+                // staging two IQ3_S scale groups per K step.
+                if t == "iq3_s" && n >= 128 && regular.warp == 32 && shape == [16, 16, 16] {
+                    let wide = Tile {
+                        block: 256,
+                        bm: 128,
+                        bk: 64,
+                        wm: 16,
+                        ..regular
+                    };
+                    if usable(&wide, true) {
+                        if let Some(kernel) = inner.kernel("qmm_id_wide_iq3_s") {
+                            return Some((kernel, wide));
+                        }
+                    }
+                }
+                Some((inner.kernel(&format!("qmm_id_cm_{t}"))?, regular))
             })
             .filter(|(_, tile)| usable(tile, true));
         let (kernel, tile) = match cooperative {

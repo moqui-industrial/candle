@@ -499,6 +499,34 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// The wide IQ3_S tile, with a partial last output tile, two superblocks
+/// along K and more than 32 pairs for one expert. The other experts get
+/// short tiles. Test both the gate/up and the per-choice down routing.
+#[test]
+fn wide_iq3_s_experts_agree_with_the_cpu() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (experts, n, k, tokens, topk) = (9, 136, 512, 39, 2);
+    let (cpu, gpu) = weights(GgmlDType::IQ3S, &[experts, n, k], 73, &device)?;
+    let ids: Vec<u32> = (0..tokens)
+        .flat_map(|i| [0, 1 + (i % (experts - 1)) as u32])
+        .collect();
+    let ids = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
+    let groups = QTensor::moe_tiles(&ids.to_device(&device)?, experts)?.expect("on Vulkan");
+    for rows in [1, topk] {
+        let x = pseudo_random(&[tokens, rows, k], 61)?;
+        let want = reference_moe(&cpu, &x, &ids)?;
+        let input = x.reshape((tokens * rows, k))?.to_device(&device)?;
+        let before = vulkan::fallback_counts();
+        let got = gpu
+            .moe_mmq_forward_grouped(&input, &groups)?
+            .expect("IQ3_S");
+        no_fallbacks(&before, "wide IQ3_S");
+        close(&want, &got, 4e-3, "wide IQ3_S")?;
+    }
+    Ok(())
+}
+
 /// The experts' products with each expert dequantized on the CPU, in f32.
 fn reference_moe(w: &QTensor, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
     let wd = w.dequantize(&Device::Cpu)?;

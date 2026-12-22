@@ -110,6 +110,7 @@ mod tests {
             let f16 = k.name.contains("_cm_")
                 || k.name.contains("_cm2_")
                 || k.name.starts_with("qmm_pair_")
+                || k.name == "qmm_id_wide_iq3_s"
                 || k.name == "attention_gqa_f16";
             assert_eq!(k.needs & super::NEEDS_FLOAT16 != 0, f16, "{}", k.name);
         }

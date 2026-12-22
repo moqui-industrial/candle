@@ -47,7 +47,8 @@ layout(constant_id = 10) const uint WARP = 32;
 
 // For Q4_K the low and high nibble of a byte belong to two groups
 // separated by 32 columns. Stage both in one trip through the K loop.
-#ifdef PAIR_K
+// The wide IQ3_S expert tile also spans two 32-value scale groups.
+#if defined(PAIR_K) || defined(WIDE_IQ3_S)
 #define BK 64
 #else
 #define BK 32
@@ -85,7 +86,7 @@ uint a_row0 = 0;
 uint pair0 = 0;
 uint pairs = 0;
 
-#if defined(PAIR_K)
+#if defined(PAIR_K) || defined(WIDE_IQ3_S)
 #define LOAD_VEC_A 8
 #elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ1_M) \
     || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
@@ -451,6 +452,25 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     store_a(r, k_pair + 1, vec2((sign &   4) != 0 ? -v.z : v.z,
                                         (sign &   8) != 0 ? -v.w : v.w));
 
+#elif defined(WIDE_IQ3_S)
+    // Eight consecutive weights share a sign byte, a scale and two 9-bit
+    // grid indices. The packed16 view keeps the 110-byte block aligned.
+    const uint ib = idx / 32;
+    const uint iqs = idx % 32;
+    const uint iqh = iqs / 4;
+    const uint qs = data_a_packed16[ib].qs[iqs];
+    const uint qh = data_a[ib].qh[iqh] >> (2 * (iqs % 4));
+    const uint signs = data_a[ib].signs[iqs];
+    const uint scale = data_a[ib].scales[iqs / 8];
+    const float db = float(data_a[ib].d) * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
+    [[unroll]] for (uint j = 0; j < 2; j++) {
+        const uint grid = iq3s_grid[((qs >> (8 * j)) & 255) | (((qh >> j) & 1) << 8)];
+        const vec4 v = db * vec4(unpack8(grid));
+        const uint sign = signs >> (j * 4);
+        const uint kp = c * 4 + j * 2;
+        store_a(r, kp, vec2((sign & 1) != 0 ? -v.x : v.x, (sign & 2) != 0 ? -v.y : v.y));
+        store_a(r, kp + 1, vec2((sign & 4) != 0 ? -v.z : v.z, (sign & 8) != 0 ? -v.w : v.w));
+    }
 #elif defined(DATA_A_IQ3_S)
     const uint k_pair = c * LOAD_VEC_A / 2;
 

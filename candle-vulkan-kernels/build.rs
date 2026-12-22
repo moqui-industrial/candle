@@ -514,6 +514,15 @@ fn variants() -> Vec<Variant> {
                 });
             }
         }
+        if t == "iq3_s" {
+            v.push(
+                quant("qmm_id_wide_iq3_s".into(), "ggml/mul_mm_q.comp")
+                    .define("COOPMAT")
+                    .define("MUL_MAT_ID")
+                    .define("WIDE_IQ3_S")
+                    .requires("GL_KHR_cooperative_matrix"),
+            );
+        }
         v.push(quant(format!("qmm_id_{t}"), "ggml/mul_mm_q.comp").define("MUL_MAT_ID"));
         v.push(
             quant(format!("qmm_id_cm_{t}"), "ggml/mul_mm_q.comp")
