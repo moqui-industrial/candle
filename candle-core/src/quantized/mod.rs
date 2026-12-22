@@ -808,7 +808,10 @@ impl<T> Blocks<T> {
     }
 }
 
-impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Blocks<T> {
+impl<T: k_quants::GgmlType + Send + Sync + 'static> QuantizedType for Blocks<T>
+where
+    T::VecDotType: 'static,
+{
     fn is_mapped(&self) -> bool {
         matches!(self, Self::Mapped { .. })
     }
@@ -855,7 +858,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Blocks<T> {
             crate::bail!("indexed matmul: {} ids for top {topk}", ids.len())
         }
         let batch = ids.len() / topk;
-        if lhs.len() != batch * x_rows * k || dst.len() != batch * topk * n {
+        if lhs.len() != batch * x_rows * k || ids.len().checked_mul(n) != Some(dst.len()) {
             crate::bail!("indexed matmul: input or output does not fit {batch} rows of {topk}")
         }
         if let Some(&e) = ids.iter().find(|&&e| e as usize >= n_experts) {
@@ -908,27 +911,54 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Blocks<T> {
         }
         // Expert-major, for a prompt's many tokens: each expert's rows are read once, a slice of them at a time, for
         // all the (token, choice) pairs that chose it, whose quantized rows stay in the cache meanwhile.
-        let mut pairs: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+        let mut pairs: Vec<Vec<usize>> = vec![Vec::new(); n_experts];
         for (pair, &e) in ids.iter().enumerate() {
-            pairs[e as usize].push(pair as u32);
+            pairs[e as usize].push(pair);
         }
         let slices = n.div_ceil(EXPERT_ROWS_PER_TASK);
         let tasks: Vec<(usize, usize)> = (0..n_experts)
             .filter(|&e| !pairs[e].is_empty())
             .flat_map(|e| (0..slices).map(move |s| (e, s)))
             .collect();
+        // Short prompts rarely reuse a row. Keep the ordinary per-pair dot for them.
+        #[cfg(target_arch = "x86_64")]
+        let grouped = if T::DTYPE == GgmlDType::MXFP4
+            && kb.is_multiple_of(2)
+            && ids.len() / 2 >= n_experts
+            && mxfp4::expert::supported()
+        {
+            use std::any::Any;
+            (self as &dyn Any)
+                .downcast_ref::<Blocks<BlockMXFP4>>()
+                .zip((&xq as &dyn Any).downcast_ref::<Vec<k_quants::BlockQ8_0>>())
+                .map(|(w, a)| (w.as_slice(), mxfp4::expert::prepare(a)))
+        } else {
+            None
+        };
         let out = dst.as_mut_ptr() as usize;
         tasks.par_iter().for_each(|&(expert, slice)| {
             let rows = slice * EXPERT_ROWS_PER_TASK..((slice + 1) * EXPERT_ROWS_PER_TASK).min(n);
+            let put = |pair: usize, row: usize, v| {
+                // SAFETY: each (pair, row) of dst belongs to only this pair's expert and row's slice.
+                // The length was checked as batch * topk * n.
+                unsafe { *(out as *mut f32).add(pair * n + row) = v };
+            };
+            #[cfg(target_arch = "x86_64")]
+            if let Some((w, acts)) = &grouped {
+                let weights = &w[expert * n * kb..][..n * kb];
+                let divisor = if x_rows == 1 { topk } else { 1 };
+                // SAFETY: grouped requires supported() above.
+                unsafe {
+                    mxfp4::expert::rows(weights, kb, rows, acts, &pairs[expert], divisor, put)
+                };
+                return;
+            }
             for row in rows {
                 let w = &blocks[(expert * n + row) * kb..(expert * n + row + 1) * kb];
                 for &pair in &pairs[expert] {
-                    let pair = pair as usize;
                     let x = x_of(pair);
                     let v = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
-                    // SAFETY: each (pair, row) of `dst` belongs to one task alone: the pair's expert and the row's
-                    // slice; the index is within `dst`, whose length was checked as batch * topk * n.
-                    unsafe { *(out as *mut f32).add(pair * n + row) = v };
+                    put(pair, row, v);
                 }
             }
         });

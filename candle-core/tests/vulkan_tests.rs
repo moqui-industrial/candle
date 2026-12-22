@@ -1151,3 +1151,76 @@ fn devices_name_their_driver_version() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gated_delta_product_preserves_prefix_and_column_order() -> Result<()> {
+    let d = &dev()?;
+    let (head, col, key) = (17, 57, 119);
+    let mut input = vec![0f32; 3 * 16896];
+    // After a decay by 1/2, update the same unit key three times with
+    // beta=1/2 and values 1, 2, 3. Read back the selected value column.
+    for x in input.chunks_exact_mut(16896).skip(1) {
+        x[head * 128 + key] = 1.;
+        for j in 0..3 {
+            x[(1 + j) * 3072 + head * 128 + key] = 1.;
+            x[12288 + j * 1536 + head * 64 + col] = (j + 1) as f32;
+        }
+    }
+    let x = Tensor::from_vec(input, (3, 16896), d)?.narrow(0, 1, 2)?;
+    let alpha = Tensor::zeros((3, 24), DType::F32, d)?.narrow(0, 1, 2)?;
+    let beta = Tensor::zeros((3, 72), DType::F32, d)?.narrow(0, 1, 2)?;
+    let params = Tensor::new(&[[-1f32; 24], [0.; 24]], d)?;
+    let state = Tensor::zeros((24, 64, 128), DType::F32, d)?;
+    let Some((out, next)) = vulkan::gated_delta_product(&x, &alpha, &beta, &params, &state)? else {
+        assert!(
+            !d.as_vulkan_device()?.cooperative_matrices(),
+            "expected GDP on a cooperative matrix device"
+        );
+        eprintln!("GDP unavailable on {d:?}");
+        return Ok(());
+    };
+    let run = |i, s| -> Result<_> {
+        Ok(vulkan::gated_delta_product(
+            &x.narrow(0, i, 1)?,
+            &alpha.narrow(0, i, 1)?,
+            &beta.narrow(0, i, 1)?,
+            &params,
+            s,
+        )?
+        .unwrap())
+    };
+    let (a, prefix) = run(0, &state)?;
+    let (b, end) = run(1, &prefix)?;
+    agree(
+        &out.to_device(&Device::Cpu)?,
+        &Tensor::cat(&[a, b], 0)?,
+        1e-6,
+    )?;
+    agree(&next.to_device(&Device::Cpu)?, &end, 1e-6)?;
+    assert_eq!(
+        state
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .copied()
+            .sum::<f32>(),
+        0.
+    );
+    let expected = 2.125f32;
+    let before = prefix.flatten_all()?.to_vec1::<f32>()?;
+    assert!((before[(head * 64 + col) * 128 + key] - expected).abs() < 1e-5);
+    let out = out.to_vec2::<f32>()?;
+    assert!((out[0][head * 64 + col] - expected / 128f32.sqrt()).abs() < 1e-5);
+    assert!((out[1][head * 64 + col] - (expected + expected / 16.) / 128f32.sqrt()).abs() < 1e-5);
+    assert!(vulkan::gated_delta_product(&x, &alpha, &beta, &params, &state.t()?)?.is_none());
+    let (x, alpha, beta) = (
+        x.repeat((256, 1))?,
+        alpha.repeat((256, 1))?,
+        beta.repeat((256, 1))?,
+    );
+    let (all, _) = vulkan::gated_delta_product(&x, &alpha, &beta, &params, &state)?.unwrap();
+    assert_eq!(all.dims(), [512, 1536]);
+    let last = all.i((511, head * 64 + col))?.to_scalar::<f32>()?;
+    assert!((last - (expected * 16. / 15.) / 128f32.sqrt()).abs() < 1e-5);
+    Ok(())
+}

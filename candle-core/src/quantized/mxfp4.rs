@@ -7,6 +7,9 @@
 use super::k_quants::{BlockQ8_0, GgmlType, QK8_0};
 use super::GgmlDType;
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod expert;
+
 pub const QK_MXFP4: usize = 32;
 const _: () = assert!(QK_MXFP4 == QK8_0);
 
@@ -173,6 +176,59 @@ mod tests {
             assert_eq!(BlockMXFP4::vec_dot_unopt(n, &xs, &ys), dot);
             assert_eq!(BlockMXFP4::vec_dot(n, &xs, &ys), dot);
         }
+    }
+
+    /// Each expert gets a different group size. Exercise all six tile widths,
+    /// a second tile, the partial last row slice, and both activation layouts.
+    #[test]
+    fn mxfp4_grouped_rows_match_pairwise_dots_bit_for_bit() -> crate::Result<()> {
+        use crate::quantized::{Blocks, QuantizedType};
+        let (experts, n, topk) = (7usize, 33usize, 2usize);
+        let mut ids = [0u32; 28];
+        // Expert frequencies 7, 6, 5, 4, 3, 2, 1, spread across different slots.
+        let mut next = 0;
+        for e in 0..experts {
+            for _ in e..experts {
+                ids[next] = e as u32;
+                next = (next + 5) % ids.len();
+            }
+        }
+        let mut seed = 17u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for kb in [3, 24, 128] {
+            let k = kb * 32;
+            let w = Blocks::Owned(
+                (0..experts * n * kb)
+                    .map(|_| BlockMXFP4 {
+                        e: 106 + (random() % 21) as u8,
+                        qs: std::array::from_fn(|_| random() as u8),
+                    })
+                    .collect(),
+            );
+            for slots in [1, topk] {
+                let x: Vec<_> = (0..ids.len() / topk * slots * k)
+                    .map(|_| random() as i32 as f32 / 2147483648.)
+                    .collect();
+                let mut dst = vec![0.; ids.len() * n];
+                w.indexed_matmul_t((experts, n, k), &x, slots, &ids, topk, &mut dst)?;
+                let mut q = vec![BlockQ8_0::zeros(); kb];
+                for (pair, &e) in ids.iter().enumerate() {
+                    let start = (pair / (topk / slots)) * k;
+                    BlockQ8_0::from_float(&x[start..start + k], &mut q);
+                    for row in 0..n {
+                        let start = (e as usize * n + row) * kb;
+                        let dot = BlockMXFP4::vec_dot(k, &w.as_slice()[start..start + kb], &q);
+                        assert_eq!(dot.to_bits(), dst[pair * n + row].to_bits());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

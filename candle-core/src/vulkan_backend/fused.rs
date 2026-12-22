@@ -1420,3 +1420,102 @@ impl VulkanStorage {
         Ok(Some(out))
     }
 }
+
+/// NemoChonk's FP32 gated delta product. A single decay per token precedes
+/// three sequential updates, then one scaled read. The state has shape
+/// (24 heads, 64 value columns, 128 keys). The input state is immutable.
+///
+/// Returns (readout, next state), or None for unsupported devices or layouts.
+/// qkv rows are Q, three K and three V projections. alpha and beta contain
+/// one and three logits per head, respectively. params holds A followed by dt.
+pub fn gated_delta_product(
+    qkv: &crate::Tensor,
+    alpha: &crate::Tensor,
+    beta: &crate::Tensor,
+    params: &crate::Tensor,
+    state: &crate::Tensor,
+) -> Result<Option<(crate::Tensor, crate::Tensor)>> {
+    use crate::{op::BackpropOp, Storage, Tensor};
+    let &[t, 16896] = qkv.dims() else {
+        return Ok(None);
+    };
+    if !(1..=512).contains(&t)
+        || alpha.dims() != [t, 24]
+        || beta.dims() != [t, 72]
+        || params.dims() != [2, 24]
+        || state.dims() != [24, 64, 128]
+    {
+        return Ok(None);
+    }
+    let inputs = [qkv, alpha, beta, params, state];
+    let refs = inputs.map(Tensor::storage_and_layout);
+    let mut offsets = [0; 5];
+    let mut buffers = Vec::with_capacity(5);
+    for (i, (s, l)) in refs.iter().enumerate() {
+        let Storage::Vulkan(storage) = &**s else {
+            return Ok(None);
+        };
+        let Some(off) = f32_at(storage, l, inputs[i].elem_count()) else {
+            return Ok(None);
+        };
+        offsets[i] = off;
+        buffers.push(storage);
+    }
+    same_device("gated_delta_product", &buffers)?;
+    let x = buffers[0];
+    let inner = x.inner();
+    let Some(lanes) = x.subgroups_planned() else {
+        return Ok(None);
+    };
+    if inner.caps.max_bindings < 5 || offsets[0] % 2 != 0 || offsets[4] % 2 != 0 {
+        return Ok(None);
+    }
+    let (Some(prepare), Some(rule)) = (
+        inner.kernel("gdp_prepare_f32"),
+        inner.kernel("gdp_rule_f32"),
+    ) else {
+        return Ok(None);
+    };
+    let factors = x.device.alloc_storage(t * 24 * 8, DType::F32)?;
+    let out = x.device.alloc_storage(t * 1536, DType::F32)?;
+    let next = x.device.alloc_storage(24 * 64 * 128, DType::F32)?;
+    let specs = [lanes, 64 / lanes];
+    let push = offsets
+        .into_iter()
+        .fold(Push::default().u(t as u32), Push::u);
+    inner.dispatch_with(
+        prepare,
+        &specs,
+        &[
+            &x.buffer,
+            &buffers[1].buffer,
+            &buffers[2].buffer,
+            &buffers[3].buffer,
+            &factors.buffer,
+        ],
+        &push.0,
+        [24 * t as u32, 1, 1],
+    )?;
+    inner.dispatch_with(
+        rule,
+        &specs,
+        &[
+            &x.buffer,
+            &factors.buffer,
+            &buffers[4].buffer,
+            &out.buffer,
+            &next.buffer,
+        ],
+        &push.0,
+        [1536, 1, 1],
+    )?;
+    Ok(Some((
+        Tensor::from_storage(Storage::Vulkan(out), (t, 1536), BackpropOp::none(), false),
+        Tensor::from_storage(
+            Storage::Vulkan(next),
+            (24, 64, 128),
+            BackpropOp::none(),
+            false,
+        ),
+    )))
+}

@@ -144,10 +144,15 @@ mod tests {
         } else {
             assert!(super::skipped().contains(&"matmul_cm_bf16"));
         }
-        // Each kernel writes its output, the last binding of every kernel so far; the rest are read.
+        // Each kernel writes at least one output. GDP writes both the readout and the next state.
         for k in super::all() {
             assert_ne!(k.writes, 0, "{}", k.name);
         }
+        assert_eq!(super::get("gdp_prepare_f32").unwrap().writes, 1 << 4);
+        assert_eq!(
+            super::get("gdp_rule_f32").unwrap().writes,
+            (1 << 3) | (1 << 4)
+        );
         assert_eq!(super::get("gdn_prepare_f32").unwrap().writes, 1 << 4);
         assert_eq!(super::get("gdn_prepared_f32").unwrap().writes, 1 << 5);
         assert_eq!(super::get("binary_f32").unwrap().writes, 1 << 2);

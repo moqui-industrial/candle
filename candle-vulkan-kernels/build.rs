@@ -388,6 +388,8 @@ fn variants() -> Vec<Variant> {
         ("top_k_chunks_f32", "fused/select.comp", "TOP_K_CHUNKS"),
         ("top_k_f32", "fused/select.comp", "TOP_K"),
         ("qsa_select_f32", "fused/select.comp", "QSA_SELECT"),
+        ("gdp_prepare_f32", "fused/gdp.comp", "PREPARE"),
+        ("gdp_rule_f32", "fused/gdp.comp", "RULE"),
         ("gdn_rule_f32", "fused/gdn.comp", "RULE"),
         ("gdn_prefill_f32", "fused/gdn.comp", "PREFILL"),
         ("gdn_prepare_f32", "fused/gdn.comp", "PREPARE"),

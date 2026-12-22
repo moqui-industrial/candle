@@ -1,0 +1,90 @@
+#version 450
+// Gated Delta Product, 24 heads, 128 keys, 64 values, three writes.
+// Input rows are [Q; K0,K1,K2; V0,V1,V2], each term head-major.
+// PREPARE shares one normalization and one set of gates per token and
+// head across all columns. RULE keeps a column in registers for the
+// entire prompt and writes the new state separately to preserve snapshots.
+#include "fused.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint R = 2; // vec2s per lane
+layout(push_constant) uniform Params {
+    uint tokens;
+    uint x_off;
+    uint alpha_off;
+    uint beta_off;
+    uint params_off;
+    uint state_off;
+} p;
+layout(binding = 0) readonly buffer QKV { vec2 x[]; };
+
+#ifdef PREPARE
+layout(binding = 1) readonly buffer Alpha { float alpha[]; };
+layout(binding = 2) readonly buffer Beta { float beta[]; };
+layout(binding = 3) readonly buffer Weights { float w[]; }; // A, dt
+layout(binding = 4) writeonly buffer Factors { vec4 factors[]; };
+
+void main() {
+    const uint i = gl_WorkGroupID.x;
+    const uint t = i / 24;
+    const uint h = i % 24;
+    const uint q = p.x_off / 2 + t * 8448 + h * 64 + gl_SubgroupInvocationID * R;
+    vec4 norm = vec4(0);
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            vec2 a = x[q + j * 1536 + r];
+            norm[j] += dot(a, a);
+        }
+    }
+    norm = inversesqrt(subgroupAdd(norm) + 1.e-6);
+    if (gl_SubgroupInvocationID == 0) {
+        float y = alpha[p.alpha_off + i] + w[p.params_off + 24 + h];
+        // log1p(exp(y)), retaining small decays when exp(y) is near zero.
+        float e = exp(min(y, 20.0));
+        float soft = y > 20.0 ? y : y < -5.0 ? e * (1.0 - e * (0.5 - e / 3.0)) : log(1.0 + e);
+        uint b = p.beta_off + t * 72 + h;
+        factors[2 * i] = norm;
+        factors[2 * i + 1] = vec4(exp(soft * w[p.params_off + h]),
+            sigmoid_f(beta[b]), sigmoid_f(beta[b + 24]), sigmoid_f(beta[b + 48]));
+    }
+}
+#else
+layout(binding = 1) readonly buffer Factors { vec4 factors[]; };
+layout(binding = 2) readonly buffer State { vec2 prev[]; };
+layout(binding = 3) writeonly buffer Output { float y[]; };
+layout(binding = 4) writeonly buffer Next { vec2 updated[]; };
+
+void main() {
+    const uint c = gl_WorkGroupID.x;
+    const uint h = c / 64;
+    const uint lane = gl_SubgroupInvocationID * R;
+    const uint base = c * 64 + lane;
+    vec2 s[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) {
+        s[r] = prev[p.state_off / 2 + base + r];
+    }
+    for (uint t = 0; t < p.tokens; ++t) {
+        uint f = 2 * (t * 24 + h);
+        vec4 norm = factors[f];
+        vec4 gates = factors[f + 1];
+        uint q = p.x_off / 2 + t * 8448 + h * 64 + lane;
+        uint v = p.x_off / 2 + t * 8448 + 6144 + c / 2;
+        [[unroll]] for (uint r = 0; r < R; ++r) s[r] *= gates.x;
+        [[unroll]] for (uint j = 1; j <= 3; ++j) {
+            float pred = 0;
+            vec2 k[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                k[r] = x[q + j * 1536 + r] * norm[j];
+                pred += dot(s[r], k[r]);
+            }
+            float delta = (x[v + (j - 1) * 768][c % 2] - subgroupAdd(pred)) * gates[j];
+            [[unroll]] for (uint r = 0; r < R; ++r) s[r] += k[r] * delta;
+        }
+        float readout = 0;
+        [[unroll]] for (uint r = 0; r < R; ++r) readout += dot(s[r], x[q + r] * norm.x);
+        readout = subgroupAdd(readout);
+        if (lane == 0) y[t * 1536 + c] = readout * inversesqrt(128.0);
+    }
+    [[unroll]] for (uint r = 0; r < R; ++r) updated[base + r] = s[r];
+}
+#endif
