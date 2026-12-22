@@ -166,6 +166,32 @@ fn products_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// Full 64- and 128-row cooperative stores, the four trailing channels of
+/// Qwen4's narrow projection, and a partial prompt with nonzero input offset.
+#[test]
+fn q8_prompt_products() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for (m, n, k) in [
+        (128, 512, 256),
+        (512, 2048, 256),
+        (129, 260, 2048),
+        (128, 260, 2080),
+        (129, 512, 256),
+    ] {
+        let (cpu, gpu) = weights(GgmlDType::Q8_0, &[n, k], 129, &device)?;
+        let input = pseudo_random(&[m * k + 4], 51)?;
+        let rows = |data: &Tensor| data.narrow(0, 4, m * k)?.reshape((m, k));
+        let want = reference(&cpu, &rows(&input)?)?;
+        let before = vulkan::fallback_counts();
+        let got = QMatMul::from_qtensor(gpu)?.forward(&rows(&input.to_device(&device)?)?)?;
+        no_fallbacks(&before, "Q8_0 prompt");
+        let err = relative_error(&want, &got)?;
+        assert!(err < 1e-3, "Q8_0 {m}x{k} by {n}: {err}");
+    }
+    Ok(())
+}
+
 /// Both the direct cooperative stores and the bounded stores at a prompt
 /// tail, with nonzero input offset and distinct scales in each half-block.
 #[test]
@@ -461,7 +487,7 @@ fn experts_by_id_agree_with_the_cpu() -> Result<()> {
 fn grouped_experts_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
-    let (experts, n, topk, tokens) = (7, 72, 3, 45);
+    let (experts, n, topk, tokens) = (7, 136, 3, 45);
     for &dtype in TYPES {
         let k = if dtype.block_size() == 256 { 512 } else { 320 };
         let (cpu, gpu) = weights(dtype, &[experts, n, k], 53, &device)?;
@@ -500,16 +526,17 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
 }
 
 /// The wide IQ3_S tile, with a partial last output tile, two superblocks
-/// along K and more than 32 pairs for one expert. The other experts get
-/// short tiles. Test both the gate/up and the per-choice down routing.
+/// along K and more than 32 pairs for one expert. Give the others 15, 16
+/// and 17 pairs to cover skipping the second 16-column matrix exactly
+/// up to its boundary. Exercise gate/up and per-choice down routing.
 #[test]
 fn wide_iq3_s_experts_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
-    let (experts, n, k, tokens, topk) = (9, 136, 512, 39, 2);
+    let (experts, n, k, tokens, topk) = (4, 136, 512, 48, 2);
     let (cpu, gpu) = weights(GgmlDType::IQ3S, &[experts, n, k], 73, &device)?;
     let ids: Vec<u32> = (0..tokens)
-        .flat_map(|i| [0, 1 + (i % (experts - 1)) as u32])
+        .flat_map(|i| [0, 1 + u32::from(i >= 15) + u32::from(i >= 31)])
         .collect();
     let ids = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
     let groups = QTensor::moe_tiles(&ids.to_device(&device)?, experts)?.expect("on Vulkan");

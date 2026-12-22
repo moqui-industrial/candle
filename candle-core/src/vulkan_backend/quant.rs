@@ -369,6 +369,43 @@ impl VulkanStorage {
             let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
             let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1));
             let tile = dense_coopmat_tile(t, m, regular, |tile| usable(tile, true))?;
+            if t == "q8_0"
+                && n >= 256
+                && m >= 128
+                && inner.info.vendor_id == 0x10de
+                && tile.warp == 32
+                && shape == [16, 16, 16]
+            {
+                // With a long K and few outputs, a 64x64 tile leaves most
+                // SMs idle. Use more workgroups and four Q8 blocks per trip
+                // through the barriers. Keep bounded stores for partial tiles.
+                let blocks = n.div_ceil(64) * m.div_ceil(64);
+                if k >= 2048
+                    && k.is_multiple_of(128)
+                    && n <= 512
+                    && blocks <= caps.shader_cores as usize
+                {
+                    let deep = Tile {
+                        bm: 32,
+                        bn: 32,
+                        bk: 128,
+                        wm: 16,
+                        wn: 16,
+                        ..tile
+                    };
+                    if usable(&deep, true) {
+                        if let Some(kernel) = inner.kernel("qmm_cm_deep_q8_0") {
+                            return Some((kernel, deep));
+                        }
+                    }
+                }
+                // Only full tiles may store the cooperative matrices directly.
+                if m.is_multiple_of(tile.bn as usize) && n.is_multiple_of(tile.bm as usize) {
+                    if let Some(fast) = inner.kernel("qmm_cm_full_q8_0") {
+                        return Some((fast, tile));
+                    }
+                }
+            }
             // Load each Q4_K header and packed word once for two 32-column
             // groups. Keep the small tile for devices short on shared memory.
             if t == "q4_k" && k >= 4096 && tile.warp == 32 && shape == [16, 16, 16] {
@@ -634,8 +671,11 @@ impl VulkanStorage {
                     let wide = Tile {
                         block: 256,
                         bm: 128,
+                        bn: 32,
                         bk: 64,
                         wm: 16,
+                        // active_column tests the two halves of one 32-pair warp tile.
+                        wn: 32,
                         ..regular
                     };
                     if usable(&wide, true) {
@@ -644,7 +684,27 @@ impl VulkanStorage {
                         }
                     }
                 }
-                Some((inner.kernel(&format!("qmm_id_cm_{t}"))?, regular))
+                let kernel = inner.kernel(&format!("qmm_id_cm_{t}"))?;
+                // The smaller IQ formats share their grid across four
+                // subgroups instead of reloading it for every subgroup.
+                if inner.info.vendor_id == 0x10de
+                    && regular.warp == 32
+                    && shape == [16, 16, 16]
+                    && n >= 128
+                    && matches!(t, "iq3_xxs" | "iq2_s" | "iq2_xxs" | "iq2_xs" | "iq1_m")
+                {
+                    let rows = if t == "iq3_xxs" { 64 } else { 128 };
+                    let grouped = Tile {
+                        block: 128,
+                        bm: rows,
+                        wm: rows / 4,
+                        ..regular
+                    };
+                    if usable(&grouped, true) {
+                        return Some((kernel, grouped));
+                    }
+                }
+                Some((kernel, regular))
             })
             .filter(|(_, tile)| usable(tile, true));
         let (kernel, tile) = match cooperative {

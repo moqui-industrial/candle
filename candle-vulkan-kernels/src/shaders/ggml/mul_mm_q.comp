@@ -50,6 +50,9 @@ layout(constant_id = 10) const uint WARP = 32;
 // The wide IQ3_S expert tile also spans two 32-value scale groups.
 #if defined(PAIR_K) || defined(WIDE_IQ3_S)
 #define BK 64
+#elif defined(DEEP_Q8_0)
+// Four consecutive Q8_0 blocks share one pair of workgroup barriers.
+#define BK 128
 #else
 #define BK 32
 #endif
@@ -465,11 +468,12 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     const float db = float(data_a[ib].d) * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
     [[unroll]] for (uint j = 0; j < 2; j++) {
         const uint grid = iq3s_grid[((qs >> (8 * j)) & 255) | (((qh >> j) & 1) << 8)];
-        const vec4 v = db * vec4(unpack8(grid));
-        const uint sign = signs >> (j * 4);
+        // Each bit negates one value. Flip its sign before rounding to the shared f16 tile.
+        const uvec4 mask = (uvec4(signs) << (uvec4(31, 30, 29, 28) - 4 * j)) & 0x80000000u;
+        const vec4 v = uintBitsToFloat(floatBitsToUint(db * vec4(unpack8(grid))) ^ mask);
         const uint kp = c * 4 + j * 2;
-        store_a(r, kp, vec2((sign & 1) != 0 ? -v.x : v.x, (sign & 2) != 0 ? -v.y : v.y));
-        store_a(r, kp + 1, vec2((sign & 4) != 0 ? -v.z : v.z, (sign & 8) != 0 ? -v.w : v.w));
+        store_a(r, kp, v.xy);
+        store_a(r, kp + 1, v.zw);
     }
 #elif defined(DATA_A_IQ3_S)
     const uint k_pair = c * LOAD_VEC_A / 2;
@@ -528,6 +532,19 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
 #include "q4_k_prefetch.glsl"
 #endif
 
+#if defined(COOPMAT)
+// Each of the eight IQ3_S subgroups spans all 32 pairs. A short
+// expert tile needs only the first 16-column cooperative matrix.
+// The pair count is uniform across the entire workgroup.
+bool active_column(uint col) {
+#ifdef WIDE_IQ3_S
+    return col == 0 || pairs > 16;
+#else
+    return true;
+#endif
+}
+#endif
+
 void load_tiles(uint ir, uint ic, uint block) {
     const uint tid = gl_LocalInvocationID.x;
 #ifdef PREFETCH_Q4_K
@@ -552,6 +569,10 @@ void load_tiles(uint ir, uint ic, uint block) {
             break;
         }
         const uint r = e / (BK / 4);
+#ifdef WIDE_IQ3_S
+        // 256 invocations load 16 rows of 64 values per iteration.
+        if (!active_column(i)) break;
+#endif
         const uint kk = (e % (BK / 4)) * 4;
         vec4 v = vec4(0.0);
 #if defined(MUL_MAT_ID)
@@ -626,15 +647,19 @@ void main() {
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             // The warp's B matrices once a step, each multiplied by each of its A matrices.
             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-                coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SH_STRIDE + i / 2, SH_STRIDE,
-                            gl_CooperativeMatrixLayoutColumnMajor);
+                if (active_column(cm_col)) {
+                    coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SH_STRIDE + i / 2, SH_STRIDE,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                 coopMatLoad(cache_a, buf_a, (warp_r * WM + cm_row * TM) * SH_STRIDE + i / 2, SH_STRIDE,
                             gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-                    sums[cm_col * cms_per_row + cm_row] =
-                        coopMatMulAdd(cache_a, cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
+                    if (active_column(cm_col)) {
+                        sums[cm_col * cms_per_row + cm_row] =
+                            coopMatMulAdd(cache_a, cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
+                    }
                 }
             }
         }
@@ -656,6 +681,7 @@ void main() {
     // written to D in bounds and with consecutive invocations along M.
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            if (!active_column(cm_col)) break;
             coopMatStore(sums[cm_col * cms_per_row + cm_row], stage, warp_i * TM * TN, TM,
                          gl_CooperativeMatrixLayoutColumnMajor);
             subgroupMemoryBarrierShared();

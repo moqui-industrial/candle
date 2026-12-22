@@ -494,6 +494,20 @@ fn variants() -> Vec<Variant> {
                 .define("COOPMAT")
                 .requires("GL_KHR_cooperative_matrix"),
         );
+        if t == "q8_0" {
+            v.push(
+                quant("qmm_cm_deep_q8_0".into(), "ggml/mul_mm_q.comp")
+                    .define("COOPMAT")
+                    .define("DEEP_Q8_0")
+                    .requires("GL_KHR_cooperative_matrix"),
+            );
+            v.push(
+                quant("qmm_cm_full_q8_0".into(), "ggml/mul_mm_q.comp")
+                    .define("COOPMAT")
+                    .define("FAST_STORE")
+                    .requires("GL_KHR_cooperative_matrix"),
+            );
+        }
         if t == "q4_k" {
             v.push(
                 quant("qmm_pair_prefetch_q4_k".into(), "ggml/mul_mm_q.comp")
