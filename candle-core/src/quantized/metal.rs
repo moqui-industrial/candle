@@ -24,6 +24,9 @@ pub struct QMetalStorage {
 
 impl QMetalStorage {
     pub fn zeros(device: &MetalDevice, elem_count: usize, dtype: GgmlDType) -> Result<Self> {
+        if dtype == GgmlDType::MXFP4 {
+            crate::bail!("MXFP4 requires CPU or Vulkan storage")
+        }
         if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
             crate::bail!("{dtype:?} must be loaded from quantized blocks")
         }
@@ -52,6 +55,9 @@ impl QMetalStorage {
         dtype: GgmlDType,
     ) -> Result<Self> {
         // Request the GGUF reader's copy path so these blocks can be repacked.
+        if dtype == GgmlDType::MXFP4 {
+            crate::bail!("MXFP4 requires CPU or Vulkan storage")
+        }
         if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
             crate::bail!("{dtype:?} must be repacked for Metal")
         }
@@ -222,7 +228,9 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockIQ2xxs> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIQ2xxs::to_float(&vec, &mut out);
             }
-            GgmlDType::IQ1S | GgmlDType::Q2_0 => crate::bail!("expected repacked GPU storage"),
+            GgmlDType::MXFP4 | GgmlDType::IQ1S | GgmlDType::Q2_0 => {
+                crate::bail!("expected repacked GPU storage")
+            }
             GgmlDType::IQ1M => {
                 let vec: Vec<crate::quantized::BlockIQ1m> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIQ1m::to_float(&vec, &mut out);
@@ -731,7 +739,7 @@ fn metal_kernel_dtype(value: GgmlDType) -> candle_metal_kernels::GgmlDType {
         GgmlDType::IQ2S => candle_metal_kernels::GgmlDType::IQ2S,
         GgmlDType::IQ2XS => candle_metal_kernels::GgmlDType::IQ2XS,
         GgmlDType::IQ2XXS => candle_metal_kernels::GgmlDType::IQ2XXS,
-        GgmlDType::IQ1S | GgmlDType::Q2_0 => unreachable!("repacked at upload"),
+        GgmlDType::MXFP4 | GgmlDType::IQ1S | GgmlDType::Q2_0 => unreachable!("repacked at upload"),
         GgmlDType::IQ1M => candle_metal_kernels::GgmlDType::IQ1M,
     }
 }

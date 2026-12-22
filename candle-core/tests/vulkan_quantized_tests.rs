@@ -9,6 +9,7 @@ use candle_core::{test_utils::vulkan_test_device, vulkan, DType, Device, Module,
 
 /// The types with Vulkan kernels.
 const TYPES: &[GgmlDType] = &[
+    GgmlDType::MXFP4,
     GgmlDType::Q2_0,
     GgmlDType::Q4_0,
     GgmlDType::Q4_1,
@@ -61,7 +62,9 @@ fn grid_blocks(dtype: GgmlDType, n: usize, seed: u64) -> Vec<u8> {
                 (x >> 32) as u8
             })
             .collect();
-        if dtype == GgmlDType::IQ1M {
+        if dtype == GgmlDType::MXFP4 {
+            block[0] = 118 + block[0] % 5;
+        } else if dtype == GgmlDType::IQ1M {
             // The scale is in the high 4 bits of the last four u16.
             for i in 0..4 {
                 let b = &mut block[48 + 2 * i + 1];

@@ -51,6 +51,7 @@ fn dense_coopmat_tile(
 /// The kernels' name for a GGML type with quantized kernels.
 pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
     Some(match dtype {
+        GgmlDType::MXFP4 => "mxfp4",
         GgmlDType::Q2_0 => "q2_0",
         GgmlDType::Q4_0 => "q4_0",
         GgmlDType::Q4_1 => "q4_1",
@@ -1114,6 +1115,7 @@ fn cm2_fits(caps: &super::device::Caps, tile: &Cm2Tile, t: &str, id: bool) -> bo
 /// 16 values, and the grid quantizations' codebooks (IQ1_S and IQ1_M use 16-bit entries).
 fn table_bytes(t: &str) -> u32 {
     match t {
+        "mxfp4" => 16,
         "iq4_nl" | "iq4_xs" => 64,
         "iq1_s" | "iq1_m" => 2048 * 2,
         "iq2_xxs" => 256 * 8,

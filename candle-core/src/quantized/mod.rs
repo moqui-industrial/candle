@@ -23,6 +23,8 @@ pub mod iq_grid_quants;
 mod iq_grid_tables;
 pub mod iq_quants;
 pub mod k_quants;
+pub mod mxfp4;
+use mxfp4::BlockMXFP4;
 #[cfg(feature = "metal")]
 pub mod metal;
 #[cfg(feature = "metal")]
@@ -175,6 +177,7 @@ impl GpuRepack {
             })
         }
         match T::DTYPE {
+            GgmlDType::MXFP4 => crate::bail!("MXFP4 requires CPU or Vulkan storage"),
             GgmlDType::IQ1S => {
                 let mut out = Vec::with_capacity(blocks.len());
                 for b in blocks {
@@ -223,6 +226,7 @@ impl QStorage {
                 GgmlDType::IQ2XXS => metal::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
                 GgmlDType::IQ1M => metal::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
                 GgmlDType::IQ1S => metal::load_quantized(d, as_t_slice::<BlockIQ1s>(data)),
+                GgmlDType::MXFP4 => crate::bail!("MXFP4 requires CPU or Vulkan storage"),
                 GgmlDType::Q2_0 => metal::load_quantized(d, as_t_slice::<BlockQ2_0>(data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(data)),
             },
@@ -250,6 +254,7 @@ impl QStorage {
                 GgmlDType::IQ2XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
                 GgmlDType::IQ1M => cuda::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
                 GgmlDType::IQ1S => cuda::load_quantized(d, as_t_slice::<BlockIQ1s>(data)),
+                GgmlDType::MXFP4 => crate::bail!("MXFP4 requires CPU or Vulkan storage"),
                 GgmlDType::Q2_0 => cuda::load_quantized(d, as_t_slice::<BlockQ2_0>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
@@ -459,6 +464,7 @@ pub enum GgmlDType {
     IQ2XXS,
     IQ1M,
     IQ1S,
+    MXFP4,
     Q2_0,
 }
 
@@ -487,6 +493,7 @@ impl GgmlDType {
             21 => Self::IQ3S,
             22 => Self::IQ2S,
             19 => Self::IQ1S,
+            39 => Self::MXFP4,
             42 => Self::Q2_0,
             29 => Self::IQ1M,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
@@ -520,6 +527,7 @@ impl GgmlDType {
             Self::IQ2XS => 17,
             Self::IQ2XXS => 16,
             Self::IQ1S => 19,
+            Self::MXFP4 => 39,
             Self::Q2_0 => 42,
             Self::IQ1M => 29,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
@@ -568,6 +576,10 @@ impl GgmlDType {
             ]),
             Self::IQ1M => owned(vec![BlockIQ1m::zeros(); elem_count / BlockIQ1m::BLCK_SIZE]),
             Self::IQ1S => owned(vec![BlockIQ1s::zeros(); elem_count / BlockIQ1s::BLCK_SIZE]),
+            Self::MXFP4 => owned(vec![
+                BlockMXFP4::zeros();
+                elem_count / BlockMXFP4::BLCK_SIZE
+            ]),
             Self::Q2_0 => owned(vec![BlockQ2_0::zeros(); elem_count / BlockQ2_0::BLCK_SIZE]),
             Self::BF16 => owned(vec![bf16::zeros(); elem_count]),
         }
@@ -599,6 +611,7 @@ impl GgmlDType {
             Self::IQ2XXS => owned(as_t_slice::<BlockIQ2xxs>(data).to_vec()),
             Self::IQ1M => owned(as_t_slice::<BlockIQ1m>(data).to_vec()),
             Self::IQ1S => owned(as_t_slice::<BlockIQ1s>(data).to_vec()),
+            Self::MXFP4 => owned(as_t_slice::<BlockMXFP4>(data).to_vec()),
             Self::Q2_0 => owned(as_t_slice::<BlockQ2_0>(data).to_vec()),
             Self::BF16 => owned(as_t_slice::<bf16>(data).to_vec()),
         }
@@ -635,6 +648,7 @@ impl GgmlDType {
             Self::IQ2XXS => mapped_blocks::<BlockIQ2xxs>(map, range),
             Self::IQ1M => mapped_blocks::<BlockIQ1m>(map, range),
             Self::IQ1S => mapped_blocks::<BlockIQ1s>(map, range),
+            Self::MXFP4 => mapped_blocks::<BlockMXFP4>(map, range),
             Self::Q2_0 => mapped_blocks::<BlockQ2_0>(map, range),
             Self::BF16 => mapped_blocks::<bf16>(map, range),
         }
@@ -668,6 +682,7 @@ impl GgmlDType {
             Self::IQ2XXS => std::mem::size_of::<BlockIQ2xxs>(),
             Self::IQ1M => std::mem::size_of::<BlockIQ1m>(),
             Self::IQ1S => std::mem::size_of::<BlockIQ1s>(),
+            Self::MXFP4 => std::mem::size_of::<BlockMXFP4>(),
             Self::Q2_0 => std::mem::size_of::<BlockQ2_0>(),
         }
     }
@@ -677,6 +692,7 @@ impl GgmlDType {
         match self {
             Self::F32 => 1,
             Self::F16 | Self::BF16 => 1,
+            Self::MXFP4 => mxfp4::QK_MXFP4,
             Self::Q2_0 => k_quants::QK2_0,
             Self::Q4_0 => k_quants::QK4_0,
             Self::Q4_1 => k_quants::QK4_1,
@@ -709,6 +725,7 @@ impl GgmlDType {
                 | Self::IQ2XXS
                 | Self::IQ1M
                 | Self::IQ1S
+                | Self::MXFP4
                 | Self::Q2_0
         )
     }

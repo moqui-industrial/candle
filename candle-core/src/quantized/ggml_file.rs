@@ -280,6 +280,9 @@ pub fn qtensor_from_ggml(
         }
         GgmlDType::IQ1M => from_raw_data::<super::BlockIQ1m>(raw_data, size_in_bytes, dims, device),
         GgmlDType::IQ1S => from_raw_data::<super::BlockIQ1s>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::MXFP4 => {
+            from_raw_data::<super::BlockMXFP4>(raw_data, size_in_bytes, dims, device)
+        }
         GgmlDType::Q2_0 => from_raw_data::<super::BlockQ2_0>(raw_data, size_in_bytes, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }

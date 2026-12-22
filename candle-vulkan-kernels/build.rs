@@ -43,6 +43,7 @@ const ELEM_BITS: &[u32] = &[8, 16, 32, 64];
 
 /// The GGML block types with quantized kernels: (name, the ggml shaders' DATA_A_ define).
 const QUANT_TYPES: &[(&str, &str)] = &[
+    ("mxfp4", "DATA_A_MXFP4"),
     ("q2_0", "DATA_A_Q2_0"),
     ("q4_0", "DATA_A_Q4_0"),
     ("q4_1", "DATA_A_Q4_1"),
@@ -591,7 +592,7 @@ fn variants() -> Vec<Variant> {
                 .requires("GL_KHR_cooperative_matrix"),
         );
         // These formats have KHR and scalar products but no NV tensor-load decoder.
-        if matches!(t, "iq1_s" | "q2_0") {
+        if matches!(t, "iq1_s" | "q2_0" | "mxfp4") {
             continue;
         }
         // NVIDIA's cooperative matrices of workgroup scope (ggml's mul_mm_cm2), the weight decoded as it loads, on

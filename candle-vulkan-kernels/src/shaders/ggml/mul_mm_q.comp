@@ -560,6 +560,16 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     store_a(r, k_pair + 1, v0.zw);
     store_a(r, k_pair + 8, v1.xy);
     store_a(r, k_pair + 9, v1.zw);
+#elif defined(DATA_A_MXFP4)
+    // One E8M0 scale followed by sixteen bytes. Adjacent nibbles
+    // in each byte belong to different halves of the block.
+    const uint ib = idx / 8;
+    const uint offset = (idx % 8) * 2;
+    const float scale = 0.5 * e8m0_to_fp32(data_a[ib].e);
+    const uint a = uint(data_a[ib].qs[offset]);
+    const uint b = uint(data_a[ib].qs[offset + 1]);
+    store_a(r, c, scale * vec2(kvalues_mxfp4[a & 15], kvalues_mxfp4[b & 15]));
+    store_a(r, c + 8, scale * vec2(kvalues_mxfp4[a >> 4], kvalues_mxfp4[b >> 4]));
 #elif defined(DATA_A_IQ4_NL)
     const uint k_pair = c * LOAD_VEC_A / 4;
     const uint ib = idx / 8;

@@ -766,6 +766,9 @@ impl QCudaStorage {
     }
 
     pub fn zeros(device: &CudaDevice, el_count: usize, dtype: GgmlDType) -> Result<Self> {
+        if dtype == GgmlDType::MXFP4 {
+            crate::bail!("MXFP4 requires CPU or Vulkan storage")
+        }
         if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
             crate::bail!("{dtype:?} must be loaded from quantized blocks")
         }
@@ -849,7 +852,9 @@ impl QCudaStorage {
             GgmlDType::IQ2S => deq::<crate::quantized::BlockIQ2s>(&buffer, block_len, &mut out),
             GgmlDType::IQ2XS => deq::<crate::quantized::BlockIQ2xs>(&buffer, block_len, &mut out),
             GgmlDType::IQ2XXS => deq::<crate::quantized::BlockIQ2xxs>(&buffer, block_len, &mut out),
-            GgmlDType::IQ1S | GgmlDType::Q2_0 => crate::bail!("expected repacked GPU storage"),
+            GgmlDType::MXFP4 | GgmlDType::IQ1S | GgmlDType::Q2_0 => {
+                crate::bail!("expected repacked GPU storage")
+            }
             GgmlDType::IQ1M => deq::<crate::quantized::BlockIQ1m>(&buffer, block_len, &mut out),
         }
 
