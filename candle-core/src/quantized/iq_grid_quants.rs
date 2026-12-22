@@ -1,4 +1,4 @@
-//! ggml's grid quantizations below 4 bits: `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS` and `IQ1_M`, read from GGUF
+//! ggml's grid quantizations below 4 bits: `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S` and `IQ1_M`, read from GGUF
 //! files (no quantizer: one searches the grids with an importance matrix, which is llama.cpp's work).
 //!
 //! A super-block is 256 values. Each 4 or 8 of them are a row of a codebook (`iq_grid_tables`), with a sign each, and
@@ -385,5 +385,61 @@ impl<T: Grid> GgmlType for T {
             sumf += d * sum as f32;
         }
         sumf
+    }
+}
+
+/// IQ1_S has one odd multiplier and one shift direction for each group of 32.
+/// The four three-bit high indices share the low 12 bits of that group's word.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ1s {
+    d: f16,
+    qs: [u8; QK_K / 8],
+    qh: [u16; QK_K / 32],
+}
+const _: () = assert!(std::mem::size_of::<BlockIQ1s>() == 50);
+
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+impl BlockIQ1s {
+    // IQ1_M stores the same grid, with a multiplier per 16 and a shift per 8.
+    pub(super) fn to_iq1m(&self) -> BlockIQ1m {
+        let mut block = BlockIQ1m {
+            qs: self.qs,
+            qh: [0; 16],
+            scales: [0; 4],
+        };
+        for (i, &h) in self.qh.iter().enumerate() {
+            let h = u16::from_le(h);
+            let multiplier = (h >> 12) & 7;
+            block.scales[i / 2] |= (multiplier | (multiplier << 3)) << (6 * (i % 2));
+            for j in 0..4 {
+                let nibble = ((h >> (3 * j)) & 7) | ((h >> 12) & 8);
+                block.qh[i * 2 + j / 2] |= (nibble as u8) << (4 * (j % 2));
+            }
+        }
+        for (i, scale) in block.scales.iter_mut().enumerate() {
+            *scale = (*scale | ((self.d.to_bits() >> (4 * i)) << 12)).to_le();
+        }
+        block
+    }
+}
+
+impl Grid for BlockIQ1s {
+    const KIND: GgmlDType = GgmlDType::IQ1S;
+
+    fn expand(&self, out: &mut Expanded) -> f32 {
+        for (i, &h) in self.qh.iter().enumerate() {
+            let h = u16::from_le(h);
+            out.scales[2 * i..2 * i + 2].fill(2 * ((h >> 12) & 7) as u8 + 1);
+            let shift = if h & 0x8000 == 0 { 1 } else { -1 };
+            for j in 0..4 {
+                let index = self.qs[4 * i + j] as usize | (((h as usize >> (3 * j)) & 7) << 8);
+                let at = 32 * i + 8 * j;
+                for (v, q) in out.values[at..at + 8].iter_mut().zip(&GRID_1[index]) {
+                    *v = q + shift;
+                }
+            }
+        }
+        self.d.to_f32() * 0.125
     }
 }

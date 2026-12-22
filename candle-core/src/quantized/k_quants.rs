@@ -21,6 +21,7 @@ fn has_avx2_fma() -> bool {
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
 
+pub const QK2_0: usize = 64;
 pub const QK4_0: usize = 32;
 pub const QK4_1: usize = 32;
 pub const QK5_0: usize = 32;
@@ -81,6 +82,71 @@ pub trait GgmlType: Sized + Clone + Send + Sync {
 
     /// Generic implementation of the dot product without simd optimizations.
     fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32;
+}
+
+/// Four consecutive codes per byte, least significant first, with zero at code 1.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockQ2_0 {
+    d: f16,
+    qs: [u8; QK2_0 / 4],
+}
+const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
+
+impl BlockQ2_0 {
+    // Q4_0 stores q - 8 instead of q - 1, with the upper 16 codes in the high nibbles.
+    #[cfg(any(feature = "cuda", feature = "metal", test))]
+    pub(super) fn to_q4_0(&self) -> [BlockQ4_0; 2] {
+        std::array::from_fn(|half| BlockQ4_0 {
+            d: self.d,
+            qs: std::array::from_fn(|i| {
+                let j = half * QK4_0 + i;
+                (self.code(j) + 7) | ((self.code(j + QK4_0 / 2) + 7) << 4)
+            }),
+        })
+    }
+
+    fn code(&self, i: usize) -> u8 {
+        (self.qs[i / 4] >> (2 * (i % 4))) & 3
+    }
+}
+
+impl GgmlType for BlockQ2_0 {
+    const DTYPE: GgmlDType = GgmlDType::Q2_0;
+    const BLCK_SIZE: usize = QK2_0;
+    type VecDotType = BlockQ8_0;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        for (x, out) in xs.iter().zip(ys.as_chunks_mut::<QK2_0>().0) {
+            let d = x.d.to_f32();
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = (x.code(i) as i32 - 1) as f32 * d;
+            }
+        }
+    }
+
+    fn from_float(_: &[f32], _: &mut [Self]) {
+        panic!("Q2_0 has no quantizer: its blocks come from a file")
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
+        let mut sum = 0.;
+        for (x, pair) in xs.iter().zip(ys.as_chunks::<2>().0).take(n / QK2_0) {
+            for (half, y) in pair.iter().enumerate() {
+                let dot: i32 =
+                    y.qs.iter()
+                        .enumerate()
+                        .map(|(i, &q)| (x.code(half * QK8_0 + i) as i32 - 1) * q as i32)
+                        .sum();
+                sum += x.d.to_f32() * y.d.to_f32() * dot as f32;
+            }
+        }
+        sum
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2429,11 +2495,6 @@ pub fn matmul<T: GgmlType>(
     rhs_t: &[T],
     dst: &mut [f32],
 ) -> Result<()> {
-    debug_assert_eq!(
-        T::BLCK_SIZE,
-        T::VecDotType::BLCK_SIZE,
-        "Mismatched block sizes"
-    );
     // Real asserts rather than debug ones: the workers below write `dst` through a raw pointer,
     // so an undersized `dst` would otherwise be written out of bounds instead of panicking.
     assert_eq!(
@@ -2448,7 +2509,9 @@ pub fn matmul<T: GgmlType>(
         dst.len(),
         m * n
     );
+    // A 64-element Q2_0 block consumes two 32-element Q8_0 activation blocks.
     let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+    let lhs_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
 
     // Thread-local scratch buffer reused across calls to avoid per-matmul
     // heap allocation of the quantized LHS.
@@ -2460,7 +2523,7 @@ pub fn matmul<T: GgmlType>(
 
     let elem_size = std::mem::size_of::<T::VecDotType>();
     // Required scratch buffer length in u64
-    let required_scratch_len = (m * k_in_blocks * elem_size).div_ceil(8);
+    let required_scratch_len = (m * lhs_blocks * elem_size).div_ceil(8);
 
     LHS_SCRATCH.with(|cell| -> Result<()> {
         let mut scratch = cell.borrow_mut();
@@ -2472,7 +2535,7 @@ pub fn matmul<T: GgmlType>(
         let lhs_b: &mut [T::VecDotType] = unsafe {
             std::slice::from_raw_parts_mut(
                 scratch.as_mut_ptr() as *mut T::VecDotType,
-                m * k_in_blocks,
+                m * lhs_blocks,
             )
         };
         // f32, f16, and bf16 support direct copy
@@ -2480,7 +2543,7 @@ pub fn matmul<T: GgmlType>(
             T::VecDotType::direct_copy(lhs, lhs_b);
         } else {
             for row_idx in 0..m {
-                let lhs_b_mut = &mut lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
+                let lhs_b_mut = &mut lhs_b[row_idx * lhs_blocks..(row_idx + 1) * lhs_blocks];
                 let lhs = &lhs[row_idx * k..(row_idx + 1) * k];
                 T::VecDotType::from_float(lhs, lhs_b_mut)
             }
@@ -2491,7 +2554,7 @@ pub fn matmul<T: GgmlType>(
         let pool = crate::utils::barrier_pool();
         let lhs_b: &[T::VecDotType] = lhs_b;
         let dst_ptr = dst.as_mut_ptr() as usize;
-        let lhs_row = |row_idx: usize| &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
+        let lhs_row = |row_idx: usize| &lhs_b[row_idx * lhs_blocks..(row_idx + 1) * lhs_blocks];
 
         // Four dot products of one lhs row against the column quad starting at `col`.
         // SAFETY (for the raw dst writes below): every (row, column) of dst is written by exactly
@@ -2744,8 +2807,8 @@ pub fn matmul_f16<T: GgmlType>(
         crate::bail!("unexpected lhs length {} {mkn:?}", lhs.len());
     }
 
-    let k_in_lhs_blocks = k.div_ceil(T::BLCK_SIZE);
-    let k_in_rhs_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
+    let k_in_lhs_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
+    let k_in_rhs_blocks = k.div_ceil(T::BLCK_SIZE);
     let mut lhs_b = vec![T::VecDotType::zeros(); m * k_in_lhs_blocks];
     for row_idx in 0..m {
         let lhs_b = &mut lhs_b[row_idx * k_in_lhs_blocks..(row_idx + 1) * k_in_lhs_blocks];

@@ -199,7 +199,11 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     super::QTensor::new(data, dims)
 }
 
-/// Creates a [Tensor] from a raw GGML tensor.
+/// Creates a quantized tensor from raw GGML blocks.
+///
+/// On CUDA and Metal the device stores IQ1_S as IQ1_M and Q2_0 as Q4_0.
+/// This preserves the values. The returned dtype and block bytes describe
+/// device storage, which can therefore differ from the file.
 pub fn qtensor_from_ggml(
     ggml_dtype: GgmlDType,
     raw_data: &[u8],
@@ -214,6 +218,8 @@ pub fn qtensor_from_ggml(
             "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
         )
     }
+    // A device may repack to narrower blocks. Validate rows in the source format first.
+    super::check_shape(&shape, block_size)?;
     let size_in_bytes = (tensor_elems / block_size)
         .checked_mul(ggml_dtype.type_size())
         .ok_or_else(|| crate::Error::TensorSizeOverflow {
@@ -273,6 +279,8 @@ pub fn qtensor_from_ggml(
             from_raw_data::<super::BlockIQ2xxs>(raw_data, size_in_bytes, dims, device)
         }
         GgmlDType::IQ1M => from_raw_data::<super::BlockIQ1m>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::IQ1S => from_raw_data::<super::BlockIQ1s>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::Q2_0 => from_raw_data::<super::BlockQ2_0>(raw_data, size_in_bytes, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }

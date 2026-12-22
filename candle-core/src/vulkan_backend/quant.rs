@@ -51,6 +51,7 @@ fn dense_coopmat_tile(
 /// The kernels' name for a GGML type with quantized kernels.
 pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
     Some(match dtype {
+        GgmlDType::Q2_0 => "q2_0",
         GgmlDType::Q4_0 => "q4_0",
         GgmlDType::Q4_1 => "q4_1",
         GgmlDType::Q5_0 => "q5_0",
@@ -68,6 +69,7 @@ pub(crate) fn type_name(dtype: GgmlDType) -> Option<&'static str> {
         GgmlDType::IQ2S => "iq2_s",
         GgmlDType::IQ2XS => "iq2_xs",
         GgmlDType::IQ2XXS => "iq2_xxs",
+        GgmlDType::IQ1S => "iq1_s",
         GgmlDType::IQ1M => "iq1_m",
         _ => return None,
     })
@@ -105,6 +107,7 @@ fn mat_vec_rows(vendor_id: u32, dtype: GgmlDType) -> u32 {
         | GgmlDType::IQ2S
         | GgmlDType::IQ2XS
         | GgmlDType::IQ2XXS
+        | GgmlDType::IQ1S
         | GgmlDType::IQ1M => 2 * rm_kq,
         _ => rm_kq,
     }
@@ -1022,11 +1025,11 @@ fn cm2_fits(caps: &super::device::Caps, tile: &Cm2Tile, t: &str, id: bool) -> bo
 }
 
 /// The shared memory a type's kernels fill with its lookup table at their start (types.glsl's `init_iq_shmem`): IQ4's
-/// 16 values, and the grid quantizations' codebooks (IQ1_M's in 16-bit entries).
+/// 16 values, and the grid quantizations' codebooks (IQ1_S and IQ1_M use 16-bit entries).
 fn table_bytes(t: &str) -> u32 {
     match t {
         "iq4_nl" | "iq4_xs" => 64,
-        "iq1_m" => 2048 * 2,
+        "iq1_s" | "iq1_m" => 2048 * 2,
         "iq2_xxs" => 256 * 8,
         "iq2_xs" => 512 * 8,
         "iq2_s" => 1024 * 8,

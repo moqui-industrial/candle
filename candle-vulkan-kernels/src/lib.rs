@@ -116,8 +116,8 @@ mod tests {
         }
         // Every quantized type has each of its forms.
         for t in [
-            "q4_0", "q8_0", "q4_k", "q6_k", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs", "iq2_s",
-            "iq2_xs", "iq2_xxs", "iq1_m",
+            "q2_0", "q4_0", "q8_0", "q4_k", "q6_k", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs",
+            "iq2_s", "iq2_xs", "iq2_xxs", "iq1_s", "iq1_m",
         ] {
             for form in [
                 "qmv",

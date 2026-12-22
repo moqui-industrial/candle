@@ -24,6 +24,9 @@ pub struct QMetalStorage {
 
 impl QMetalStorage {
     pub fn zeros(device: &MetalDevice, elem_count: usize, dtype: GgmlDType) -> Result<Self> {
+        if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
+            crate::bail!("{dtype:?} must be loaded from quantized blocks")
+        }
         let size = elem_count * dtype.type_size() / dtype.block_size();
         let buffer = device
             .new_buffer_builder()
@@ -48,6 +51,10 @@ impl QMetalStorage {
         range: std::ops::Range<usize>,
         dtype: GgmlDType,
     ) -> Result<Self> {
+        // Request the GGUF reader's copy path so these blocks can be repacked.
+        if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
+            crate::bail!("{dtype:?} must be repacked for Metal")
+        }
         let len = range.len();
         if !len.is_multiple_of(dtype.type_size()) {
             crate::bail!("a mapped {dtype:?} window of {len} bytes is not whole blocks")
@@ -215,6 +222,7 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockIQ2xxs> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIQ2xxs::to_float(&vec, &mut out);
             }
+            GgmlDType::IQ1S | GgmlDType::Q2_0 => crate::bail!("expected repacked GPU storage"),
             GgmlDType::IQ1M => {
                 let vec: Vec<crate::quantized::BlockIQ1m> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIQ1m::to_float(&vec, &mut out);
@@ -663,6 +671,18 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device: &MetalDevice,
     data: &[T],
 ) -> Result<QStorage> {
+    use super::GpuRepack;
+    match GpuRepack::from_blocks(data)? {
+        Some(GpuRepack::IQ1M(blocks)) => upload_quantized(device, &blocks),
+        Some(GpuRepack::Q4_0(blocks)) => upload_quantized(device, &blocks),
+        None => upload_quantized(device, data),
+    }
+}
+
+fn upload_quantized<T: super::GgmlType + 'static>(
+    device: &MetalDevice,
+    data: &[T],
+) -> Result<QStorage> {
     let buffer = device
         .new_buffer_builder()
         .with_data(data)
@@ -711,6 +731,7 @@ fn metal_kernel_dtype(value: GgmlDType) -> candle_metal_kernels::GgmlDType {
         GgmlDType::IQ2S => candle_metal_kernels::GgmlDType::IQ2S,
         GgmlDType::IQ2XS => candle_metal_kernels::GgmlDType::IQ2XS,
         GgmlDType::IQ2XXS => candle_metal_kernels::GgmlDType::IQ2XXS,
+        GgmlDType::IQ1S | GgmlDType::Q2_0 => unreachable!("repacked at upload"),
         GgmlDType::IQ1M => candle_metal_kernels::GgmlDType::IQ1M,
     }
 }

@@ -96,7 +96,7 @@ uint input_row[BN * BK / 4 / BLOCK_SIZE];
 
 #if defined(PAIR_K) || defined(WIDE_IQ3)
 #define LOAD_VEC_A 8
-#elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ1_M) \
+#elif defined(DATA_A_Q2_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ1_M) \
     || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define LOAD_VEC_A 8
 #elif defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
@@ -136,7 +136,16 @@ void store_a(uint r, uint kp, vec2 v) {
 // counts LOAD_VEC_A-value chunks from A's start, and its `k_pair` the pairs of the tile's row.
 void load_a(const uint r, const uint c, const uint row, const uint block) {
     const uint idx = (row * p.K + block) / LOAD_VEC_A + c;
-#if defined(DATA_A_Q4_0)
+#if defined(DATA_A_Q2_0)
+    // A 64-element block has one half scale and four consecutive codes in each byte.
+    const uint ib = idx / 8;
+    const float d = float(data_a_packed16[ib].d);
+    const uint codes = uint(data_a_packed16[ib].qs[idx % 8]);
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uvec2 pair = (uvec2(codes) >> (4 * k + uvec2(0, 2))) & 3u;
+        store_a(r, c * 4 + k, (vec2(pair) - 1.0) * d);
+    }
+#elif defined(DATA_A_Q4_0)
     const uint k_pair = c * LOAD_VEC_A / 4;
     const uint ib = idx / 4;
     const uint iqs = idx & 0x03;
@@ -319,6 +328,18 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     const uint qh = (uint(data_a_packed16[ib].qh[qhi]) >> qhshift) & 0x0303;
     const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
     store_a(r, k_pair, q);
+#elif defined(DATA_A_IQ1_S)
+    // One grid index per eight values. Four indices share the same scale and offset.
+    const uint ib = idx / 32;
+    const uint h = data_a[ib].qh[(idx % 32) / 4];
+    const uint code = uint(data_a[ib].qs[idx % 32]) | (bitfieldExtract(h, 3 * int(idx % 4), 3) << 8);
+    const int grid = int(int16_t(iq1s_grid[code]));
+    const float d = float(data_a[ib].d) * float(2 * bitfieldExtract(h, 12, 3) + 1);
+    const float delta = (h & 0x8000u) != 0 ? -IQ1S_DELTA : IQ1S_DELTA;
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        const vec2 pair = vec2(bitfieldExtract(grid, 4 * k, 2), bitfieldExtract(grid, 4 * k + 2, 2));
+        store_a(r, c * 4 + k, (pair + delta) * d);
+    }
 #elif defined(DATA_A_IQ1_M)
     const uint k_pair = c * LOAD_VEC_A / 2;
 

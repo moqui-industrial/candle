@@ -9,6 +9,7 @@ use candle_core::{test_utils::vulkan_test_device, vulkan, DType, Device, Module,
 
 /// The types with Vulkan kernels.
 const TYPES: &[GgmlDType] = &[
+    GgmlDType::Q2_0,
     GgmlDType::Q4_0,
     GgmlDType::Q4_1,
     GgmlDType::Q5_0,
@@ -26,6 +27,7 @@ const TYPES: &[GgmlDType] = &[
     GgmlDType::IQ2S,
     GgmlDType::IQ2XS,
     GgmlDType::IQ2XXS,
+    GgmlDType::IQ1S,
     GgmlDType::IQ1M,
 ];
 
@@ -148,7 +150,11 @@ fn products_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
     for &dtype in TYPES {
-        let k = if dtype.block_size() == 256 { 768 } else { 352 };
+        let k = if dtype.block_size() == 256 {
+            768
+        } else {
+            352usize.next_multiple_of(dtype.block_size())
+        };
         for n in [7, 129] {
             let (cpu, gpu) = weights(dtype, &[n, k], n as u64, &device)?;
             let mm = QMatMul::from_qtensor(gpu)?;
@@ -269,7 +275,11 @@ fn products_with_a_residual_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
     for &dtype in TYPES {
-        let k = if dtype.block_size() == 256 { 768 } else { 352 };
+        let k = if dtype.block_size() == 256 {
+            768
+        } else {
+            352usize.next_multiple_of(dtype.block_size())
+        };
         let n = 129;
         let (cpu, gpu) = weights(dtype, &[n, k], 7, &device)?;
         let mm = QMatMul::from_qtensor(gpu)?;

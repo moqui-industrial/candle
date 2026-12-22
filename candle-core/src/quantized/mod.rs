@@ -1,7 +1,9 @@
 use crate::{
     backend::BackendStorage, CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
 };
-use iq_grid_quants::{BlockIQ1m, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs};
+use iq_grid_quants::{
+    BlockIQ1m, BlockIQ1s, BlockIQ2s, BlockIQ2xs, BlockIQ2xxs, BlockIQ3s, BlockIQ3xxs,
+};
 use iq_quants::{BlockIQ4nl, BlockIQ4xs};
 use k_quants::*;
 use memmap2::Mmap;
@@ -155,6 +157,43 @@ pub enum QStorage {
     Vulkan(vulkan::QVulkanStorage),
 }
 
+/// Lossless encodings for formats without direct CUDA or Metal kernels. Only
+/// the new blocks are uploaded so the device keeps a single quantized copy.
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+enum GpuRepack {
+    IQ1M(Vec<BlockIQ1m>),
+    Q4_0(Vec<BlockQ4_0>),
+}
+
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+impl GpuRepack {
+    fn from_blocks<T: GgmlType + 'static>(blocks: &[T]) -> Result<Option<Self>> {
+        // GgmlType is public, so a DTYPE alone cannot justify casting T.
+        fn checked<U: GgmlType + 'static>(block: &dyn std::any::Any) -> Result<&U> {
+            block.downcast_ref::<U>().ok_or_else(|| {
+                crate::Error::Msg(format!("unexpected block type for {:?}", U::DTYPE))
+            })
+        }
+        match T::DTYPE {
+            GgmlDType::IQ1S => {
+                let mut out = Vec::with_capacity(blocks.len());
+                for b in blocks {
+                    out.push(checked::<BlockIQ1s>(b)?.to_iq1m());
+                }
+                Ok(Some(Self::IQ1M(out)))
+            }
+            GgmlDType::Q2_0 => {
+                let mut out = Vec::with_capacity(2 * blocks.len());
+                for b in blocks {
+                    out.extend(checked::<BlockQ2_0>(b)?.to_q4_0());
+                }
+                Ok(Some(Self::Q4_0(out)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 impl QStorage {
     pub fn from_data(data: Cow<'_, [u8]>, device: &Device, dtype: GgmlDType) -> Result<Self> {
         let data: &[u8] = &data;
@@ -183,6 +222,8 @@ impl QStorage {
                 GgmlDType::IQ2XS => metal::load_quantized(d, as_t_slice::<BlockIQ2xs>(data)),
                 GgmlDType::IQ2XXS => metal::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
                 GgmlDType::IQ1M => metal::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
+                GgmlDType::IQ1S => metal::load_quantized(d, as_t_slice::<BlockIQ1s>(data)),
+                GgmlDType::Q2_0 => metal::load_quantized(d, as_t_slice::<BlockQ2_0>(data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(data)),
             },
             Device::Cuda(d) => match dtype {
@@ -208,6 +249,8 @@ impl QStorage {
                 GgmlDType::IQ2XS => cuda::load_quantized(d, as_t_slice::<BlockIQ2xs>(data)),
                 GgmlDType::IQ2XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ2xxs>(data)),
                 GgmlDType::IQ1M => cuda::load_quantized(d, as_t_slice::<BlockIQ1m>(data)),
+                GgmlDType::IQ1S => cuda::load_quantized(d, as_t_slice::<BlockIQ1s>(data)),
+                GgmlDType::Q2_0 => cuda::load_quantized(d, as_t_slice::<BlockQ2_0>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
             Device::Vulkan(d) => Ok(Self::Vulkan(vulkan::QVulkanStorage::from_data(
@@ -415,6 +458,8 @@ pub enum GgmlDType {
     IQ2XS,
     IQ2XXS,
     IQ1M,
+    IQ1S,
+    Q2_0,
 }
 
 impl GgmlDType {
@@ -441,6 +486,8 @@ impl GgmlDType {
             18 => Self::IQ3XXS,
             21 => Self::IQ3S,
             22 => Self::IQ2S,
+            19 => Self::IQ1S,
+            42 => Self::Q2_0,
             29 => Self::IQ1M,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             30 => Self::BF16,
@@ -472,6 +519,8 @@ impl GgmlDType {
             Self::IQ2S => 22,
             Self::IQ2XS => 17,
             Self::IQ2XXS => 16,
+            Self::IQ1S => 19,
+            Self::Q2_0 => 42,
             Self::IQ1M => 29,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             Self::BF16 => 30,
@@ -518,6 +567,8 @@ impl GgmlDType {
                 elem_count / BlockIQ2xxs::BLCK_SIZE
             ]),
             Self::IQ1M => owned(vec![BlockIQ1m::zeros(); elem_count / BlockIQ1m::BLCK_SIZE]),
+            Self::IQ1S => owned(vec![BlockIQ1s::zeros(); elem_count / BlockIQ1s::BLCK_SIZE]),
+            Self::Q2_0 => owned(vec![BlockQ2_0::zeros(); elem_count / BlockQ2_0::BLCK_SIZE]),
             Self::BF16 => owned(vec![bf16::zeros(); elem_count]),
         }
     }
@@ -547,6 +598,8 @@ impl GgmlDType {
             Self::IQ2XS => owned(as_t_slice::<BlockIQ2xs>(data).to_vec()),
             Self::IQ2XXS => owned(as_t_slice::<BlockIQ2xxs>(data).to_vec()),
             Self::IQ1M => owned(as_t_slice::<BlockIQ1m>(data).to_vec()),
+            Self::IQ1S => owned(as_t_slice::<BlockIQ1s>(data).to_vec()),
+            Self::Q2_0 => owned(as_t_slice::<BlockQ2_0>(data).to_vec()),
             Self::BF16 => owned(as_t_slice::<bf16>(data).to_vec()),
         }
     }
@@ -581,6 +634,8 @@ impl GgmlDType {
             Self::IQ2XS => mapped_blocks::<BlockIQ2xs>(map, range),
             Self::IQ2XXS => mapped_blocks::<BlockIQ2xxs>(map, range),
             Self::IQ1M => mapped_blocks::<BlockIQ1m>(map, range),
+            Self::IQ1S => mapped_blocks::<BlockIQ1s>(map, range),
+            Self::Q2_0 => mapped_blocks::<BlockQ2_0>(map, range),
             Self::BF16 => mapped_blocks::<bf16>(map, range),
         }
     }
@@ -612,6 +667,8 @@ impl GgmlDType {
             Self::IQ2XS => std::mem::size_of::<BlockIQ2xs>(),
             Self::IQ2XXS => std::mem::size_of::<BlockIQ2xxs>(),
             Self::IQ1M => std::mem::size_of::<BlockIQ1m>(),
+            Self::IQ1S => std::mem::size_of::<BlockIQ1s>(),
+            Self::Q2_0 => std::mem::size_of::<BlockQ2_0>(),
         }
     }
 
@@ -620,6 +677,7 @@ impl GgmlDType {
         match self {
             Self::F32 => 1,
             Self::F16 | Self::BF16 => 1,
+            Self::Q2_0 => k_quants::QK2_0,
             Self::Q4_0 => k_quants::QK4_0,
             Self::Q4_1 => k_quants::QK4_1,
             Self::Q5_0 => k_quants::QK5_0,
@@ -629,9 +687,13 @@ impl GgmlDType {
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => k_quants::QK_K,
             Self::IQ4NL => iq_quants::QK4_NL,
             Self::IQ4XS => k_quants::QK_K,
-            Self::IQ3S | Self::IQ3XXS | Self::IQ2S | Self::IQ2XS | Self::IQ2XXS | Self::IQ1M => {
-                k_quants::QK_K
-            }
+            Self::IQ3S
+            | Self::IQ3XXS
+            | Self::IQ2S
+            | Self::IQ2XS
+            | Self::IQ2XXS
+            | Self::IQ1M
+            | Self::IQ1S => k_quants::QK_K,
         }
     }
 
@@ -640,7 +702,14 @@ impl GgmlDType {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Self::IQ3S | Self::IQ3XXS | Self::IQ2S | Self::IQ2XS | Self::IQ2XXS | Self::IQ1M
+            Self::IQ3S
+                | Self::IQ3XXS
+                | Self::IQ2S
+                | Self::IQ2XS
+                | Self::IQ2XXS
+                | Self::IQ1M
+                | Self::IQ1S
+                | Self::Q2_0
         )
     }
 }
@@ -2318,5 +2387,142 @@ impl crate::Module for QMatMul {
                 xs.to_dtype(DType::F16)?.matmul(&w)?.to_dtype(in_dtype)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod low_bit_tests {
+    use super::*;
+
+    #[repr(align(2))]
+    struct Bytes<const N: usize>([u8; N]);
+
+    fn read(id: u32, raw: &[u8]) -> Result<Vec<f32>> {
+        let dtype = GgmlDType::from_u32(id)?;
+        assert_eq!(dtype.to_u32(), id);
+        assert!(dtype.is_read_only());
+        let n = raw.len() / dtype.type_size() * dtype.block_size();
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(raw);
+        let q = ggml_file::qtensor_from_ggml(dtype, &bytes[1..], vec![n], &Device::Cpu)?;
+        assert_eq!(q.data()?.as_ref(), raw);
+        q.dequantize(&Device::Cpu)?.to_vec1()
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn upload(device: Device) -> Result<()> {
+        use GgmlDType::*;
+        for (src, dst) in [(IQ1S, IQ1M), (Q2_0, Q4_0)] {
+            // Keep scales and all intermediates exactly representable in f16.
+            let mut raw = vec![0; src.type_size() * 8];
+            for (i, block) in raw.chunks_exact_mut(src.type_size()).enumerate() {
+                block[..2].copy_from_slice(&f16::from_f32(0.125).to_le_bytes());
+                for (j, b) in block[2..].iter_mut().enumerate() {
+                    *b = (i * 37 + j * 23) as u8;
+                }
+            }
+            let n = 8 * src.block_size();
+            let q = ggml_file::qtensor_from_ggml(src, &raw, vec![2, n / 2], &device)?;
+            assert_eq!(q.dtype(), dst);
+            assert_eq!(
+                q.dequantize(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                read(src.to_u32(), &raw)?
+            );
+            assert!(ggml_file::qtensor_from_ggml(src, &raw, vec![16, n / 16], &device).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_low_bit_upload() -> Result<()> {
+        upload(Device::new_cuda(0)?)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_low_bit_upload() -> Result<()> {
+        upload(Device::new_metal(0)?)
+    }
+
+    #[test]
+    fn iq1_s_grid_shifts_scales_and_gpu_repack() -> Result<()> {
+        let mut bytes = Bytes([0; 50]);
+        let d = f16::from_bits(0x3def);
+        bytes.0[..2].copy_from_slice(&d.to_le_bytes());
+        for i in 0..8u16 {
+            // Alternate the all-negative and all-positive grid rows, reversing the
+            // shift direction every 32 values and covering every scale code.
+            let start = 2 + i as usize * 4;
+            bytes.0[start..start + 4].copy_from_slice(&[0, 255, 0, 255]);
+            let h = (i << 12) | ((i % 2) << 15) | (7 << 3) | (7 << 9);
+            let pos = 34 + i as usize * 2;
+            bytes.0[pos..pos + 2].copy_from_slice(&h.to_le_bytes());
+        }
+        let values = read(19, &bytes.0)?;
+        for (j, &v) in values.iter().enumerate() {
+            let base = if (j / 8) % 2 == 0 { -1.0 } else { 1.0 };
+            let shift = if (j / 32) % 2 == 0 { 0.125 } else { -0.125 };
+            assert_eq!(v, d.to_f32() * (2 * (j / 32) + 1) as f32 * (base + shift));
+        }
+        let blocks = as_t_slice::<BlockIQ1s>(&bytes.0);
+        let Some(GpuRepack::IQ1M(packed)) = GpuRepack::from_blocks(blocks)? else {
+            panic!()
+        };
+        let mut out = [0.; 256];
+        BlockIQ1m::to_float(&packed, &mut out);
+        assert_eq!(values, out);
+        Ok(())
+    }
+
+    #[test]
+    fn q2_0_codes_matmul_and_gpu_repack() -> Result<()> {
+        let (m, k, n) = (3, 128, 7);
+        let mut bytes = Bytes([0; 14 * 18]);
+        for (i, block) in bytes.0.chunks_exact_mut(18).enumerate() {
+            block[..2].copy_from_slice(&f16::from_f32((i + 1) as f32 / 8.).to_le_bytes());
+            for (j, b) in block[2..].iter_mut().enumerate() {
+                *b = 0xe4u8.rotate_left(((i + j) % 8) as u32);
+            }
+        }
+        let values = read(42, &bytes.0)?;
+        assert_eq!(&values[..4], &[-0.125, 0., 0.125, 0.25]);
+        let blocks = as_t_slice::<BlockQ2_0>(&bytes.0);
+        let Some(GpuRepack::Q4_0(packed)) = GpuRepack::from_blocks(blocks)? else {
+            panic!()
+        };
+        let mut out = vec![0.; n * k];
+        BlockQ4_0::to_float(&packed, &mut out);
+        assert_eq!(values, out);
+
+        // Exact Q8_0 activation blocks, two per Q2_0 block. Include a column quad and tail.
+        let lhs: Vec<_> = (0..m * k)
+            .map(|i| {
+                if i % 32 == 0 {
+                    127.
+                } else {
+                    (i % 23) as f32 - 11.
+                }
+            })
+            .collect();
+        let mut product = vec![0.; m * n];
+        let mut half = vec![f16::ZERO; m * n];
+        matmul((m, k, n), &lhs, blocks, &mut product)?;
+        matmul_f16(
+            (m, k, n),
+            &lhs.iter().copied().map(f16::from_f32).collect::<Vec<_>>(),
+            blocks,
+            &mut half,
+        )?;
+        for i in 0..m * n {
+            let row = &lhs[i / n * k..(i / n + 1) * k];
+            let col = &values[i % n * k..(i % n + 1) * k];
+            let expected = row.iter().zip(col).map(|(a, b)| a * b).sum::<f32>();
+            assert_eq!(product[i], expected);
+            assert_eq!(half[i], f16::from_f32(expected));
+        }
+        Ok(())
     }
 }

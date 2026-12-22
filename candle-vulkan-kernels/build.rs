@@ -43,6 +43,7 @@ const ELEM_BITS: &[u32] = &[8, 16, 32, 64];
 
 /// The GGML block types with quantized kernels: (name, the ggml shaders' DATA_A_ define).
 const QUANT_TYPES: &[(&str, &str)] = &[
+    ("q2_0", "DATA_A_Q2_0"),
     ("q4_0", "DATA_A_Q4_0"),
     ("q4_1", "DATA_A_Q4_1"),
     ("q5_0", "DATA_A_Q5_0"),
@@ -60,6 +61,7 @@ const QUANT_TYPES: &[(&str, &str)] = &[
     ("iq2_s", "DATA_A_IQ2_S"),
     ("iq2_xs", "DATA_A_IQ2_XS"),
     ("iq2_xxs", "DATA_A_IQ2_XXS"),
+    ("iq1_s", "DATA_A_IQ1_S"),
     ("iq1_m", "DATA_A_IQ1_M"),
 ];
 
@@ -446,7 +448,7 @@ fn variants() -> Vec<Variant> {
     // a few rows (shared-memory and subgroup reductions), its form over experts chosen by id, the tiled product of many
     // rows (scalar and cooperative), and the rows dequantized (an embedding lookup, or the whole tensor).
     for &(t, define) in QUANT_TYPES {
-        // The K-quants and the i-quants but IQ4_NL have a mat-vec of their own; the rest share ggml's generic one.
+        // The K-quants and the i-quants except IQ1_S and IQ4_NL have a mat-vec of their own; the rest share ggml's generic one.
         let mv = match t {
             "q2_k" => "ggml/mul_mat_vec_q2_k.comp",
             "q3_k" => "ggml/mul_mat_vec_q3_k.comp",
@@ -554,6 +556,10 @@ fn variants() -> Vec<Variant> {
                 .define("MUL_MAT_ID")
                 .requires("GL_KHR_cooperative_matrix"),
         );
+        // These formats have KHR and scalar products but no NV tensor-load decoder.
+        if matches!(t, "iq1_s" | "q2_0") {
+            continue;
+        }
         // NVIDIA's cooperative matrices of workgroup scope (ggml's mul_mm_cm2), the weight decoded as it loads, on
         // f16 input rows, accumulated in f16 as ggml's f16acc variants are (clamped to f16's range at the end): on
         // GeForce cards an f16 accumulator runs at twice an f32 one's rate.

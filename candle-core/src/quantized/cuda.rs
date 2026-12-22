@@ -766,6 +766,9 @@ impl QCudaStorage {
     }
 
     pub fn zeros(device: &CudaDevice, el_count: usize, dtype: GgmlDType) -> Result<Self> {
+        if matches!(dtype, GgmlDType::IQ1S | GgmlDType::Q2_0) {
+            crate::bail!("{dtype:?} must be loaded from quantized blocks")
+        }
         let size_in_bytes = ceil_div(el_count, dtype.block_size()) * dtype.type_size();
         let padded_size_in_bytes =
             ceil_div(el_count + MATRIX_ROW_PADDING, dtype.block_size()) * dtype.type_size();
@@ -846,6 +849,7 @@ impl QCudaStorage {
             GgmlDType::IQ2S => deq::<crate::quantized::BlockIQ2s>(&buffer, block_len, &mut out),
             GgmlDType::IQ2XS => deq::<crate::quantized::BlockIQ2xs>(&buffer, block_len, &mut out),
             GgmlDType::IQ2XXS => deq::<crate::quantized::BlockIQ2xxs>(&buffer, block_len, &mut out),
+            GgmlDType::IQ1S | GgmlDType::Q2_0 => crate::bail!("expected repacked GPU storage"),
             GgmlDType::IQ1M => deq::<crate::quantized::BlockIQ1m>(&buffer, block_len, &mut out),
         }
 
@@ -1155,6 +1159,18 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device: &CudaDevice,
     data: &[T],
 ) -> Result<super::QStorage> {
+    use super::GpuRepack;
+    match GpuRepack::from_blocks(data)? {
+        Some(GpuRepack::IQ1M(blocks)) => upload_quantized(device, &blocks),
+        Some(GpuRepack::Q4_0(blocks)) => upload_quantized(device, &blocks),
+        None => upload_quantized(device, data),
+    }
+}
+
+fn upload_quantized<T: super::GgmlType + 'static>(
+    device: &CudaDevice,
+    data: &[T],
+) -> Result<QStorage> {
     let data = unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u8, core::mem::size_of_val(data))
     };
