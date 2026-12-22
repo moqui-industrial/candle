@@ -700,8 +700,9 @@ impl VulkanStorage {
                 let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, MOE_TILE_COLS, 1));
                 // Qwen4 routes a prompt across many experts. Eight subgroups
                 // reuse the same 32 routed input rows across 128 output rows,
-                // staging two IQ3_S scale groups per K step.
-                if t == "iq3_s" && n >= 128 && regular.warp == 32 && shape == [16, 16, 16] {
+                // staging two IQ3 scale groups per K step.
+                let wide_iq3 = t == "iq3_s" || (t == "iq3_xxs" && inner.info.vendor_id == 0x10de);
+                if wide_iq3 && n >= 128 && regular.warp == 32 && shape == [16, 16, 16] {
                     let wide = Tile {
                         block: 256,
                         bm: 128,
@@ -713,7 +714,7 @@ impl VulkanStorage {
                         ..regular
                     };
                     if usable(&wide, true) {
-                        if let Some(kernel) = inner.kernel("qmm_id_wide_iq3_s") {
+                        if let Some(kernel) = inner.kernel(&format!("qmm_id_wide_{t}")) {
                             return Some((kernel, wide));
                         }
                     }

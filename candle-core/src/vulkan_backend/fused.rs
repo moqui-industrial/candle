@@ -1333,12 +1333,43 @@ impl VulkanStorage {
             .u(a_off)
             .u(s_off)
             .u(n_out as u32);
+        // For aligned NVIDIA prefill, share one vec4 per token and value head.
+        // The original prefill remains available when scratch space is tight.
+        let factors;
+        let mut gates = &ba.0.buffer;
+        let mut recurrence = rule;
+        let specs = [lanes as u32, (d / lanes) as u32];
+        if cols == 4 && inner.info.vendor_id == 0x10de {
+            if let (Some(prepare), Some(prepared)) = (
+                inner.kernel("gdn_prepare_f32"),
+                inner.kernel("gdn_prepared_f32"),
+            ) {
+                if let Ok(tmp) = self.device.alloc_storage(t * hv * 4, DType::F32) {
+                    factors = tmp;
+                    inner.dispatch_with(
+                        prepare,
+                        &specs,
+                        &[
+                            &self.buffer,
+                            &ba.0.buffer,
+                            &dt_bias.0.buffer,
+                            &a.0.buffer,
+                            &factors.buffer,
+                        ],
+                        &push.0,
+                        [finish_grid[0], finish_grid[1], 1],
+                    )?;
+                    gates = &factors.buffer;
+                    recurrence = prepared;
+                }
+            }
+        }
         inner.dispatch_with(
-            rule,
-            &[lanes as u32, (d / lanes) as u32],
+            recurrence,
+            &specs,
             &[
                 &self.buffer,
-                &ba.0.buffer,
+                gates,
                 &dt_bias.0.buffer,
                 &a.0.buffer,
                 &state.0.buffer,

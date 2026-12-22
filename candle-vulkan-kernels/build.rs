@@ -387,6 +387,8 @@ fn variants() -> Vec<Variant> {
         ("qsa_select_f32", "fused/select.comp", "QSA_SELECT"),
         ("gdn_rule_f32", "fused/gdn.comp", "RULE"),
         ("gdn_prefill_f32", "fused/gdn.comp", "PREFILL"),
+        ("gdn_prepare_f32", "fused/gdn.comp", "PREPARE"),
+        ("gdn_prepared_f32", "fused/gdn.comp", "PREPARED"),
         ("gdn_finish_f32", "fused/gdn.comp", "FINISH"),
     ] {
         v.push(Variant::new(name.into(), source).define(define));
@@ -536,12 +538,12 @@ fn variants() -> Vec<Variant> {
                 });
             }
         }
-        if t == "iq3_s" {
+        if matches!(t, "iq3_s" | "iq3_xxs") {
             v.push(
-                quant("qmm_id_wide_iq3_s".into(), "ggml/mul_mm_q.comp")
+                quant(format!("qmm_id_wide_{t}"), "ggml/mul_mm_q.comp")
                     .define("COOPMAT")
                     .define("MUL_MAT_ID")
-                    .define("WIDE_IQ3_S")
+                    .define("WIDE_IQ3")
                     .requires("GL_KHR_cooperative_matrix"),
             );
         }

@@ -584,31 +584,44 @@ fn device_grouping_preserves_rows() -> Result<()> {
     Ok(())
 }
 
-/// The wide IQ3_S tile, with a partial last output tile, two superblocks
+/// The wide IQ3 tiles, with a partial last output tile, two superblocks
 /// along K and more than 32 pairs for one expert. Give the others 15, 16
 /// and 17 pairs to cover skipping the second 16-column matrix exactly
 /// up to its boundary. Exercise gate/up and per-choice down routing.
 #[test]
-fn wide_iq3_s_experts_agree_with_the_cpu() -> Result<()> {
+fn wide_iq3_experts_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
     let (experts, n, k, tokens, topk) = (4, 136, 512, 48, 2);
-    let (cpu, gpu) = weights(GgmlDType::IQ3S, &[experts, n, k], 73, &device)?;
     let ids: Vec<u32> = (0..tokens)
         .flat_map(|i| [0, 1 + u32::from(i >= 15) + u32::from(i >= 31)])
         .collect();
     let ids = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
-    let groups = QTensor::moe_tiles(&ids.to_device(&device)?, experts)?.expect("on Vulkan");
-    for rows in [1, topk] {
-        let x = pseudo_random(&[tokens, rows, k], 61)?;
-        let want = reference_moe(&cpu, &x, &ids)?;
-        let input = x.reshape((tokens * rows, k))?.to_device(&device)?;
-        let before = vulkan::fallback_counts();
-        let got = gpu
-            .moe_mmq_forward_grouped(&input, &groups)?
-            .expect("IQ3_S");
-        no_fallbacks(&before, "wide IQ3_S");
-        close(&want, &got, 4e-3, "wide IQ3_S")?;
+    let device_ids = ids.to_device(&device)?;
+    let groups = QTensor::moe_tiles(&device_ids, experts)?.expect("on Vulkan");
+    let routed = QTensor::moe_tiles_from_topk(&device_ids, experts)?.expect("on Vulkan");
+    for dtype in [GgmlDType::IQ3S, GgmlDType::IQ3XXS] {
+        let (cpu, gpu) = weights(dtype, &[experts, n, k], 73, &device)?;
+        for rows in [1, topk] {
+            // The cached input bases include the layout offset for both row maps.
+            let x = pseudo_random(&[tokens * rows + 1, k], 61)?;
+            let want = reference_moe(
+                &cpu,
+                &x.narrow(0, 1, tokens * rows)?.reshape((tokens, rows, k))?,
+                &ids,
+            )?;
+            let input = x.to_device(&device)?.narrow(0, 1, tokens * rows)?;
+            let before = vulkan::fallback_counts();
+            let got = gpu.moe_mmq_forward_grouped(&input, &groups)?.expect("IQ3");
+            let grouped = gpu.moe_mmq_forward_grouped(&input, &routed)?.expect("IQ3");
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<f32>()?,
+                grouped.flatten_all()?.to_vec1::<f32>()?
+            );
+            let what = format!("wide {dtype:?}, {rows} rows per token");
+            no_fallbacks(&before, &what);
+            close(&want, &got, 4e-3, &what)?;
+        }
     }
     Ok(())
 }

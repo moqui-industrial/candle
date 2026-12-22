@@ -110,7 +110,7 @@ mod tests {
             let f16 = k.name.contains("_cm_")
                 || k.name.contains("_cm2_")
                 || k.name.starts_with("qmm_pair_")
-                || k.name == "qmm_id_wide_iq3_s"
+                || matches!(k.name, "qmm_id_wide_iq3_s" | "qmm_id_wide_iq3_xxs")
                 || k.name == "attention_gqa_f16";
             assert_eq!(k.needs & super::NEEDS_FLOAT16 != 0, f16, "{}", k.name);
         }
@@ -148,6 +148,8 @@ mod tests {
         for k in super::all() {
             assert_ne!(k.writes, 0, "{}", k.name);
         }
+        assert_eq!(super::get("gdn_prepare_f32").unwrap().writes, 1 << 4);
+        assert_eq!(super::get("gdn_prepared_f32").unwrap().writes, 1 << 5);
         assert_eq!(super::get("binary_f32").unwrap().writes, 1 << 2);
         assert_eq!(super::get("qmv_id_q4_k").unwrap().writes, 1 << 3);
         assert_eq!(super::get("rms_norm_f32").unwrap().writes, 1 << 2);

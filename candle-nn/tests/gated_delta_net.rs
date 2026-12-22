@@ -200,6 +200,49 @@ fn gated_delta_net_vulkan() -> Result<()> {
     run::<128, 64>(&dev)?;
     run::<128, 70>(&dev)?;
     run::<128, 512>(&dev)?;
+    // Nonzero offsets for all inputs. An odd number of tokens also crosses
+    // the prefill threshold on the smaller card.
+    let t = 513;
+    let d = 128;
+    let rand = |rows: usize, cols: usize| {
+        Tensor::randn(0f32, 0.25, (rows + 1, cols), &Device::Cpu)?
+            .to_device(&dev)?
+            .narrow(0, 1, rows)
+    };
+    let qkv = rand(t, (2 * HK + HV) * d)?;
+    let ba = rand(t, 2 * HV)?;
+    let z = rand(t, HV * d)?;
+    let bias = rand(1, HV)?.squeeze(0)?;
+    let a = Tensor::new(&[-0.9f32, -0.1, -0.2, -0.3, -0.4], &dev)?.narrow(0, 1, HV)?;
+    let norm = rand(1, d)?.squeeze(0)?;
+    let state = rand(HV, d * d)?.reshape((HV, d, d))?;
+    let cfg = GatedDeltaNetConfig {
+        k_heads: HK,
+        v_heads: HV,
+        head_dim: d,
+        eps: 1e-6,
+        scale: 1.0 / (d as f32).sqrt(),
+        gate_silu: true,
+    };
+    let (out, end) = gated_delta_net(&qkv, &ba, &z, &bias, &a, &norm, &state, cfg)?;
+    let (expected, expected_end) = gated_delta_net(
+        &qkv.force_contiguous()?,
+        &ba.force_contiguous()?,
+        &z.force_contiguous()?,
+        &bias.force_contiguous()?,
+        &a.force_contiguous()?,
+        &norm.force_contiguous()?,
+        &state.force_contiguous()?,
+        cfg,
+    )?;
+    assert_eq!(
+        out.flatten_all()?.to_vec1::<f32>()?,
+        expected.flatten_all()?.to_vec1::<f32>()?
+    );
+    assert_eq!(
+        end.flatten_all()?.to_vec1::<f32>()?,
+        expected_end.flatten_all()?.to_vec1::<f32>()?
+    );
     assert_eq!(
         candle::vulkan::fallback_count("gated-delta-net"),
         0,

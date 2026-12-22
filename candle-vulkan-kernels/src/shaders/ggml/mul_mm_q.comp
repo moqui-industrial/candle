@@ -47,8 +47,8 @@ layout(constant_id = 10) const uint WARP = 32;
 
 // For Q4_K and Q5_K the low and high nibble of a byte belong to two groups
 // separated by 32 columns. Stage both in one trip through the K loop.
-// The wide IQ3_S expert tile also spans two 32-value scale groups.
-#if defined(PAIR_K) || defined(WIDE_IQ3_S)
+// The wide IQ3 expert tile also spans two 32-value scale groups.
+#if defined(PAIR_K) || defined(WIDE_IQ3)
 #define BK 64
 #elif defined(DEEP_Q8_0)
 // Four consecutive Q8_0 blocks share one pair of workgroup barriers.
@@ -89,7 +89,12 @@ uint a_row0 = 0;
 uint pair0 = 0;
 uint pairs = 0;
 
-#if defined(PAIR_K) || defined(WIDE_IQ3_S)
+#ifdef WIDE_IQ3
+// Two input row bases per invocation, independent of the K step.
+uint input_row[BN * BK / 4 / BLOCK_SIZE];
+#endif
+
+#if defined(PAIR_K) || defined(WIDE_IQ3)
 #define LOAD_VEC_A 8
 #elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ1_M) \
     || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
@@ -430,6 +435,40 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     store_a(r, k_pair + 3, db * vec2((sign &  64) != 0 ? -grid1.z : grid1.z,
                                             (sign & 128) != 0 ? -grid1.w : grid1.w));
 
+#elif defined(WIDE_IQ3)
+    // Each row starts on a superblock boundary. Separate its base from
+    // the K step and load two grid indices at a time for eight weights.
+    const uint ib = row * (p.K / 256) + block / 256;
+    const uint iqs = (block / 8) % 32 + c;
+    const uint qs = data_a_packed16[ib].qs[iqs];
+#ifdef DATA_A_IQ3_XXS
+    // Four groups of eight share a scale and four seven-bit sign
+    // patterns. Set the eighth bit if the first seven have odd parity.
+    const uint is = 32 + 2 * (iqs / 4);
+    const uint word = pack32(u16vec2(data_a_packed16[ib].qs[is], data_a_packed16[ib].qs[is + 1]));
+    const uint sign7 = bitfieldExtract(word, 7 * int(iqs % 4), 7);
+    const uint signs = sign7 | ((bitCount(sign7) & 1) << 7);
+    const float db = float(data_a[ib].d) * 0.5 * (0.5 + (word >> 28));
+#else
+    const uint iqh = iqs / 4;
+    const uint qh = data_a[ib].qh[iqh] >> (2 * (iqs % 4));
+    const uint signs = data_a[ib].signs[iqs];
+    const uint scale = data_a[ib].scales[iqs / 8];
+    const float db = float(data_a[ib].d) * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
+#endif
+    [[unroll]] for (uint j = 0; j < 2; j++) {
+#ifdef DATA_A_IQ3_XXS
+        const uint grid = iq3xxs_grid[(qs >> (8 * j)) & 255];
+#else
+        const uint grid = iq3s_grid[((qs >> (8 * j)) & 255) | (((qh >> j) & 1) << 8)];
+#endif
+        // Each bit negates one value. Flip its sign before rounding to the shared f16 tile.
+        const uvec4 mask = (uvec4(signs) << (uvec4(31, 30, 29, 28) - 4 * j)) & 0x80000000u;
+        const vec4 v = uintBitsToFloat(floatBitsToUint(db * vec4(unpack8(grid))) ^ mask);
+        const uint kp = c * 4 + j * 2;
+        store_a(r, kp, v.xy);
+        store_a(r, kp + 1, v.zw);
+    }
 #elif defined(DATA_A_IQ3_XXS)
     const uint k_pair = c * LOAD_VEC_A / 2;
 
@@ -455,26 +494,6 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     store_a(r, k_pair + 1, vec2((sign &   4) != 0 ? -v.z : v.z,
                                         (sign &   8) != 0 ? -v.w : v.w));
 
-#elif defined(WIDE_IQ3_S)
-    // Eight consecutive weights share a sign byte, a scale and two 9-bit
-    // grid indices. The packed16 view keeps the 110-byte block aligned.
-    const uint ib = idx / 32;
-    const uint iqs = idx % 32;
-    const uint iqh = iqs / 4;
-    const uint qs = data_a_packed16[ib].qs[iqs];
-    const uint qh = data_a[ib].qh[iqh] >> (2 * (iqs % 4));
-    const uint signs = data_a[ib].signs[iqs];
-    const uint scale = data_a[ib].scales[iqs / 8];
-    const float db = float(data_a[ib].d) * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
-    [[unroll]] for (uint j = 0; j < 2; j++) {
-        const uint grid = iq3s_grid[((qs >> (8 * j)) & 255) | (((qh >> j) & 1) << 8)];
-        // Each bit negates one value. Flip its sign before rounding to the shared f16 tile.
-        const uvec4 mask = (uvec4(signs) << (uvec4(31, 30, 29, 28) - 4 * j)) & 0x80000000u;
-        const vec4 v = uintBitsToFloat(floatBitsToUint(db * vec4(unpack8(grid))) ^ mask);
-        const uint kp = c * 4 + j * 2;
-        store_a(r, kp, v.xy);
-        store_a(r, kp + 1, v.zw);
-    }
 #elif defined(DATA_A_IQ3_S)
     const uint k_pair = c * LOAD_VEC_A / 2;
 
@@ -533,11 +552,11 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
 #endif
 
 #if defined(COOPMAT)
-// Each of the eight IQ3_S subgroups spans all 32 pairs. A short
+// Each of the eight IQ3 subgroups spans all 32 pairs. A short
 // expert tile needs only the first 16-column cooperative matrix.
 // The pair count is uniform across the entire workgroup.
 bool active_column(uint col) {
-#ifdef WIDE_IQ3_S
+#ifdef WIDE_IQ3
     return col == 0 || pairs > 16;
 #else
     return true;
@@ -569,13 +588,15 @@ void load_tiles(uint ir, uint ic, uint block) {
             break;
         }
         const uint r = e / (BK / 4);
-#ifdef WIDE_IQ3_S
+#ifdef WIDE_IQ3
         // 256 invocations load 16 rows of 64 values per iteration.
         if (!active_column(i)) break;
 #endif
         const uint kk = (e % (BK / 4)) * 4;
         vec4 v = vec4(0.0);
-#if defined(MUL_MAT_ID)
+#if defined(WIDE_IQ3)
+        v = bv[input_row[i] + (block + kk) / 4];
+#elif defined(MUL_MAT_ID)
         if (r < pairs) {
             v = bv[(p.b_off + row_map[pair0 + r].x * p.b_rs + block + kk) / 4];
         }
@@ -613,6 +634,14 @@ void main() {
     a_row0 = tile.x * p.M;
     pair0 = tile.y;
     pairs = tile.z;
+#ifdef WIDE_IQ3
+    // Unused columns within the last matrix can read the last valid
+    // row. Only real columns are scattered to the output.
+    [[unroll]] for (uint i = 0; i < BN * BK / 4 / BLOCK_SIZE; i++) {
+        const uint row = (i * BLOCK_SIZE + tid) / (BK / 4);
+        input_row[i] = (p.b_off + row_map[pair0 + min(row, pairs - 1)].x * p.b_rs) / 4;
+    }
+#endif
     // the tile's columns start at its first pair, not at ic * BN
     const uint n0 = 0;
 #else

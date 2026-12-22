@@ -9,13 +9,19 @@
 //   of a head's columns over every token, a lane holding R = D / L consecutive rows of each, so it needs no barrier.
 //   Writes o (T, Hv, D) at the output's start, which FINISH norms and gates, and S after the last token at state_out.
 // - PREFILL: four columns per subgroup, aligned vector loads and one token of lookahead when R = 4.
+// - PREPARE and PREPARED: compute the two normalization factors and gates once per (token, value head)
+//   and share them across that head's 32 subgroups in the prefill loop.
 // - FINISH: out = rms_norm(o) * norm * gate(z) over each token's head, in place: a workgroup a (token, head).
 
 #include "fused.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(RULE) || defined(PREFILL)
+#ifdef PREPARED
+#define PREFILL
+#endif
+
+#if defined(RULE) || defined(PREFILL) || defined(PREPARE)
 layout(constant_id = 1) const uint R = 4;
 #ifdef PREFILL
 #define COLS 4
@@ -37,16 +43,24 @@ layout(push_constant) uniform Params {
     uint state_out; // where the state goes in the output
 } p;
 
-#ifdef PREFILL
+#if defined(PREFILL) || defined(PREPARE)
 layout(binding = 0) readonly buffer QKV { vec4 qkv[]; };
 #else
 layout(binding = 0) readonly buffer QKV { float qkv[]; };
 #endif
+#ifdef PREPARED
+layout(binding = 1) readonly buffer Factors { vec4 factors[]; };
+#else
 layout(binding = 1) readonly buffer BA { float ba[]; };
 layout(binding = 2) readonly buffer DT { float dt_bias[]; };
 layout(binding = 3) readonly buffer A { float a[]; };
+#endif
+#ifdef PREPARE
+layout(binding = 4) writeonly buffer Factors { vec4 factors[]; };
+#else
 layout(binding = 4) readonly buffer S { float state_in[]; };
 layout(binding = 5) writeonly buffer O { float o[]; };
+#endif
 
 // Use the softplus series when 1 + exp(y) would lose the low bits.
 float decay_gate(float y, float ah) {
@@ -62,8 +76,7 @@ struct Token {
     vec4 q;
     vec4 k;
     vec4 v;
-    float beta;
-    float alpha;
+    vec4 params;
 };
 
 Token fetch(uint t, uint h, uint col0) {
@@ -71,11 +84,45 @@ Token fetch(uint t, uint h, uint col0) {
     const uint base = p.qkv_off + t * (2 * p.hk + p.hv) * D;
     const uint qr = base + (h % p.hk) * D + gl_SubgroupInvocationID * R;
     const uint vr = base + (2 * p.hk + h) * D + col0;
+#ifdef PREPARED
+    const vec4 params = factors[t * p.hv + h];
+#else
     const uint bar = p.ba_off + t * 2 * p.hv + h;
-    return Token(qkv[qr / 4], qkv[(qr + p.hk * D) / 4], qkv[vr / 4], ba[bar], ba[bar + p.hv]);
+    const vec4 params = vec4(0.0, 0.0, ba[bar], ba[bar + p.hv]);
+#endif
+    return Token(qkv[qr / 4], qkv[(qr + p.hk * D) / 4], qkv[vr / 4], params);
 }
 #endif
 
+#if defined(PREPARE) || defined(PREFILL)
+vec2 normalization(vec4 q, vec4 k) {
+    float qq = 0.0;
+    float kk = 0.0;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        qq += q[r] * q[r];
+        kk += k[r] * k[r];
+    }
+    return inversesqrt(subgroupAdd(vec2(qq, kk)) + p.eps);
+}
+#endif
+
+#ifdef PREPARE
+void main() {
+    const uint g = workgroup_index();
+    if (g >= p.t * p.hv) return;
+    const uint h = g % p.hv;
+    const uint t = g / p.hv;
+    const uint D = gl_WorkGroupSize.x * R;
+    const uint base = p.qkv_off + t * (2 * p.hk + p.hv) * D;
+    const uint qr = base + (h % p.hk) * D + gl_SubgroupInvocationID * R;
+    const vec2 norms = normalization(qkv[qr / 4], qkv[(qr + p.hk * D) / 4]);
+    if (gl_SubgroupInvocationID == 0) {
+        const uint bar = p.ba_off + t * 2 * p.hv + h;
+        const float y = ba[bar + p.hv] + dt_bias[p.dt_off + h];
+        factors[g] = vec4(norms.x * p.scale, norms.y, sigmoid_f(ba[bar]), decay_gate(y, a[p.a_off + h]));
+    }
+}
+#else
 void main() {
     const uint L = gl_WorkGroupSize.x;
     const uint D = L * R;
@@ -86,8 +133,10 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint h = g / (D / COLS);
     const uint col0 = (g % (D / COLS)) * COLS;
+#ifndef PREPARED
     const float bias = dt_bias[p.dt_off + h];
     const float ah = a[p.a_off + h];
+#endif
     const uint rows = (h * D + lane * R) * D + col0;
 #ifdef PREFILL
     vec4 s[R];
@@ -100,18 +149,18 @@ void main() {
     for (uint t = 0; t < p.t; t++) {
         vec4 q = next.q;
         vec4 k = next.k;
-        float qq = 0.0;
-        float kk = 0.0;
-        [[unroll]] for (uint r = 0; r < R; r++) {
-            qq += q[r] * q[r];
-            kk += k[r] * k[r];
-        }
-        const vec2 norms = inversesqrt(subgroupAdd(vec2(qq, kk)) + p.eps);
+#ifdef PREPARED
+        q *= next.params.x;
+        k *= next.params.y;
+        const float beta = next.params.z;
+        const float decay = next.params.w;
+#else
+        const vec2 norms = normalization(q, k);
         q *= norms.x * p.scale;
         k *= norms.y;
-        const float beta = sigmoid_f(next.beta);
-        const float y = next.alpha + bias;
-        const float decay = decay_gate(y, ah);
+        const float beta = sigmoid_f(next.params.z);
+        const float decay = decay_gate(next.params.w + bias, ah);
+#endif
         vec4 prediction = vec4(0.0);
         [[unroll]] for (uint r = 0; r < R; r++) {
             prediction += s[r] * k[r];
@@ -202,6 +251,7 @@ void main() {
     }
 #endif
 }
+#endif
 #elif defined(FINISH)
 layout(push_constant) uniform Params {
     uint rows; // T * Hv
