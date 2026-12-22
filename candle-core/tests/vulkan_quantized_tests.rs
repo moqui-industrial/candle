@@ -188,10 +188,10 @@ fn dense_low_bit_products() -> Result<()> {
         let n = if prefetch { 1280 } else { 512 };
         let (cpu, gpu) = weights(dtype, &[n, k], 91, &device)?;
         let mm = QMatMul::from_qtensor(gpu)?;
-        let input = pseudo_random(&[130, k], 92)?;
+        let input = pseudo_random(&[258, k], 92)?;
         let x = input.to_device(&device)?;
-        let want = reference(&cpu, &input.narrow(0, 1, 129)?.contiguous()?)?;
-        for m in [1, 16, 17, 128, 129] {
+        let want = reference(&cpu, &input.narrow(0, 1, 257)?.contiguous()?)?;
+        for m in [1, 16, 17, 128, 129, 256, 257] {
             let before = vulkan::fallback_counts();
             let got = mm.forward(&x.narrow(0, 1, m)?)?;
             let what = format!("{dtype:?} {m}x{k} by {n}");
@@ -199,17 +199,42 @@ fn dense_low_bit_products() -> Result<()> {
             close(&want.narrow(0, 0, m)?, &got, 4e-3, &what)?;
         }
         if prefetch {
-            // 160 workgroups to cross the wide kernel's occupancy threshold.
+            // A rectangular grid of 10 by 16 full 128x128 tiles.
             // Reuse the CPU product, including rows on both sides of tile boundaries.
-            let wide = x.narrow(0, 1, 128)?.repeat((16, 1))?;
+            let wide = x.narrow(0, 1, 256)?.repeat((8, 1))?;
             let before = vulkan::fallback_counts();
             let got = mm.forward(&wide)?;
             let what = format!("{dtype:?} wide prompt");
             no_fallbacks(&before, &what);
-            close(&want.narrow(0, 0, 128)?.repeat((16, 1))?, &got, 4e-3, &what)?;
+            close(&want.narrow(0, 0, 256)?.repeat((8, 1))?, &got, 4e-3, &what)?;
         }
     }
     Ok(())
+}
+
+/// The deep projection uses 64 weight rows and 128 tokens per tile. Its
+/// 65-by-2 grid tests both the tile order and a width not divisible by 128.
+#[test]
+fn deep_iq3_prompt() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (m, n, k) = (256, 4160, 8448);
+    let (cpu, gpu) = weights(GgmlDType::IQ3XXS, &[n, k], 93, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    let input = pseudo_random(&[m, k], 94)?;
+    let x = input.to_device(&device)?;
+    let want = reference(&cpu, &input)?;
+    let before = vulkan::fallback_counts();
+    let got = mm.forward(&x)?;
+    no_fallbacks(&before, "deep IQ3_XXS");
+    close(&want, &got, 4e-3, "deep IQ3_XXS")?;
+
+    // One output row short of a full tile must use guarded stores.
+    let (_, gpu) = weights(GgmlDType::IQ3XXS, &[n - 1, k], 93, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    let got = mm.forward(&x)?;
+    no_fallbacks(&before, "partial IQ3_XXS");
+    close(&want.narrow(1, 0, n - 1)?, &got, 4e-3, "partial IQ3_XXS")
 }
 
 /// One and four subgroups, with a partial final workgroup for comparison.

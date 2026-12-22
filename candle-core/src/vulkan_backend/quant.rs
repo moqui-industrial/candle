@@ -394,17 +394,15 @@ impl VulkanStorage {
             let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1));
             let tile = dense_coopmat_tile(t, m, regular, |tile| usable(tile, true))?;
             // Prefetch whole scale groups while multiplying the previous tile.
-            // Limit wide prompt tiles to grids that can fill the GPU. For draft
-            // verification use exactly 16 columns and spend shared memory on K.
+            // For draft verification use exactly 16 columns and spend shared memory on K.
             let packed = matches!(
                 t,
                 "iq3_s" | "iq3_xxs" | "iq2_s" | "iq2_xs" | "iq2_xxs" | "q2_k" | "q3_k"
             );
             let verify = m == 16
                 && (packed || matches!(t, "q8_0" | "iq4_xs" | "iq1_m" | "iq1_s" | "q2_0" | "q6_k"));
-            let prompt = packed
-                && m.is_multiple_of(128)
-                && (m / 128) * (n / 128) >= caps.shader_cores as usize;
+            // Prompt kernels read and store full tiles without bounds checks.
+            let prompt = packed && m.is_multiple_of(128);
             if inner.info.vendor_id == 0x10de
                 && tile.warp == 32
                 && shape == [16, 16, 16]
@@ -426,15 +424,27 @@ impl VulkanStorage {
                         },
                     )
                 } else {
+                    // A single 128-token pipeline stage can leave much of the GPU
+                    // idle. Split both axes when there are fewer than two waves.
+                    // For longer prompts, narrow the weight panel on deep down
+                    // projections. IQ2_S measured better with the wider panel.
+                    let groups = (m / 128) * (n / 128);
+                    let (bm, bn) = if m == 128 && groups < 2 * caps.shader_cores as usize {
+                        (64, 64)
+                    } else if m >= 256 && n >= 4096 && k / 2 > n && t != "iq2_s" {
+                        (64, 128)
+                    } else {
+                        (128, 128)
+                    };
                     (
                         "prompt",
                         Tile {
-                            block: 256,
-                            bm: 128,
-                            bn: 128,
+                            block: 2 * bm,
+                            bm,
+                            bn,
                             bk: 32,
                             wm: 32,
-                            wn: 64,
+                            wn: bn / 2,
                             ..tile
                         },
                     )

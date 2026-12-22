@@ -31,6 +31,10 @@
 
 #include "types.glsl"
 
+#if defined(PREFETCH_LOW_BIT) && !defined(VERIFY_LOW_BIT)
+#define FULL_PROMPT
+#endif
+
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 128;
@@ -626,6 +630,8 @@ void load_tiles(uint ir, uint ic, uint block) {
         if (r < pairs) {
             v = bv[(p.b_off + row_map[pair0 + r].x * p.b_rs + block + kk) / 4];
         }
+#elif defined(FULL_PROMPT)
+        v = bv[(p.b_off + (ic * BN + r) * p.b_rs + block + kk) / 4];
 #else
         const uint row = ic * BN + r;
         if (row < p.N) {
@@ -654,8 +660,16 @@ void main() {
     init_iq_shmem(gl_WorkGroupSize);
 #endif
     const uint tid = gl_LocalInvocationID.x;
+#ifdef FULL_PROMPT
+    // Visit consecutive token tiles of the same weight panel for L2 reuse.
+    // The host checks M*N fits in uint, so the flattened grid fits too.
+    const uint linear = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    const uint ir = linear / gl_NumWorkGroups.y;
+    const uint ic = linear % gl_NumWorkGroups.y;
+#else
     const uint ir = gl_WorkGroupID.x; // the tile's place along M
     const uint ic = gl_WorkGroupID.y; // and along N
+#endif
 #if defined(MUL_MAT_ID)
     a_row0 = tile.x * p.M;
     pair0 = tile.y;
