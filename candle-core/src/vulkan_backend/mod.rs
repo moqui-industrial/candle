@@ -625,6 +625,15 @@ impl VulkanStorage {
         self.count * unit_size(self.dtype)
     }
 
+    /// Copy all of the backing storage. Tensor::to_device keeps the original layout, including
+    /// any view offset and strides. The two logical devices never share Vulkan handles.
+    pub(crate) fn transfer_to_device(&self, device: &VulkanDevice) -> Result<Self> {
+        let out = device.alloc_storage(self.count, self.dtype)?;
+        self.inner()
+            .transfer(&self.buffer, &out.buffer, self.byte_len())?;
+        Ok(out)
+    }
+
     /// Writes a CPU storage of the same dtype and element count over this storage, in place, after
     /// the commands recorded before.
     pub fn overwrite_from_cpu(&mut self, cpu: &CpuStorage) -> Result<()> {
@@ -1581,6 +1590,40 @@ fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage
 mod tests {
     use super::*;
     use crate::{Device, Tensor};
+
+    #[test]
+    fn transfer_between_logical_devices() -> Result<()> {
+        let src = crate::test_utils::vulkan_test_device()?;
+        let Device::Vulkan(dev) = &src else {
+            unreachable!()
+        };
+        // A second logical device even on hosts with a single physical GPU.
+        let dst = Device::Vulkan(VulkanDevice {
+            inner: device::private_device(dev.inner.info.ordinal)?,
+            scratch: Default::default(),
+        });
+        assert!(!src.same_device(&dst));
+        let values = Tensor::arange(0f32, 60., &src)?.reshape((10, 6))?;
+        let view = values.to_dtype(DType::F16)?.narrow(0, 2, 5)?.t()?;
+        let moved = view.to_device(&dst)?;
+        assert!(moved.device().same_device(&dst));
+        assert_eq!(view.stride(), moved.stride());
+        let back = moved.to_dtype(DType::F32)?.to_device(&src)?;
+        assert_eq!(
+            back.to_vec2::<f32>()?,
+            values.narrow(0, 2, 5)?.t()?.to_vec2::<f32>()?
+        );
+        let empty = Tensor::zeros(0, DType::U8, &src)?.to_device(&dst)?;
+        assert!(empty.to_vec1::<u8>()?.is_empty());
+        // A second staging chunk with a byte count that is not a multiple of four.
+        let n = (16 << 20) + 3;
+        let mut bytes = vec![0u8; n];
+        bytes[1] = 7;
+        bytes[n - 4..].copy_from_slice(&[8, 9, 10, 11]);
+        let large = Tensor::from_slice(&bytes, n, &dst)?.to_device(&src)?;
+        assert_eq!(large.to_vec1::<u8>()?, bytes);
+        Ok(())
+    }
 
     #[test]
     fn scratch_is_bounded_and_reused_by_clones() -> Result<()> {

@@ -1,7 +1,8 @@
 //! The kernels of candle-nn's fused ops (`fused`, `hyper_connection`, `gated_delta_net`: Qwen4's decoder steps), for
 //! their `vulkan_fwd`s; the shaders are in candle-vulkan-kernels' `src/shaders/fused`, ported from the fork's Metal
 //! `fused.metal`. The callers check the shapes; each method here checks that every operand it reads or writes holds the
-//! elements its kernel touches, contiguous f32 (a cache of f32, f16 or e4m3), on this device, and returns `None` where its
+//! elements its kernel touches, f32 (contiguous unless a row stride is supplied, a cache of f32, f16 or e4m3),
+//! on this device, and returns `None` where its
 //! kernel does not cover the case (a dtype, a layout, a size past 32 bits, a device without the subgroup operations the
 //! reductions use), so that the op runs on the CPU instead, counted as a fallback.
 
@@ -23,6 +24,25 @@ fn at(s: &VulkanStorage, l: &Layout, dtype: DType, len: usize) -> Option<u32> {
 
 fn f32_at(s: &VulkanStorage, l: &Layout, len: usize) -> Option<u32> {
     at(s, l, DType::F32, len)
+}
+
+/// A row slice of a packed projection, e.g. QKV or the output gate in QKVZ.
+fn row_slice(s: &VulkanStorage, l: &Layout, rows: usize, cols: usize) -> Option<(u32, u32)> {
+    if l.is_contiguous() {
+        return Some((
+            f32_at(s, l, rows.checked_mul(cols)?)?,
+            u32::try_from(cols).ok()?,
+        ));
+    }
+    if s.dtype != DType::F32 || l.dims() != [rows, cols] || l.stride()[1] != 1 {
+        return None;
+    }
+    let pitch = l.stride()[0];
+    let offset = l.start_offset();
+    let end = offset
+        .checked_add(rows.checked_sub(1)?.checked_mul(pitch)?)?
+        .checked_add(cols)?;
+    (end <= s.count && fits(end) && fits(pitch)).then_some((offset as u32, pitch as u32))
 }
 
 /// Every operand on one device, or an error.
@@ -266,8 +286,8 @@ impl VulkanStorage {
     ) -> Result<Option<Self>> {
         same_device("causal_conv1d", &[self, state, w])?;
         let hist = k.saturating_sub(1) * dilation;
-        let (Some(x_off), Some(s_off), Some(w_off)) = (
-            f32_at(self, l, t * c),
+        let (Some((x_off, x_stride)), Some(s_off), Some(w_off)) = (
+            row_slice(self, l, t, c),
             f32_at(state, state_l, hist * c),
             f32_at(w, w_l, c * k),
         ) else {
@@ -287,7 +307,8 @@ impl VulkanStorage {
             .u(silu as u32)
             .u(x_off)
             .u(s_off)
-            .u(w_off);
+            .u(w_off)
+            .u(x_stride);
         let bufs = [&self.buffer, &state.buffer, &w.buffer, &out.buffer];
         Ok(self
             .run_fused(
@@ -1255,7 +1276,7 @@ impl VulkanStorage {
         let (
             Some(qkv_off),
             Some(ba_off),
-            Some(z_off),
+            Some((z_off, z_stride)),
             Some(dt_off),
             Some(a_off),
             Some(n_off),
@@ -1263,7 +1284,7 @@ impl VulkanStorage {
         ) = (
             f32_at(self, l, t * (2 * hk + hv) * d),
             f32_at(ba.0, ba.1, t * 2 * hv),
-            f32_at(z.0, z.1, t * hv * d),
+            row_slice(z.0, z.1, t, hv * d),
             f32_at(dt_bias.0, dt_bias.1, hv),
             f32_at(a.0, a.1, hv),
             f32_at(norm.0, norm.1, d),
@@ -1385,7 +1406,9 @@ impl VulkanStorage {
                 .f(eps)
                 .u(gate_silu as u32)
                 .u(z_off)
-                .u(n_off);
+                .u(n_off)
+                .u(hv as u32)
+                .u(z_stride);
             inner.dispatch_with(
                 finish,
                 &[self.reduce_block(d)],

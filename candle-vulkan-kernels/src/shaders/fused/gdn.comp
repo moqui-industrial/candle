@@ -260,6 +260,8 @@ layout(push_constant) uniform Params {
     uint gate_silu;
     uint z_off;
     uint norm_off;
+    uint hv;
+    uint z_stride;
 } p;
 
 layout(binding = 0) buffer O { float o[]; };
@@ -279,8 +281,9 @@ void main() {
         sum += o[base + j] * o[base + j];
     }
     const float inv = inversesqrt(group_sum(sum) / float(p.d) + p.eps);
+    const uint z_base = p.z_off + (row / p.hv) * p.z_stride + (row % p.hv) * p.d;
     for (uint j = tid; j < p.d; j += nt) {
-        const float zv = z[p.z_off + base + j];
+        const float zv = z[z_base + j];
         const float gate = p.gate_silu != 0u ? silu_f(zv) : sigmoid_f(zv);
         o[base + j] = o[base + j] * inv * norm[p.norm_off + j] * gate;
     }

@@ -2443,10 +2443,7 @@ impl Tensor {
                 }
                 (Storage::Vulkan(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
                 (Storage::Vulkan(storage), Device::Vulkan(vulkan)) => {
-                    // Another Vulkan device: through the host.
-                    Storage::Vulkan(
-                        vulkan.storage_from_cpu_storage_owned(storage.to_cpu_storage()?)?,
-                    )
+                    Storage::Vulkan(storage.transfer_to_device(vulkan)?)
                 }
                 (Storage::Cuda(storage), Device::Cuda(cuda)) => {
                     // can't clone storage if it's the same device because of the underlying device ptr

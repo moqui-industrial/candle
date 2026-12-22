@@ -1,6 +1,6 @@
 #version 450
 // Small fused operations of decoder steps (candle-nn's `fused`), ported from the fork's Metal `fused.metal`. Operands
-// are contiguous f32 at the offsets given; an invocation an output element unless said.
+// are f32 (contiguous except for the convolution input) at the offsets given; an invocation an output element unless said.
 // - CAUSAL_CONV1D: a depthwise causal convolution over the rows of x (T, C) after `hist` rows of state, taps w (C, K)
 //   spaced by `dil`, then SiLU when `silu`; and the state after it (rows T.. of the output, the last `hist` rows).
 // - SILU_MUL: out = silu(g) * u.
@@ -29,6 +29,7 @@ layout(push_constant) uniform Params {
     uint x_off;
     uint state_off;
     uint w_off;
+    uint x_stride;
 } p;
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer S { float state[]; };
@@ -37,7 +38,7 @@ layout(binding = 3) writeonly buffer O { float o[]; };
 
 // Row i of the state's rows and then x's.
 float row_at(uint i, uint ch) {
-    return i < p.hist ? state[p.state_off + i * p.c + ch] : x[p.x_off + (i - p.hist) * p.c + ch];
+    return i < p.hist ? state[p.state_off + i * p.c + ch] : x[p.x_off + (i - p.hist) * p.x_stride + ch];
 }
 
 void main() {

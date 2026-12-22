@@ -138,7 +138,12 @@ fn checked(
     Ok(GatedDeltaNet {
         cfg,
         t,
-        z: z.contiguous()?,
+        // Vulkan reads the gate directly from a strided QKVZ projection.
+        z: if z.device().is_vulkan() && z.stride()[1] == 1 {
+            z.clone()
+        } else {
+            z.contiguous()?
+        },
         dt_bias: dt_bias.contiguous()?,
         a: a.contiguous()?,
         norm: norm.contiguous()?,
@@ -559,7 +564,7 @@ impl candle::CustomOp3 for GatedDeltaNet {
         let on_host = GatedDeltaNet {
             cfg: self.cfg,
             t: self.t,
-            z: host(&self.z)?,
+            z: host(&self.z)?.contiguous()?,
             dt_bias: host(&self.dt_bias)?,
             a: host(&self.a)?,
             norm: host(&self.norm)?,

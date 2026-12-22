@@ -16,6 +16,12 @@ macro_rules! fail {
     };
 }
 
+impl VulkanStorage {
+    pub(crate) fn transfer_to_device(&self, _: &VulkanDevice) -> Result<Self> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 impl crate::backend::BackendStorage for VulkanStorage {
     type Device = VulkanDevice;
 

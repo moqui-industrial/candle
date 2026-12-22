@@ -211,7 +211,9 @@ fn gated_delta_net_vulkan() -> Result<()> {
     };
     let qkv = rand(t, (2 * HK + HV) * d)?;
     let ba = rand(t, 2 * HV)?;
-    let z = rand(t, HV * d)?;
+    // Gate columns at the end of each packed QKVZ row.
+    let width = (2 * HK + HV) * d;
+    let z = rand(t, width + HV * d)?.narrow(1, width, HV * d)?;
     let bias = rand(1, HV)?.squeeze(0)?;
     let a = Tensor::new(&[-0.9f32, -0.1, -0.2, -0.3, -0.4], &dev)?.narrow(0, 1, HV)?;
     let norm = rand(1, d)?.squeeze(0)?;

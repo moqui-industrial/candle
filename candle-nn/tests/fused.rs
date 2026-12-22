@@ -136,7 +136,18 @@ fn none_on_cpu(ops: &[&str]) {
 #[cfg(feature = "vulkan")]
 #[test]
 fn fused_vulkan() -> Result<()> {
-    run(&candle::test_utils::vulkan_test_device()?)?;
+    let device = candle::test_utils::vulkan_test_device()?;
+    run(&device)?;
+    // Padded rows, nonzero offset and both sides of the carried history length.
+    for t in [2, 17] {
+        let x = Tensor::randn(0f32, 1., (t, 109), &device)?.narrow(1, 3, 70)?;
+        let state = Tensor::randn(0f32, 1., (9, 70), &device)?;
+        let w = Tensor::randn(0f32, 1., (70, 4), &device)?;
+        let (out, next) = causal_conv1d(&x, &state, &w, 3, true)?;
+        let (expected, saved) = causal_conv1d(&x.contiguous()?, &state, &w, 3, true)?;
+        assert_eq!(out.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        assert_eq!(next.to_vec2::<f32>()?, saved.to_vec2::<f32>()?);
+    }
     none_on_cpu(&[
         "causal-conv1d",
         "topk-softmax",

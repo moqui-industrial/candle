@@ -91,9 +91,13 @@ pub fn causal_conv1d(
         hist,
         silu,
     };
-    let both = x
-        .contiguous()?
-        .apply_op3_no_bwd(&state.contiguous()?, &w.contiguous()?, &op)?;
+    // Vulkan reads the QKV columns without first packing a strided QKVZ projection.
+    let x = if x.device().is_vulkan() && x.stride()[1] == 1 {
+        x.clone()
+    } else {
+        x.contiguous()?
+    };
+    let both = x.apply_op3_no_bwd(&state.contiguous()?, &w.contiguous()?, &op)?;
     let out = both.narrow(0, 0, t * c)?.reshape((t, c))?;
     let state = both.narrow(0, t * c, hist * c)?.reshape((hist, c))?;
     // The state outlives the output, and a view would keep the output's memory too (a prompt's is the larger part):
@@ -244,6 +248,19 @@ impl candle::CustomOp3 for CausalConv1d {
             return Ok((out, Shape::from(t * c + hist * c)));
         }
         crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+            if !l1.is_contiguous() && matches!(c[0], CpuStorage::F32(_)) {
+                use candle::backend::BackendStorage;
+                let mut packed = CpuStorage::F32(vec![0.; l1.shape().elem_count()]);
+                c[0].copy_strided_src(&mut packed, 0, l1)?;
+                return self.cpu_fwd(
+                    &packed,
+                    &Layout::contiguous(l1.shape()),
+                    &c[1],
+                    l2,
+                    &c[2],
+                    l3,
+                );
+            }
             self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
         })
     }

@@ -38,6 +38,8 @@ pub(crate) const PUSH_BYTES: usize = 128;
 pub(crate) const MAX_SPEC: usize = 16;
 /// The size of the staging pieces large copies to and from the host go through.
 const STAGING_CHUNK: u64 = 16 << 20;
+/// Limit the staging memory retained by queued uploads, including inter-device transfers.
+const STAGING_BATCH: u32 = 8;
 /// The environment variable naming the pipeline cache file.
 const PIPELINE_CACHE_ENV: &str = "CANDLE_VULKAN_PIPELINE_CACHE";
 /// The least time between two writes of the pipeline cache at sync points.
@@ -2189,7 +2191,7 @@ impl DeviceInner {
             }
             done += len;
             chunks += 1;
-            if chunks.is_multiple_of(8) {
+            if chunks.is_multiple_of(STAGING_BATCH) {
                 // Bound the staging memory a large upload holds.
                 self.wait_idle()?;
             }
@@ -2206,15 +2208,45 @@ impl DeviceInner {
     ) -> Result<Vec<u8>> {
         self.check_lost()?;
         let mut out = vec![0u8; len];
+        self.read_host(src, offset, len, |at, bytes| {
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Relay into a fresh buffer on another device. Upload consumes the bytes before returning,
+    /// so the source staging block can be reused immediately, without an intermediate CPU tensor.
+    pub(super) fn transfer(self: &Arc<Self>, src: &Buffer, dst: &Buffer, len: usize) -> Result<()> {
+        self.check_lost()?;
+        let mut chunks = 0u32;
+        self.read_host(src, 0, len, |at, bytes| {
+            dst.device.upload(dst, at as u64, bytes, true)?;
+            chunks += 1;
+            // Separate uploads must respect the same bound as a single large upload.
+            if chunks.is_multiple_of(STAGING_BATCH) {
+                dst.device.wait_idle()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Visit one mapped range at a time, after the source fence and outside both queue locks.
+    fn read_host(
+        self: &Arc<Self>,
+        src: &Buffer,
+        offset: u64,
+        len: usize,
+        mut consume: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         if len == 0 {
-            return Ok(out);
+            return Ok(());
         }
         if src.is_mapped() {
             self.wait_idle()?;
             // SAFETY: the buffer is mapped and the device idle, its writes made visible to the host
             // by the batch's final barrier.
-            out.copy_from_slice(unsafe { src.range().mapped_slice(offset, len) });
-            return Ok(out);
+            return consume(0, unsafe { src.range().mapped_slice(offset, len) });
         }
         let mut done = 0usize;
         while done < len {
@@ -2230,10 +2262,10 @@ impl DeviceInner {
             )?;
             self.wait_idle()?;
             // SAFETY: the copy has completed and its writes are visible to the host.
-            out[done..done + n].copy_from_slice(unsafe { staging.range().mapped_slice(0, n) });
+            consume(done, unsafe { staging.range().mapped_slice(0, n) })?;
             done += n;
         }
-        Ok(out)
+        Ok(())
     }
 
     // -- Pipelines --------------------------------------------------------------------------------
