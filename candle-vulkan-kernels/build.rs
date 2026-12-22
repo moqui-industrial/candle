@@ -288,6 +288,7 @@ fn variants() -> Vec<Variant> {
             .define("D_KIND=K_F64")
             .need(EXT_INT64),
     );
+    v.push(Variant::new("matmul_three_f32".into(), "matmul_three.comp"));
     // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
     // one in f16 and bf16.
     for &(a, ak) in &KINDS[..3] {
@@ -590,7 +591,7 @@ fn variants() -> Vec<Variant> {
                 });
             }
         }
-        if matches!(t, "iq3_s" | "iq3_xxs") {
+        if matches!(t, "iq3_s" | "iq3_xxs" | "q3_k") {
             v.push(
                 quant(format!("qmm_id_wide_{t}"), "ggml/mul_mm_q.comp")
                     .define("COOPMAT")

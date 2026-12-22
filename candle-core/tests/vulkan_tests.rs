@@ -846,6 +846,29 @@ fn product_agrees(lhs: &Tensor, rhs: &Tensor, device: &Device, what: &str) -> Re
     Ok(())
 }
 
+/// Three-stream projections with offset views, partial groups and a row
+/// count larger than the regular matrix-vector dispatch can cover.
+#[test]
+fn three_stream_products_stay_on_device() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    for m in [3073, 171 * 3072] {
+        let values = (0..(m + 1) * 3)
+            .map(|i| ((i * 13) % 31) as f32 - 16.)
+            .collect::<Vec<_>>();
+        let lhs = Tensor::from_vec(values, (m + 1, 3), &Device::Cpu)?;
+        let x = lhs.to_device(&device)?.narrow(0, 1, m)?;
+        for n in [1, 3] {
+            let rhs = Tensor::arange(1f32, (4 * n + 1) as f32, &Device::Cpu)?.reshape((4, n))?;
+            let w = rhs.to_device(&device)?.narrow(0, 1, 3)?;
+            let expected = lhs.narrow(0, 1, m)?.matmul(&rhs.narrow(0, 1, 3)?)?;
+            agree(&expected, &x.matmul(&w)?, 0.)?;
+        }
+    }
+    assert_eq!(vulkan::fallback_count("matmul"), before);
+    Ok(())
+}
+
 /// Narrow f32 projections, including a partial workgroup and a K with a tail.
 /// Small integral inputs make the f32 sums exact regardless of reduction order.
 #[test]

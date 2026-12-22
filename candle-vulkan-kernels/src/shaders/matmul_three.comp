@@ -1,0 +1,29 @@
+#version 450
+
+// A contiguous (rows, 3) matrix by a shared (3, 1) or (3, 3) weight.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint N = 1;
+layout(constant_id = 1) const uint PAIRWISE = 0;
+layout(push_constant) uniform Params { uint rows; uint x_off; uint w_off; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) writeonly buffer D { float d[]; };
+
+void main() {
+    uint r = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128 + gl_LocalInvocationID.x;
+    if (r >= p.rows) return;
+    uint i = p.x_off + 3 * r;
+    float a = x[i], b = x[i + 1], c = x[i + 2];
+    for (uint j = 0; j < N; ++j) {
+        uint k = p.w_off + j;
+        precise float first = a * w[k];
+        // The 32-lane GEMV adds lanes 0 and 2 before adding lane 1.
+        precise float sum;
+        if (PAIRWISE != 0) {
+            sum = (first + c * w[k + 2 * N]) + b * w[k + N];
+        } else {
+            sum = fma(c, w[k + 2 * N], fma(b, w[k + N], first));
+        }
+        d[r * N + j] = sum;
+    }
+}

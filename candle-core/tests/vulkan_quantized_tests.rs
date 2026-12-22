@@ -767,7 +767,7 @@ fn iq1_m_indexed_verification_matches_unpacked_experts() -> Result<()> {
 /// and 17 pairs to cover skipping the second 16-column matrix exactly
 /// up to its boundary. Exercise gate/up and per-choice down routing.
 #[test]
-fn wide_iq3_experts_agree_with_the_cpu() -> Result<()> {
+fn wide_three_bit_experts_agree_with_the_cpu() -> Result<()> {
     let _serial = serial();
     let device = vulkan_test_device()?;
     let (experts, n, k, tokens, topk) = (4, 136, 512, 48, 2);
@@ -778,7 +778,7 @@ fn wide_iq3_experts_agree_with_the_cpu() -> Result<()> {
     let device_ids = ids.to_device(&device)?;
     let groups = QTensor::moe_tiles(&device_ids, experts)?.expect("on Vulkan");
     let routed = QTensor::moe_tiles_from_topk(&device_ids, experts)?.expect("on Vulkan");
-    for dtype in [GgmlDType::IQ3S, GgmlDType::IQ3XXS] {
+    for dtype in [GgmlDType::IQ3S, GgmlDType::IQ3XXS, GgmlDType::Q3K] {
         let (cpu, gpu) = weights(dtype, &[experts, n, k], 73, &device)?;
         for rows in [1, topk] {
             // The cached input bases include the layout offset for both row maps.
@@ -790,8 +790,12 @@ fn wide_iq3_experts_agree_with_the_cpu() -> Result<()> {
             )?;
             let input = x.to_device(&device)?.narrow(0, 1, tokens * rows)?;
             let before = vulkan::fallback_counts();
-            let got = gpu.moe_mmq_forward_grouped(&input, &groups)?.expect("IQ3");
-            let grouped = gpu.moe_mmq_forward_grouped(&input, &routed)?.expect("IQ3");
+            let got = gpu
+                .moe_mmq_forward_grouped(&input, &groups)?
+                .expect("three-bit experts");
+            let grouped = gpu
+                .moe_mmq_forward_grouped(&input, &routed)?
+                .expect("three-bit experts");
             assert_eq!(
                 got.flatten_all()?.to_vec1::<f32>()?,
                 grouped.flatten_all()?.to_vec1::<f32>()?

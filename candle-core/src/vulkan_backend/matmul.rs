@@ -308,6 +308,39 @@ impl VulkanStorage {
             }
         }
         let ls = &ls[..];
+        // NemoChonk reads and mixes three residual streams at every layer.
+        // The regular GEMV uses 32 lanes per row and exceeds the X grid at
+        // 171 tokens of width 3072. One invocation can do the whole row.
+        if b == 1
+            && m > GEMV_MAX_ROWS
+            && k == 3
+            && matches!(n, 1 | 3)
+            && self.dtype == DType::F32
+            && ls == [3, 1]
+            && rs == [n, 1]
+        {
+            let dev = self.inner();
+            if let (Some(kernel), Some([gx, gy])) = (
+                dev.kernel("matmul_three_f32"),
+                self.device.grid(m.div_ceil(128)),
+            ) {
+                // Keep GEMV's pairwise sum where it fits, and the sequential
+                // multiply-adds used by the tiled product and large CPU reads.
+                let pairwise = n == 1 && m.div_ceil(8) <= dev.caps.max_groups_x as usize;
+                dev.dispatch_with(
+                    kernel,
+                    &[n as u32, u32::from(pairwise)],
+                    &[&self.buffer, &rhs.buffer, &out.buffer],
+                    &[
+                        m as u32,
+                        lhs_l.start_offset() as u32,
+                        rhs_l.start_offset() as u32,
+                    ],
+                    [gx, gy, 1],
+                )?;
+                return Ok(Some(out));
+            }
+        }
         let done = if m == 1 || n == 1 || m <= GEMV_MAX_ROWS {
             self.gemv(rhs, &out, (m, n, k), lhs_l, rhs_l, ls, rs, outer, inner, b)?
         } else {

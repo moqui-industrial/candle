@@ -225,6 +225,25 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     const vec4 v = dm.x * float(scales & 0xF) * qs - dm.y * float(scales >> 4);
     store_a(r, k_pair, v.xy);
     store_a(r, k_pair + 1, v.zw);
+#elif defined(DATA_A_Q3_K) && defined(WIDE_IQ3)
+    // One lane expands four codes from each half of a 64-weight tile.
+    // The halves share the same two packed words and high-bit mask.
+    const uint ib = idx / 32;
+    const uint tile = (block / 64) % 4;
+    const uint q = (tile / 2) * 16 + c * 2;
+    const uint codes = pack32(u16vec2(data_a_packed16[ib].qs[q], data_a_packed16[ib].qs[q+1]));
+    const uint neg = ~pack32(u16vec2(data_a_packed16[ib].hmask[c*2], data_a_packed16[ib].hmask[c*2+1]));
+    const float d = float(data_a[ib].d);
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        const uint s = j * 2 + c / 4;
+        const uint lo = (uint(data_a[ib].scales[4 * (tile % 2) + s]) >> (4 * (tile / 2))) & 15;
+        const uint hi = (uint(data_a[ib].scales[8 + s]) >> (2 * tile)) & 3;
+        const float scale = d * float(int(lo | (hi << 4)) - 32);
+        const vec4 levels = vec4(unpack8((codes >> (4 * (tile % 2) + j * 2)) & 0x03030303))
+                          - vec4(unpack8(((neg >> (2 * tile + j)) & 0x01010101) << 2));
+        store_a(r, j * 16 + 2 * c, levels.xy * scale);
+        store_a(r, j * 16 + 2 * c + 1, levels.zw * scale);
+    }
 #elif defined(DATA_A_Q3_K)
     const uint k_pair = c * LOAD_VEC_A / 2;
     const uint ib = idx / 128;                   // 2 values per idx

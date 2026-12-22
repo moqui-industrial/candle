@@ -1,6 +1,6 @@
 #version 450
-// From ggml-vulkan's vulkan-shaders/mul_mat_vec_q3_k.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), unchanged but for this
-// header.
+// From ggml-vulkan's vulkan-shaders/mul_mat_vec_q3_k.comp (llama.cpp e43fe3b, MIT; see LICENSE-ggml), with packed loads
+// of consecutive 2-bit code bytes.
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
@@ -35,8 +35,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ix, co
         const vec4 hmk_3 = vec4(unpack8(((hmk & hm_m[3]) >> (3 + v_im4)) << 2));
 
         // 0, 1, 16, 17
-        uint32_t qs_u32 = uint32_t(data_a[ib0 + i].qs[q_offset]) | (uint32_t(data_a[ib0 + i].qs[q_offset + 1]) << 8);
-        qs_u32 |= (uint32_t(data_a[ib0 + i].qs[q_offset + 16]) | (uint32_t(data_a[ib0 + i].qs[q_offset + 17]) << 8)) << 16;
+        const uint qs_u32 = uint(data_a_packed16[ib0 + i].qs[q_offset / 2])
+                          | (uint(data_a_packed16[ib0 + i].qs[q_offset / 2 + 8]) << 16);
         const vec4 qs_u32_0 = vec4(unpack8(qs_u32 & 0x03030303));
         const vec4 qs_u32_2 = vec4(unpack8((qs_u32 >> 2) & 0x03030303));
         const vec4 qs_u32_4 = vec4(unpack8((qs_u32 >> 4) & 0x03030303));

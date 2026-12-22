@@ -24,6 +24,8 @@ mod iq_grid_tables;
 pub mod iq_quants;
 pub mod k_quants;
 pub mod mxfp4;
+#[cfg(target_arch = "x86_64")]
+mod q3k_expert;
 use mxfp4::BlockMXFP4;
 #[cfg(feature = "metal")]
 pub mod metal;
@@ -935,6 +937,18 @@ where
         } else {
             None
         };
+        #[cfg(target_arch = "x86_64")]
+        let q3 = if T::DTYPE == GgmlDType::Q3K
+            && ids.len() / 2 >= n_experts
+            && q3k_expert::supported()
+        {
+            use std::any::Any;
+            (self as &dyn Any)
+                .downcast_ref::<Blocks<k_quants::BlockQ3K>>()
+                .zip((&xq as &dyn Any).downcast_ref::<Vec<k_quants::BlockQ8K>>())
+        } else {
+            None
+        };
         let out = dst.as_mut_ptr() as usize;
         tasks.par_iter().for_each(|&(expert, slice)| {
             let rows = slice * EXPERT_ROWS_PER_TASK..((slice + 1) * EXPERT_ROWS_PER_TASK).min(n);
@@ -951,6 +965,14 @@ where
                 unsafe {
                     mxfp4::expert::rows(weights, kb, rows, acts, &pairs[expert], divisor, put)
                 };
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some((w, acts)) = q3 {
+                let weights = &w.as_slice()[expert * n * kb..][..n * kb];
+                let divisor = if x_rows == 1 { topk } else { 1 };
+                // SAFETY: q3 requires supported() above.
+                unsafe { q3k_expert::rows(weights, kb, rows, acts, &pairs[expert], divisor, put) };
                 return;
             }
             for row in rows {
