@@ -1,0 +1,128 @@
+#version 450
+// Qwen4 prompt attention over a direct FP8 cache. A pair of adjacent query
+// heads reads the same KV head and, for sparse attention, the same indices.
+// Keep attention.comp's eight subgroups per head, key order and f32 softmax.
+
+#include "fused.glsl"
+
+layout(local_size_x = 256) in;
+const uint D = 256;
+const uint HEADS = 2;
+const uint SLOTS = 8;
+const uint DPL = 8;
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint h;
+    uint hk;
+    uint cap;
+    uint pos0;
+    uint n_sel;
+    float scale;
+    uint q_off;
+    uint cache_off;
+    uint qg_off;
+    uint sel_off;
+    uint sel_stride;
+} p;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer C { uvec2 cache[]; };
+layout(binding = 2) readonly buffer G { float qg[]; };
+layout(binding = 3) readonly buffer S { uint sel[]; };
+layout(binding = 4) writeonly buffer O { float o[]; };
+
+shared float lut[256];
+shared float acc_of[HEADS][SLOTS * D];
+shared vec2 ml[HEADS][SLOTS];
+
+// Preserve the scalar reader's NaN branch. Folding it into the lookup alone
+// changes the NVIDIA compiler's ordering of the dot products on finite data.
+float read_fp8(uvec2 bytes, uint i) {
+    const uint b = (bytes[i / 4] >> (8 * (i % 4))) & 255u;
+    if ((b & 127u) == 127u) return uintBitsToFloat(0x7fc00000u);
+    return lut[b];
+}
+
+void main() {
+    const uint row = workgroup_index() * HEADS;
+    const uint h = row % p.h;
+    const uint t = row / p.h;
+    if (t >= p.t) return;
+    const uint slot = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint kvh = h / (p.h / p.hk);
+    const uint qb = p.q_off + row * D + lane * DPL;
+    float qv[HEADS][DPL];
+    float acc[HEADS][DPL];
+    float m[HEADS];
+    float l[HEADS];
+    lut[gl_LocalInvocationID.x] = e4m3_to_f32(gl_LocalInvocationID.x);
+    barrier();
+    [[unroll]] for (uint r = 0; r < HEADS; r++) {
+        m[r] = LOWEST;
+        l[r] = 0.0;
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            qv[r][i] = q[qb + r * D + i];
+            acc[r][i] = 0.0;
+        }
+    }
+    const uint keys = p.cache_off + kvh * p.cap * D + lane * DPL;
+    const uint values = p.cache_off + (p.hk + kvh) * p.cap * D + lane * DPL;
+    const uint n = p.n_sel > 0 ? p.n_sel : p.pos0 + t + 1;
+    for (uint jj = slot; jj < n; jj += SLOTS) {
+        const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.sel_stride + jj] : jj;
+        if (j >= p.cap) continue;
+        const uvec2 key8 = cache[(keys + j * D) >> 3];
+        const uvec2 val8 = cache[(values + j * D) >> 3];
+        float dot_qk[HEADS];
+        [[unroll]] for (uint r = 0; r < HEADS; r++) dot_qk[r] = 0.0;
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            const float key = read_fp8(key8, i);
+            [[unroll]] for (uint r = 0; r < HEADS; r++) {
+                dot_qk[r] += qv[r][i] * key;
+            }
+        }
+        float old[HEADS];
+        float pr[HEADS];
+        [[unroll]] for (uint r = 0; r < HEADS; r++) {
+            const float s = subgroupAdd(dot_qk[r]) * p.scale;
+            const float nm = max(m[r], s);
+            old[r] = exp(m[r] - nm);
+            pr[r] = exp(s - nm);
+            l[r] = l[r] * old[r] + pr[r];
+            m[r] = nm;
+        }
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            const float val = read_fp8(val8, i);
+            [[unroll]] for (uint r = 0; r < HEADS; r++) {
+                // Round pr * val first, as in the scalar NVIDIA path.
+                acc[r][i] = fma(acc[r][i], old[r], pr[r] * val);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < HEADS; r++) {
+        if (subgroupElect()) ml[r][slot] = vec2(m[r], l[r]);
+        [[unroll]] for (uint i = 0; i < DPL; i++) {
+            acc_of[r][slot * D + lane * DPL + i] = acc[r][i];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint r = 0; r < HEADS; r++) {
+        float big = LOWEST;
+        [[unroll]] for (uint w = 0; w < SLOTS; w++) big = max(big, ml[r][w].x);
+        float by[SLOTS];
+        float total = 0.0;
+        [[unroll]] for (uint w = 0; w < SLOTS; w++) {
+            by[w] = exp(ml[r][w].x - big);
+            total += ml[r][w].y * by[w];
+        }
+        const uint gate = p.qg_off + (row + r) * 2 * D + D;
+        const uint d = gl_LocalInvocationID.x;
+        float acc_d = 0.0;
+        [[unroll]] for (uint w = 0; w < SLOTS; w++) {
+            acc_d += acc_of[r][w * D + d] * by[w];
+        }
+        o[(row + r) * D + d] = acc_d / total * sigmoid_f(qg[gate + d]);
+    }
+}

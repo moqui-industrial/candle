@@ -406,6 +406,40 @@ impl VulkanStorage {
                     }
                 }
             }
+            // As for Q4_K below, prefetch each 64-column pair. Q5_K also
+            // reuses each word of high bits over the whole 256-column block.
+            if t == "q5_k"
+                && inner.info.vendor_id == 0x10de
+                && tile.warp == 32
+                && shape == [16, 16, 16]
+                && k >= 2048
+                && n >= 1024
+                && m >= 128
+                && n.is_multiple_of(128)
+                && m.is_multiple_of(128)
+            {
+                // Four subgroups per tile. Halve one dimension at a time
+                // until there is at least one workgroup per SM.
+                let groups = (n / 128) * (m / 128);
+                let cores = caps.shader_cores as usize;
+                let bm = if groups <= cores { 64 } else { 128 };
+                let bn = if 2 * groups <= cores { 64 } else { 128 };
+                let paired = Tile {
+                    bm,
+                    bn,
+                    bk: 64,
+                    wm: bm / 2,
+                    wn: bn / 2,
+                    ..tile
+                };
+                // The two input tiles and the eight scale/min pairs per row.
+                let scratch = (bm + bn) * (paired.bk + 8) * 2 + bm * 8 * 8;
+                if usable(&paired, true) && caps.max_shared >= scratch {
+                    if let Some(fast) = inner.kernel("qmm_pair_prefetch_q5_k") {
+                        return Some((fast, paired));
+                    }
+                }
+            }
             // Load each Q4_K header and packed word once for two 32-column
             // groups. Keep the small tile for devices short on shared memory.
             if t == "q4_k" && k >= 4096 && tile.warp == 32 && shape == [16, 16, 16] {
@@ -1042,7 +1076,7 @@ fn cm2_tile(m: usize, n: usize, cores: u32) -> Cm2Tile {
 }
 
 /// A routing's (token, choice) pairs grouped by the expert they chose, on the device, for the grouped products of a
-/// layer's experts (`QTensor::moe_mmq_forward_grouped`): made once from the routing read to the host, and used for each
+/// layer's experts (`QTensor::moe_mmq_forward_grouped`): made once from the routing, and used for each
 /// of the layer's products.
 pub struct MoeTiles {
     pub(crate) tokens: usize,
@@ -1057,6 +1091,72 @@ pub struct MoeTiles {
 }
 
 impl MoeTiles {
+    /// Group bounded top-k results in one workgroup, without reading the routing
+    /// or the number of tiles back to the host. Larger chunks use host grouping.
+    pub(crate) fn from_topk(
+        ids: &VulkanStorage,
+        layout: &Layout,
+        experts: usize,
+    ) -> Result<Option<Self>> {
+        let (tokens, topk) = layout.shape().dims2()?;
+        let pairs = layout.shape().elem_count();
+        let inner = ids.inner();
+        let caps = &inner.caps;
+        let off = layout.start_offset();
+        if !(1..=256).contains(&experts)
+            || !(1..=8192).contains(&pairs)
+            || ids.dtype != DType::U32
+            || !layout.is_contiguous()
+            || off > ids.count.saturating_sub(pairs)
+            || ids.count < pairs
+            || u32::try_from(off + pairs).is_err()
+            || caps.max_bindings < 4
+            || caps.max_workgroup_invocations < 256
+            || caps.max_workgroup_size_x < 256
+            || caps.max_shared < 3072
+        {
+            return Ok(None);
+        }
+        let Some(kernel) = inner.kernel("moe_tiles") else {
+            return Ok(None);
+        };
+        // Each nonempty expert needs one pair for its first tile and
+        // MOE_TILE_COLS more per additional tile. Empty slots have count 0.
+        let active = experts.min(pairs);
+        let ntiles = active + (pairs - active) / MOE_TILE_COLS;
+        let alloc = |n| ids.device.alloc_storage(n, DType::U32);
+        let tiles = alloc(4 * ntiles)?;
+        let rows_token = alloc(2 * pairs)?;
+        let rows_choice = alloc(2 * pairs)?;
+        let push = Push::default()
+            .u(off as u32)
+            .u(pairs as u32)
+            .u(topk as u32)
+            .u(experts as u32)
+            .u(ntiles as u32);
+        inner.dispatch_with(
+            kernel,
+            &[],
+            &[
+                &ids.buffer,
+                &tiles.buffer,
+                &rows_token.buffer,
+                &rows_choice.buffer,
+            ],
+            &push.0,
+            [1, 1, 1],
+        )?;
+        Ok(Some(Self {
+            tokens,
+            topk,
+            experts,
+            tiles,
+            ntiles,
+            rows_token,
+            rows_choice,
+        }))
+    }
+
     /// The routing `ids` (`tokens` rows of `topk`, on the host) of `experts` grouped, on `device`. An error where an id
     /// names no expert.
     pub fn new(

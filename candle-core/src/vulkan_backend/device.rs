@@ -10,8 +10,8 @@
 //! last binding and reads the others, as every kernel's bindings are laid out); so independent
 //! dispatches (the three projections of one input) run side by side. The first command of a batch
 //! always gets one, which orders it after the batches submitted before, and copies and fills get one
-//! before and after them. Each submission is a batch with a serial; a buffer dropped while a batch that may use
-//! it is pending goes back to the allocator only once that batch's fence has signaled.
+//! before and after them. A dropped range is freed only once its batch's fence signals.
+//! The same queue can reuse an unmapped device range sooner, under those same barriers.
 
 use super::memory::{Allocator, MemKind, Range};
 use crate::vulkan_shared::{VulkanDeviceInfo, VulkanDeviceType};
@@ -1492,6 +1492,12 @@ impl DeviceInner {
                 self.info.name, self.caps.max_buffer_limit, self.caps.max_buffer
             )));
         }
+        if let Some(range) = lock(&self.alloc).recycle(kind, size) {
+            return Ok(Buffer {
+                range: Some(range),
+                device: self.clone(),
+            });
+        }
         self.reclaim_for(kind, size)?;
         for attempt in 0..3 {
             let result = {
@@ -2415,8 +2421,8 @@ impl DeviceInner {
 // -------------------------------------------------------------------------------------------------
 // Buffers.
 
-/// A range of device (or staging) memory, returned to the allocator when dropped, once no pending
-/// batch can use it.
+/// A device or staging range. On drop the allocator can recycle a range for
+/// ordered device use, but cannot free it until all pending uses complete.
 pub(crate) struct Buffer {
     range: Option<Range>,
     device: Arc<DeviceInner>,

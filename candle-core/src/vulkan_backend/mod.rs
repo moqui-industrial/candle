@@ -1713,6 +1713,45 @@ mod tests {
         assert!(h.order(&[(block, 4096, 4352)], &[(block, 8192, 8448)]));
     }
 
+    /// Reusing x for an independent result while an earlier dispatch reads it
+    /// needs a write-after-read barrier. Host-visible memory cannot do this.
+    #[test]
+    fn only_queue_ordered_ranges_are_recycled_before_submit() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+            scratch: Default::default(),
+        });
+        let address = |t: &Tensor| {
+            let (s, _) = t.storage_and_layout();
+            let crate::Storage::Vulkan(s) = &*s else {
+                unreachable!()
+            };
+            (s.buffer.vk_buffer(), s.buffer.offset())
+        };
+        let x = Tensor::arange(0f32, 1024., &device)?;
+        let y = Tensor::arange(1f32, 1025., &device)?;
+        device.synchronize()?;
+        let addr = address(&x);
+        let first = x.sqr()?;
+        drop(x);
+        let start = inner.barrier_count();
+        let second = y.neg()?;
+        assert_eq!(address(&second) == addr, !inner.uma);
+        assert_eq!(inner.barrier_count() - start, u64::from(!inner.uma));
+        let a = first.to_vec1::<f32>()?;
+        let b = second.to_vec1::<f32>()?;
+        for i in 0..1024 {
+            assert_eq!(a[i], (i * i) as f32);
+            assert_eq!(b[i], -((i + 1) as f32));
+        }
+        Ok(())
+    }
+
     /// The barriers recorded on a device: none between dispatches of one input to separate outputs, one before a
     /// dispatch that reads what another wrote.
     #[test]

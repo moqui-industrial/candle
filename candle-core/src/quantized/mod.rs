@@ -1339,6 +1339,25 @@ impl QTensor {
         )?))
     }
 
+    /// Like [`Self::moe_tiles`] for IDs produced by top-k over exactly `experts` logits.
+    /// On supported Vulkan devices this skips host validation and groups on device.
+    /// Use [`Self::moe_tiles`] instead for arbitrary IDs that require range checking.
+    #[cfg(feature = "vulkan")]
+    pub fn moe_tiles_from_topk(
+        ids: &Tensor,
+        experts: usize,
+    ) -> Result<Option<crate::vulkan::MoeTiles>> {
+        {
+            let (storage, layout) = ids.storage_and_layout();
+            if let Storage::Vulkan(s) = &*storage {
+                if let Some(groups) = crate::vulkan::MoeTiles::from_topk(s, layout, experts)? {
+                    return Ok(Some(groups));
+                }
+            }
+        }
+        Self::moe_tiles(ids, experts)
+    }
+
     /// [`Self::moe_mmq_forward`] on a Vulkan GPU with the routing grouped already ([`Self::moe_tiles`]): `x` is `(T,
     /// k)` (each token's row) or `(T * topk, k)` (a row per choice). `(T, topk, n)` f32; None where the weights are not
     /// on a Vulkan GPU or their dtype has no kernel.

@@ -224,3 +224,61 @@ fn qwen4_fp8_prompt_matches_direct_reads() -> Result<()> {
     }
     Ok(())
 }
+
+/// The direct FP8 reader must keep scalar attention's reductions. An unaligned
+/// cache view forces the byte reader, even when a packed reader is available.
+#[test]
+fn packed_fp8_matches_byte_reads() -> Result<()> {
+    let gpu = vulkan_test_device()?;
+    let (t, h, hk, d, past) = (67, 16, 2, 256, 37);
+    let cap = t + past + 5;
+    let mut seed = 37u32;
+    let mut random = |len| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 8388608. - 1.
+            })
+            .collect::<Vec<_>>()
+    };
+    let q = Tensor::from_vec(random(t * h * d), (t, h, d), &gpu)?;
+    let gates = Tensor::from_vec(random(t * h * 2 * d), (t, h * 2 * d), &gpu)?;
+    let len = 2 * hk * cap * d;
+    let mut data = random(len);
+    for row in data.chunks_exact_mut(d) {
+        row[..4].copy_from_slice(&[448., -448., 1. / 512., -3. / 512.]);
+    }
+    let mut padded = vec![0.; 1];
+    padded.extend_from_slice(&data);
+    let shape = (2, hk, cap, d);
+    let aligned = Tensor::from_vec(data, shape, &gpu)?.to_dtype(DType::F8E4M3)?;
+    let offset = Tensor::from_vec(padded, len + 1, &gpu)?
+        .to_dtype(DType::F8E4M3)?
+        .narrow(0, 1, len)?
+        .reshape(shape)?;
+    let end = (t + past) as u32;
+    let selected = Tensor::arange(0u32, end, &gpu)?.unfold(0, past + 1, 1)?;
+    // Out-of-cache indices must be skipped like the padding sentinel.
+    let padded = |hole: u32| {
+        let rows: Vec<u32> = (0..t as u32).flat_map(|i| [i, hole]).collect();
+        Tensor::from_vec(rows, (t, 2), &gpu)
+    };
+    let sentinel = padded(u32::MAX)?;
+    let outside = padded(cap as u32)?;
+    let run = |cache, selection| -> Result<Vec<f32>> {
+        attention_gated_selected(&q, cache, &gates, past, 1. / 16., selection, 1)?
+            .flatten_all()?
+            .to_vec1()
+    };
+    for selection in [None, Some(&selected), Some(&sentinel)] {
+        let expected = run(&offset, selection)?;
+        let actual = run(&aligned, selection)?;
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "output[{i}]");
+        }
+    }
+    for cache in [&offset, &aligned] {
+        assert!(run(cache, Some(&sentinel))? == run(cache, Some(&outside))?);
+    }
+    Ok(())
+}

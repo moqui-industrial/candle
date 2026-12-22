@@ -71,7 +71,7 @@ void main() {
     for (uint jj = part * span + slot; jj < n; jj += NSLOT) {
         // the same for the whole subgroup
         const uint j = p.n_sel > 0 ? sel[p.sel_off + t * p.sel_stride + jj] : jj;
-        if (j == 0xffffffffu) {
+        if (j >= p.cap) {
             continue;
         }
         float dot_qk = 0.0;

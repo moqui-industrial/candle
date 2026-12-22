@@ -1155,6 +1155,29 @@ impl VulkanStorage {
         {
             return Ok(Some(out));
         }
+        // Two queries share a KV head. Each lane reads eight aligned
+        // bytes and the group shares the scalar E4M3 conversion table.
+        if t >= 64
+            && d == 256
+            && lanes == 32
+            && slots == 8
+            && (heads / hk) % 2 == 0
+            && cache.0.dtype == DType::F8E4M3
+            && c_off % 8 == 0
+            && self.inner().info.vendor_id == 0x10de
+            && 2 * (4 * slots * d + 8 * slots) + 2048 <= caps.max_shared as usize
+            && self
+                .run_fused(
+                    "attention_gated_fp8_pair",
+                    &[],
+                    &bufs,
+                    push.clone(),
+                    rows / 2,
+                )?
+                .is_some()
+        {
+            return Ok(Some(out));
+        }
         let splits = decode_splits(t, heads, d, pos0, n_sel);
         if splits > 1 && caps.max_bindings >= 5 && block >= 128 {
             let inner = self.inner();

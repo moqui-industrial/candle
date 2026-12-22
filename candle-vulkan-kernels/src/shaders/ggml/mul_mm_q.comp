@@ -12,7 +12,7 @@
 //
 // With MUL_MAT_ID, the experts' product of a prompt (candle's `moe_mmq_forward`, ggml's mul_mat_id): A is a stack of
 // experts' matrices of M rows each, and a tile along N is one of `tiles`, (expert, first pair, pairs, 0): up to BN of
-// the (token, choice) pairs that chose that expert, in an order the host grouped them in, whose B rows and D rows
+// the (token, choice) pairs that chose that expert, in grouped order, whose B rows and D rows
 // `row_map` gives (B's row, D's row) by their place in that order.
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -45,7 +45,7 @@ layout(constant_id = 8) const uint TN = 2;
 layout(constant_id = 9) const uint TK = 1; // cooperative matrices only
 layout(constant_id = 10) const uint WARP = 32;
 
-// For Q4_K the low and high nibble of a byte belong to two groups
+// For Q4_K and Q5_K the low and high nibble of a byte belong to two groups
 // separated by 32 columns. Stage both in one trip through the K loop.
 // The wide IQ3_S expert tile also spans two 32-value scale groups.
 #if defined(PAIR_K) || defined(WIDE_IQ3_S)
@@ -73,8 +73,8 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
 #ifdef PAIR_K
-// Nine 16-byte words per Q4_K superblock, starting with the two
-// half-precision factors and twelve packed scale/min bytes.
+// Nine 16-byte words per Q4_K superblock, eleven for Q5_K. Both start
+// with two half-precision factors and twelve packed scale/min bytes.
 layout(binding = 0) readonly buffer Header { uvec4 header[]; };
 #endif
 layout(binding = 1) readonly buffer BV { vec4 bv[]; };
@@ -223,7 +223,7 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     const vec2 qs = vec2(unpack8((uint(data_a_packed16[ib].qs[qsi / 2]) >> qsshift) & 0x0303).xy);
     const vec2 hm = vec2(unpack8(((uint(data_a_packed16[ib].hmask[hmi / 2]) >> (4 * n + halfsplit)) & 0x0101 ^ 0x0101) << 2).xy);
     store_a(r, k_pair, vec2(dl * (qs.x - hm.x), dl * (qs.y - hm.y)));
-#elif defined(PAIR_K)
+#elif defined(PAIR_K) && defined(DATA_A_Q4_K)
     // A Q4_K byte holds the corresponding samples of two consecutive groups
     // of 32. Decode both nibbles while the header and the packed word are live.
     const uint ib = (row * p.K + block) / 256;
@@ -528,7 +528,7 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
 #endif
 }
 
-#ifdef PREFETCH_Q4_K
+#ifdef PREFETCH_PAIR_K
 #include "q4_k_prefetch.glsl"
 #endif
 
@@ -547,7 +547,7 @@ bool active_column(uint col) {
 
 void load_tiles(uint ir, uint ic, uint block) {
     const uint tid = gl_LocalInvocationID.x;
-#ifdef PREFETCH_Q4_K
+#ifdef PREFETCH_PAIR_K
     stage_weights(ir, block);
 #else
     [[unroll]] for (uint i = 0; i < (BM * BK / LOAD_VEC_A + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
@@ -598,6 +598,11 @@ void load_tiles(uint ir, uint ic, uint block) {
 }
 
 void main() {
+#if defined(MUL_MAT_ID)
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    // Padding from device-side grouping. Uniform across this workgroup.
+    if (tile.z == 0) return;
+#endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
 #endif
@@ -605,7 +610,6 @@ void main() {
     const uint ir = gl_WorkGroupID.x; // the tile's place along M
     const uint ic = gl_WorkGroupID.y; // and along N
 #if defined(MUL_MAT_ID)
-    const uvec4 tile = tiles[ic];
     a_row0 = tile.x * p.M;
     pair0 = tile.y;
     pairs = tile.z;
@@ -635,13 +639,13 @@ void main() {
         sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
     }
 
-#ifdef PREFETCH_Q4_K
+#ifdef PREFETCH_PAIR_K
     fetch_weights(ir, 0);
 #endif
     for (uint block = 0; block < p.K; block += BK) {
         load_tiles(ir, ic, block);
         barrier();
-#ifdef PREFETCH_Q4_K
+#ifdef PREFETCH_PAIR_K
         if (block + BK < p.K) fetch_weights(ir, block + BK);
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {

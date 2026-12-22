@@ -192,6 +192,27 @@ fn q8_prompt_products() -> Result<()> {
     Ok(())
 }
 
+/// Q5_K high bits span four successive tiles along K. Check all of them
+/// at a nonzero input offset, and a prompt just short of a full tile.
+#[test]
+fn paired_q5k_products() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (n, k) = (2048, 4096); // K large enough to bypass optional FP16 accumulation.
+    let (cpu, gpu) = weights(GgmlDType::Q5K, &[n, k], 73, &device)?;
+    let mm = QMatMul::from_qtensor(gpu)?;
+    for m in [127, 128, 512] {
+        let x = pseudo_random(&[m + 1, k], 119)?;
+        let want = reference(&cpu, &x.narrow(0, 1, m)?)?;
+        let before = vulkan::fallback_counts();
+        let got = mm.forward(&x.to_device(&device)?.narrow(0, 1, m)?)?;
+        no_fallbacks(&before, "paired Q5_K");
+        let err = relative_error(&want, &got)?;
+        assert!(err < 1e-3, "Q5_K {m}x{k} by {n}: {err}");
+    }
+    Ok(())
+}
+
 /// Both the direct cooperative stores and the bounded stores at a prompt
 /// tail, with nonzero input offset and distinct scales in each half-block.
 #[test]
@@ -498,7 +519,8 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
             .collect();
         let ids_c = Tensor::from_vec(ids, (tokens, topk), &Device::Cpu)?;
         // The routing grouped once, for both forms of x, as a layer's gate, up and down products share it.
-        let groups = QTensor::moe_tiles(&ids_c.to_device(&device)?, experts)?.expect("on Vulkan");
+        let groups =
+            QTensor::moe_tiles_from_topk(&ids_c.to_device(&device)?, experts)?.expect("on Vulkan");
         for x_rows in [1, topk] {
             let x = pseudo_random(&[tokens, x_rows, k], 61)?;
             let want = reference_moe(&cpu, &x, &ids_c)?;
@@ -520,6 +542,43 @@ fn grouped_experts_agree_with_the_cpu() -> Result<()> {
                 )?
                 .expect("a kernel for every type");
             close(&want, &again, 4e-3, &format!("{what}, grouped once"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The device grouping at its maximum pair count, with an offset. First fill
+/// every tile slot (255 singletons and one hot expert), then leave most empty.
+/// Verify both row maps against checked host grouping, including expert 255.
+#[test]
+fn device_grouping_preserves_rows() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let (experts, tokens, topk, n, k) = (256, 1024, 8, 32, 64);
+    let (_, gpu) = weights(GgmlDType::Q8_0, &[experts, n, k], 31, &device)?;
+    let pairs = tokens * topk;
+    for singletons in [255, 0] {
+        let ids: Vec<u32> = (0..pairs)
+            .map(|i| if i < singletons { i as u32 } else { 255 })
+            .collect();
+        let ids = Tensor::from_vec(
+            [vec![u32::MAX; topk], ids].concat(),
+            (tokens + 1, topk),
+            &device,
+        )?;
+        assert!(QTensor::moe_tiles(&ids, experts).is_err());
+        let ids = ids.narrow(0, 1, tokens)?;
+        let host = QTensor::moe_tiles(&ids, experts)?.expect("on Vulkan");
+        let grouped = QTensor::moe_tiles_from_topk(&ids, experts)?.expect("on Vulkan");
+        for rows in [tokens, pairs] {
+            let x = pseudo_random(&[rows, k], 119)?.to_device(&device)?;
+            let project = |groups| -> Result<Vec<f32>> {
+                gpu.moe_mmq_forward_grouped(&x, groups)?
+                    .expect("Q8_0")
+                    .flatten_all()?
+                    .to_vec1()
+            };
+            assert_eq!(project(&host)?, project(&grouped)?);
         }
     }
     Ok(())

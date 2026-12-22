@@ -94,6 +94,11 @@ float perElemOpD(const in uint32_t r, const in uint32_t c, const in float elem, 
 #endif
 
 void main() {
+#if defined(MUL_MAT_ID)
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    // Padding from device-side grouping. Uniform across this workgroup.
+    if (tile.z == 0) return;
+#endif
 #if defined(NEEDS_INIT_IQ_SHMEM)
     init_iq_shmem(gl_WorkGroupSize);
 #endif
@@ -108,7 +113,6 @@ void main() {
     const uint end_k = p.K;
 
 #if defined(MUL_MAT_ID)
-    const uvec4 tile = tiles[gl_WorkGroupID.y];
     pairs = tile.z;
     for (uint i = tid; i < BN; i += BLOCK_SIZE) {
         // the pairs past the tile's read the first's row and store nothing

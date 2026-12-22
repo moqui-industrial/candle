@@ -1,0 +1,62 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+// One workgroup groups a prompt chunk by expert. Each pair writes a distinct
+// output row, so the order of pairs within an expert need not be stable.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+    uint offset;
+    uint pairs;
+    uint topk;
+    uint experts;
+    uint capacity;
+} p;
+layout(binding = 0) readonly buffer Ids { uint ids[]; };
+layout(binding = 1) writeonly buffer Tiles { uvec4 tiles[]; };
+layout(binding = 2) writeonly buffer Token { uvec2 rows_token[]; };
+layout(binding = 3) writeonly buffer Choice { uvec2 rows_choice[]; };
+
+shared uint cursor[256];
+shared uvec2 ends[256];
+
+uint expert(uint i) {
+    // The router supplies valid IDs. Keep even malformed input in bounds.
+    return min(ids[p.offset + i], p.experts - 1);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    cursor[tid] = 0;
+    barrier();
+    for (uint i = tid; i < p.pairs; i += 256) {
+        atomicAdd(cursor[expert(i)], 1, gl_ScopeWorkgroup, 0, 0);
+    }
+    barrier();
+
+    // Inclusive prefix sums of row and tile counts, one lane per expert.
+    const uint count = cursor[tid];
+    const uvec2 size = uvec2(count, (count + 31) / 32);
+    uvec2 end = size;
+    ends[tid] = end;
+    barrier();
+    for (uint step = 1; step < 256; step *= 2) {
+        if (tid >= step) end += ends[tid - step];
+        barrier();
+        ends[tid] = end;
+        barrier();
+    }
+    const uvec2 first = end - size;
+    cursor[tid] = first.x;
+    for (uint j = 0; j < size.y; ++j) {
+        tiles[first.y + j] = uvec4(tid, first.x + j * 32, min(32u, count - j * 32), 0);
+    }
+    // Consumers launch the upper bound without waiting for a host readback.
+    for (uint i = ends[255].y + tid; i < p.capacity; i += 256) {
+        tiles[i] = uvec4(0);
+    }
+    barrier();
+    for (uint i = tid; i < p.pairs; i += 256) {
+        const uint row = atomicAdd(cursor[expert(i)], 1, gl_ScopeWorkgroup, 0, 0);
+        rows_token[row] = uvec2(i / p.topk, i);
+        rows_choice[row] = uvec2(i, i);
+    }
+}

@@ -358,6 +358,7 @@ fn variants() -> Vec<Variant> {
                 .need(kind_needs(f) | EXT_8BIT),
         );
     }
+    v.push(Variant::new("moe_tiles".into(), "fused/moe_tiles.comp"));
     // The fused ops of candle-nn's `fused`, `hyper_connection` and `gated_delta_net` (src/shaders/fused), f32.
     for (name, source, define) in [
         ("hc_norm_f32", "fused/hc.comp", "HC_NORM"),
@@ -414,6 +415,10 @@ fn variants() -> Vec<Variant> {
                 .need(exts),
         );
     }
+    v.push(Variant::new(
+        "attention_gated_fp8_pair".into(),
+        "fused/attention_fp8_pair.comp",
+    ));
     v.push(
         Variant::new("attention_gqa_f16".into(), "fused/attention_gqa.comp")
             .define("A_KIND=K_F16")
@@ -508,15 +513,17 @@ fn variants() -> Vec<Variant> {
                     .requires("GL_KHR_cooperative_matrix"),
             );
         }
-        if t == "q4_k" {
+        if matches!(t, "q4_k" | "q5_k") {
             v.push(
-                quant("qmm_pair_prefetch_q4_k".into(), "ggml/mul_mm_q.comp")
+                quant(format!("qmm_pair_prefetch_{t}"), "ggml/mul_mm_q.comp")
                     .define("COOPMAT")
                     .define("PAIR_K")
                     .define("FAST_STORE")
-                    .define("PREFETCH_Q4_K")
+                    .define("PREFETCH_PAIR_K")
                     .requires("GL_KHR_cooperative_matrix"),
             );
+        }
+        if t == "q4_k" {
             for (name, full) in [("qmm_pair_q4_k", false), ("qmm_pair_full_q4_k", true)] {
                 let kernel = quant(name.into(), "ggml/mul_mm_q.comp")
                     .define("COOPMAT")

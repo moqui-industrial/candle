@@ -9,9 +9,10 @@
 //! blocks are kept, as the CUDA backend's pool keeps its memory, and given back when an
 //! allocation fails.
 //!
-//! A range freed while a submitted command buffer may still use it is not reused until that
-//! submission's fence has signaled: the device tags it with the batch serial it waits for
-//! ([`Allocator::release`]).
+//! A dropped range stays allocated through its last batch's fence ([`Allocator::release`]).
+//! While pending, an exact match in unmapped device memory can serve a new tensor
+//! ([`Allocator::recycle`]). The queue orders those uses. Mapped ranges wait for
+//! completion because a fresh host upload could overwrite them immediately.
 
 use ash::vk;
 use std::collections::BTreeMap;
@@ -354,6 +355,21 @@ impl Allocator {
             offset: 0,
             size,
         })
+    }
+
+    /// Use an exact-size, unmapped device range from an earlier command.
+    /// The same queue orders all access by buffer range, so its next writer
+    /// waits for the old users. The block stays allocated throughout.
+    pub(crate) fn recycle(&mut self, kind: MemKind, size: u64) -> Option<Range> {
+        if kind != MemKind::Device || self.host_visible[kind as usize] {
+            return None;
+        }
+        let size = rounded_size(size);
+        let index = self
+            .pending
+            .iter()
+            .rposition(|(_, r)| r.block.kind == kind && r.size == size)?;
+        Some(self.pending.swap_remove(index).1)
     }
 
     /// Frees a range now: no submission can still use it.
