@@ -2,7 +2,7 @@
 // Matrix-vector products over batches: d[z * R + r] = sum over k of mat[z][r][k] * vec[z][k], accumulated in f32, for
 // candle's products with one row (m = 1) or one column (n = 1), where a tiled product would waste most of its tile.
 // The shape of ggml-vulkan's mul_mat_vec.comp (llama.cpp, MIT; see LICENSE-ggml): with MODE 0, for a matrix contiguous
-// in K, a row is summed by 32 invocations striding K and reduced in shared memory, eight rows to a workgroup; with
+// in K, a row is summed by 32 invocations striding K and reduced in shared memory, four or eight rows per group; with
 // MODE 1, for a matrix contiguous in its rows (a transposed one), 32 consecutive rows go to a workgroup, so that
 // consecutive invocations read consecutive elements, and each row's sum is split eight ways along K. Elements are f32,
 // f16 or bf16 (A_KIND, D_KIND), all of one kind.
@@ -12,13 +12,15 @@
 
 #include "common.glsl"
 
-layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 2) const uint BLOCK_SIZE = 256;
+layout(constant_id = 3) const uint UNROLL = 1;
 
 layout(constant_id = 0) const uint MODE = 0;
 layout(constant_id = 1) const uint NV = 1;
 
 #define ROW_LANES 32
-#define ROWS_PER_GROUP (WG_SIZE / ROW_LANES)
+#define ROWS_PER_GROUP (BLOCK_SIZE / ROW_LANES)
 
 layout(push_constant) uniform Params {
     uint R;
@@ -43,7 +45,7 @@ layout(binding = 0) readonly buffer M { A_T mat[]; };
 layout(binding = 1) readonly buffer V { A_T vec[]; };
 layout(binding = 2) writeonly buffer D { D_T d[]; };
 
-shared float partial[NV][WG_SIZE];
+shared float partial[NV][BLOCK_SIZE];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -62,10 +64,14 @@ void main() {
         }
         if (row < p.R) {
             const uint rb = m_base + row * p.m_rs;
-            for (uint k = lane; k < p.K; k += ROW_LANES) {
-                const float a = A_LOAD(mat[rb + k * p.m_ks]);
-                [[unroll]] for (uint j = 0; j < NV; j++) {
-                    acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+            // The host only unrolls when K is a multiple of ROW_LANES * UNROLL.
+            for (uint base = lane; base < p.K; base += ROW_LANES * UNROLL) {
+                [[unroll]] for (uint i = 0; i < UNROLL; i++) {
+                    uint k = base + i * ROW_LANES;
+                    const float a = A_LOAD(mat[rb + k * p.m_ks]);
+                    [[unroll]] for (uint j = 0; j < NV; j++) {
+                        acc[j] = fma(a, A_LOAD(vec[v_base + j * p.v_js + k * p.v_ks]), acc[j]);
+                    }
                 }
             }
         }

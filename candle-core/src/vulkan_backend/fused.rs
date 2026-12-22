@@ -927,13 +927,14 @@ impl VulkanStorage {
     /// Convert a dense prompt's live E4M3 keys and values just once for all its queries. Every
     /// finite E4M3 value fits f16 exactly. The packed scratch has a different head stride than
     /// the cache, and no start offset. Beyond the scratch limit keep reading the cache in place.
-    fn grouped_fp8(
+    fn prompt_fp8(
         &self,
         cache: (&Self, &Layout),
         qg: &Self,
         out: &Self,
         shape: AttentionShape,
         push: Push,
+        (name, specs, groups): (&str, &[u32], usize),
     ) -> Result<bool> {
         let inner = self.inner();
         let caps = &inner.caps;
@@ -952,11 +953,11 @@ impl VulkanStorage {
         let Some(plan) = Plan::new(layout.shape(), &[&layout]) else {
             return Ok(false);
         };
-        let (Some(cast), Some(grouped), Some(cast_grid), Some([x, y])) = (
+        let (Some(cast), Some(attend), Some(cast_grid), Some([x, y])) = (
             inner.kernel("unary_f8e4m3_f16"),
-            inner.kernel("attention_gqa_f16"),
+            inner.kernel(name),
             self.device.grid((plan.n as usize).div_ceil(WG_SIZE)),
-            self.device.grid(shape.t * hk),
+            self.device.grid(groups),
         ) else {
             return Ok(false);
         };
@@ -972,8 +973,8 @@ impl VulkanStorage {
                 cast_grid,
             )?;
             inner.dispatch_with(
-                grouped,
-                &[caps.subgroup_size],
+                attend,
+                specs,
                 &[&self.buffer, kv, &qg.buffer, &self.buffer, &out.buffer],
                 &push.0,
                 [x, y, 1],
@@ -1115,9 +1116,14 @@ impl VulkanStorage {
                         t * hk,
                     )?
                     .is_some(),
-                DType::F8E4M3 if n_sel == 0 => {
-                    self.grouped_fp8(cache, qg.0, &out, shape, params(pos0 + t, 0))?
-                }
+                DType::F8E4M3 if n_sel == 0 => self.prompt_fp8(
+                    cache,
+                    qg.0,
+                    &out,
+                    shape,
+                    params(pos0 + t, 0),
+                    ("attention_gqa_f16", &[caps.subgroup_size], t * hk),
+                )?,
                 _ => false,
             };
             if ran {
@@ -1131,6 +1137,23 @@ impl VulkanStorage {
             (d / lanes) as u32,
         ];
         let rows = t * heads;
+        // Qwen4's dense prompt. Reuse the exact half conversion across all
+        // queries. Keep the same f32 dot products, softmax and accumulation.
+        if t >= 64
+            && d == 256
+            && n_sel == 0
+            && cache.0.dtype == DType::F8E4M3
+            && self.prompt_fp8(
+                cache,
+                qg.0,
+                &out,
+                shape,
+                params(pos0 + t, 0),
+                ("attention_gated_f16", &specs, rows),
+            )?
+        {
+            return Ok(Some(out));
+        }
         let splits = decode_splits(t, heads, d, pos0, n_sel);
         if splits > 1 && caps.max_bindings >= 5 && block >= 128 {
             let inner = self.inner();
@@ -1250,7 +1273,24 @@ impl VulkanStorage {
         if inner.caps.max_bindings < 6 {
             return Ok(None);
         }
-        let groups = hv * d / 8;
+        // The prefill kernel holds four columns per subgroup and prefetches
+        // the next token. Its vec4 QKV loads require four rows per lane and
+        // an aligned first row. Leave short runs on the eight-column rule.
+        // The smaller card already fills its SMs with eight columns at
+        // 128 tokens. Only use the wider grid there for full prompt chunks.
+        let min_tokens = if inner.caps.shader_cores >= 64 {
+            64
+        } else {
+            512
+        };
+        let (rule, cols) = if t >= min_tokens && d == 128 && lanes == 32 && qkv_off % 4 == 0 {
+            inner
+                .kernel("gdn_prefill_f32")
+                .map_or((rule, 8), |prefill| (prefill, 4))
+        } else {
+            (rule, 8)
+        };
+        let groups = hv * d / cols;
         let (Some(rule_grid), Some(finish_grid)) =
             (self.device.grid(groups), self.device.grid(t * hv))
         else {

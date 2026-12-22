@@ -846,6 +846,39 @@ fn product_agrees(lhs: &Tensor, rhs: &Tensor, device: &Device, what: &str) -> Re
     Ok(())
 }
 
+/// Narrow f32 projections, including a partial workgroup and a K with a tail.
+/// Small integral inputs make the f32 sums exact regardless of reduction order.
+#[test]
+fn f32_projections_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    for (m, n, k) in [
+        (1, 67, 2048),
+        (4, 256, 2048),
+        (1, 65, 2049),
+        (1, 256, 8192),
+        (128, 64, 2048),
+        (127, 255, 2048),
+        (512, 512, 2048),
+    ] {
+        let make = |rows: usize, prime: usize| {
+            let data: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 17) % prime) as f32 - 13.)
+                .collect();
+            Tensor::from_vec(data, (rows, k), &Device::Cpu)
+        };
+        let lhs = make(m, 29)?;
+        let rhs = make(n, 31)?;
+        let expected = lhs.matmul(&rhs.t()?)?;
+        let got = lhs
+            .to_device(&device)?
+            .matmul(&rhs.to_device(&device)?.t()?)?;
+        agree(&expected, &got, 0.)?;
+    }
+    assert_eq!(vulkan::fallback_count("matmul"), before);
+    Ok(())
+}
+
 /// Products of every shape class (one row and one column on the matrix-vector kernel, small,
 /// medium and large tiles on the tiled one, sides that are no multiple of a tile, k of 1 and 0) in
 /// f32, f16 and bf16, with each operand contiguous or transposed, run natively.

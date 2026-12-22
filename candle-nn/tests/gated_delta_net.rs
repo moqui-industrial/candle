@@ -196,7 +196,10 @@ fn gated_delta_net_vulkan() -> Result<()> {
     let dev = candle::test_utils::vulkan_test_device()?;
     run::<64, 5>(&dev)?;
     run::<128, 5>(&dev)?;
+    // A full prefill and the same tokens as 63 + 1 on the short rule.
+    run::<128, 64>(&dev)?;
     run::<128, 70>(&dev)?;
+    run::<128, 512>(&dev)?;
     assert_eq!(
         candle::vulkan::fallback_count("gated-delta-net"),
         0,

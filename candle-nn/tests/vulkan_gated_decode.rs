@@ -8,9 +8,16 @@ use candle_nn::fused::attention_gated_selected;
 #[test]
 fn queued_fp8_prompts_and_decode_share_scratch() -> Result<()> {
     let gpu = vulkan_test_device()?;
-    let (h, hk, d, cap) = (32, 2, 128, 1051);
-    let q = Tensor::zeros((33, h, d), DType::F32, &gpu)?;
-    let gates = Tensor::zeros((33, h * 2 * d), DType::F32, &gpu)?;
+    for (h, hk, d, prompt) in [(32, 2, 128, 32), (16, 2, 256, 64)] {
+        queued_prompts(&gpu, h, hk, d, prompt)?;
+    }
+    Ok(())
+}
+
+fn queued_prompts(gpu: &Device, h: usize, hk: usize, d: usize, prompt: usize) -> Result<()> {
+    let cap = 1051;
+    let q = Tensor::zeros((prompt + 1, h, d), DType::F32, gpu)?;
+    let gates = Tensor::zeros((prompt + 1, h * 2 * d), DType::F32, gpu)?;
     let len = 2 * hk * cap * d;
     let mut queued = Vec::new();
     for sign in [1f32, -1.] {
@@ -26,11 +33,11 @@ fn queued_fp8_prompts_and_decode_share_scratch() -> Result<()> {
                 row[..3].copy_from_slice(&[s * 448., s / 512., s * 0.25]);
             }
         }
-        let cache = Tensor::from_vec(data, len + 3, &gpu)?
+        let cache = Tensor::from_vec(data, len + 3, gpu)?
             .to_dtype(DType::F8E4M3)?
             .narrow(0, 3, len)?
             .reshape((2, hk, cap, d))?;
-        for (rows, past) in [(32, 17), (1, 1024), (33, 71)] {
+        for (rows, past) in [(prompt, 17), (1, 1024), (prompt + 1, 71)] {
             let out = attention_gated_selected(
                 &q.narrow(0, 0, rows)?,
                 &cache,
@@ -61,8 +68,6 @@ fn queued_fp8_prompts_and_decode_share_scratch() -> Result<()> {
 fn gated_decode_and_prefill() -> Result<()> {
     let gpu = vulkan_test_device()?;
     let cpu = &Device::Cpu;
-    let d = 128;
-    let scale = 1.0 / (d as f32).sqrt();
     let mut seed = 17u32;
     let mut values = |len| {
         (0..len)
@@ -72,13 +77,15 @@ fn gated_decode_and_prefill() -> Result<()> {
             })
             .collect::<Vec<_>>()
     };
-    for (t, h, hk, past, dtype) in [
-        (33, 32, 2, 17, DType::F16),
-        (32, 16, 1, 0, DType::F8E4M3),
-        (1, 32, 2, 4099, DType::F8E4M3),
-        (3, 4, 2, 3111, DType::F16),
-        (16, 2, 1, 2051, DType::F32),
+    for (t, h, hk, d, past, dtype) in [
+        (33, 32, 2, 128, 17, DType::F16),
+        (32, 16, 1, 128, 0, DType::F8E4M3),
+        (64, 16, 2, 256, 17, DType::F8E4M3),
+        (1, 32, 2, 128, 4099, DType::F8E4M3),
+        (3, 4, 2, 128, 3111, DType::F16),
+        (16, 2, 1, 128, 2051, DType::F32),
     ] {
+        let scale = 1.0 / (d as f32).sqrt();
         let cap = past + t + 1;
         let mut q = values(t * h * d);
         let mut cache = values(2 * hk * cap * d);
@@ -182,6 +189,38 @@ fn overlapping_windows_match_dense_selections() -> Result<()> {
                 row[0]
             );
         }
+    }
+    Ok(())
+}
+
+/// A Qwen4 prefix at the staging threshold and the same queries in two
+/// direct reads, including an offset into the second half of both inputs.
+#[test]
+fn qwen4_fp8_prompt_matches_direct_reads() -> Result<()> {
+    let gpu = vulkan_test_device()?;
+    let (t, h, hk, d, cap, past) = (64, 16, 2, 256, 103, 17);
+    let values = |n: usize| (0..n).map(|i| (i as f32 * 0.117).sin()).collect::<Vec<_>>();
+    let q = Tensor::from_vec(values(t * h * d), (t, h, d), &gpu)?;
+    let gates = Tensor::from_vec(values(t * h * 2 * d), (t, h * 2 * d), &gpu)?;
+    let cache = Tensor::from_vec(values(2 * hk * cap * d), (2, hk, cap, d), &gpu)?
+        .to_dtype(DType::F8E4M3)?;
+    let run = |start, rows| {
+        attention_gated_selected(
+            &q.narrow(0, start, rows)?,
+            &cache,
+            &gates.narrow(0, start, rows)?,
+            past + start,
+            1. / (d as f32).sqrt(),
+            None,
+            1,
+        )?
+        .flatten_all()?
+        .to_vec1::<f32>()
+    };
+    let whole = run(0, t)?;
+    let direct = [run(0, t / 2)?, run(t / 2, t / 2)?].concat();
+    for (i, (a, b)) in whole.iter().zip(&direct).enumerate() {
+        assert!((a - b).abs() <= 1e-6, "staged {a}, direct {b} at {i}");
     }
     Ok(())
 }

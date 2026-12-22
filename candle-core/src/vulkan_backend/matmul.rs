@@ -141,6 +141,35 @@ pub(super) fn scalar_tile(vendor_id: u32, rows_a: usize, rows_b: usize) -> Tile 
     }
 }
 
+/// Narrow f32 projections (attention and MoE routing) on NVIDIA: a 64x64 tile may
+/// leave most SMs idle. Aim for at least one block per SM on small products and
+/// amortize barriers over a longer K step. The order of accumulation is unchanged.
+fn projection_tile(m: usize, n: usize, cores: u32) -> Tile {
+    let blocks = m.div_ceil(32) * n.div_ceil(32);
+    let cores = cores as usize;
+    if blocks > 2 * cores {
+        return Tile {
+            bk: 32,
+            ..scalar_tile(0x10de, n, m)
+        };
+    }
+    let small = blocks * 4 <= cores;
+    let side = if small { 16 } else { 32 };
+    Tile {
+        block: if small { 64 } else { 128 },
+        bm: side,
+        bn: side,
+        bk: 64,
+        wm: side / 2,
+        wn: 16,
+        wmiter: 1,
+        tm: side / 16,
+        tn: 2,
+        tk: 1,
+        warp: 32,
+    }
+}
+
 /// The tile for a product of `rows_a` by `rows_b` (in `batches`) with cooperative matrices of
 /// `shape`, in subgroups of `warp`.
 pub(super) fn coopmat_tile(
@@ -331,7 +360,22 @@ impl VulkanStorage {
                 let Some(kernel) = inner_dev.kernel(&format!("matmul_{a}")) else {
                     return Ok(false);
                 };
-                let tile = scalar_tile(inner_dev.info.vendor_id, n, m);
+                let mut tile = scalar_tile(inner_dev.info.vendor_id, n, m);
+                if self.dtype == DType::F32
+                    && inner_dev.info.vendor_id == 0x10de
+                    && caps.shader_cores > 0
+                    && b == 1
+                    && k == 2048
+                    && ls[1] == 1
+                    && rs[0] == 1
+                    && (64..=512).contains(&m)
+                    && (64..=512).contains(&n)
+                {
+                    let tuned = projection_tile(m, n, caps.shader_cores);
+                    if usable(&tuned, false) {
+                        tile = tuned;
+                    }
+                }
                 if !usable(&tile, false) {
                     return Ok(false);
                 }
@@ -441,8 +485,24 @@ impl VulkanStorage {
         // Rows contiguous in k (or one k) are summed across invocations; others one to an
         // invocation, so that the invocations read along the rows.
         let mode = if m_ks == 1 || k == 1 { 0 } else { 1 };
-        // Eight rows to a workgroup in mode 0, 32 in mode 1 (gemv.comp's ROWS_PER_GROUP and ROW_LANES).
-        let rows_per_group = if mode == 0 { 8 } else { 32 };
+        // Give narrow projections more workgroups and unroll each lane's K loop
+        // without changing its reduction order. The unrolled loop needs full
+        // groups of 8 elements per lane (32 lanes per row in gemv.comp).
+        let (block, unroll) = if mode == 0
+            && self.dtype == DType::F32
+            && inner_dev.info.vendor_id == 0x10de
+            && b == 1
+            && v_ks == 1
+            && vectors <= 4
+            && rows <= 8192
+            && (2048..=8192).contains(&k)
+            && k.is_multiple_of(32 * 8)
+        {
+            (128u32, 8)
+        } else {
+            (256, 1)
+        };
+        let rows_per_group = if mode == 0 { block as usize / 32 } else { 32 };
         let gx = rows.div_ceil(rows_per_group);
         if gx > self.inner().caps.max_groups_x as usize {
             return Ok(false);
@@ -467,7 +527,7 @@ impl VulkanStorage {
                 .u(ls[0] as u32);
             inner_dev.dispatch_with(
                 kernel,
-                &[mode, vectors as u32],
+                &[mode, vectors as u32, block, unroll],
                 &[&mat.buffer, &vec.buffer, &out.buffer],
                 &push.0,
                 [gx as u32, 1, chunk as u32],
@@ -481,6 +541,20 @@ impl VulkanStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_tiles_scale_with_core_count() {
+        for (m, n, cores, side) in [
+            (128, 64, 36, 16),
+            (128, 256, 36, 32),
+            (512, 256, 36, 64),
+            (512, 256, 70, 32),
+        ] {
+            let tile = projection_tile(m, n, cores);
+            assert_eq!(tile.bm, side);
+            assert!(tile.is_valid(false), "{tile:?}");
+        }
+    }
 
     #[test]
     fn ggml_tiles_are_valid() {

@@ -385,6 +385,7 @@ fn variants() -> Vec<Variant> {
         ("top_k_f32", "fused/select.comp", "TOP_K"),
         ("qsa_select_f32", "fused/select.comp", "QSA_SELECT"),
         ("gdn_rule_f32", "fused/gdn.comp", "RULE"),
+        ("gdn_prefill_f32", "fused/gdn.comp", "PREFILL"),
         ("gdn_finish_f32", "fused/gdn.comp", "FINISH"),
     ] {
         v.push(Variant::new(name.into(), source).define(define));
