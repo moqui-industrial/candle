@@ -270,6 +270,29 @@ fn packed_iq_decode() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn q8_verification_matches_individual_decode_rows() -> Result<()> {
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    for (n, k) in [(24, 3072), (512, 768), (256, 4096)] {
+        let (_, gpu) = weights(GgmlDType::Q8_0, &[n, k], 81, &device)?;
+        let matrix = QMatMul::from_qtensor(gpu.with_vulkan_q8_single_rows())?;
+        let x = pseudo_random(&[9, k], 13)?.to_device(&device)?;
+        let before = vulkan::fallback_counts();
+        let mut rows = Vec::new();
+        for i in 1..=8 {
+            rows.push(matrix.forward(&x.narrow(0, i, 1)?)?);
+            if matches!(i, 2 | 3 | 4 | 8) {
+                let got = matrix.forward(&x.narrow(0, 1, i)?)?;
+                let want = Tensor::cat(&rows, 0)?;
+                assert_eq!(got.to_vec2::<f32>()?, want.to_vec2::<f32>()?);
+            }
+        }
+        no_fallbacks(&before, "Q8_0 single-row verification");
+    }
+    Ok(())
+}
+
 /// Full 64- and 128-row cooperative stores, the four trailing channels of
 /// Qwen4's narrow projection, and a partial prompt with nonzero input offset.
 #[test]

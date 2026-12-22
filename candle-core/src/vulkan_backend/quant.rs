@@ -180,6 +180,7 @@ impl VulkanStorage {
         (n, k): (usize, usize),
         x: &Self,
         x_l: &Layout,
+        q8_single_rows: bool,
     ) -> Result<Option<Self>> {
         let Some(t) = type_name(dtype) else {
             return Ok(None);
@@ -204,7 +205,7 @@ impl VulkanStorage {
             return Ok(Some(out));
         }
         let done = if m <= MAT_VEC_MAX_ROWS {
-            self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out, None)?
+            self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out, None, q8_single_rows)?
         } else {
             self.qmat_mat(t, (m, n, k), &xf, x_off, &out)?
         };
@@ -260,7 +261,16 @@ impl VulkanStorage {
             return Ok(None);
         };
         let out = self.device.alloc_storage(m * n, DType::F32)?;
-        if !self.qmat_vec(dtype, t, (m, n, k), &xf, x_off, &out, Some((r, r_off)))? {
+        if !self.qmat_vec(
+            dtype,
+            t,
+            (m, n, k),
+            &xf,
+            x_off,
+            &out,
+            Some((r, r_off)),
+            false,
+        )? {
             return Ok(None);
         }
         Ok(Some(out))
@@ -278,6 +288,7 @@ impl VulkanStorage {
         x_off: usize,
         out: &Self,
         add: Option<(&Self, usize)>,
+        q8_single_rows: bool,
     ) -> Result<bool> {
         let inner = self.inner();
         let caps = &inner.caps;
@@ -331,13 +342,18 @@ impl VulkanStorage {
         } else {
             (kernel, rows)
         };
+        // The shader specializes on the number of columns. Multi-column
+        // code can contract different floating point operations. Dispatch
+        // independent vectors along Y with a zero weight stride so every
+        // workgroup reads the same matrix in a single launch.
+        let single = q8_single_rows && dtype == GgmlDType::Q8_0 && m > 1;
         let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
         let push = Push::default()
             .u(k as u32) // ncols
             .u(k as u32) // stride_a
             .u(k as u32) // stride_b
             .u(n as u32) // stride_d
-            .u((n * k) as u32) // batch_stride_a
+            .u(if single { 0 } else { (n * k) as u32 }) // batch_stride_a
             .u(k as u32) // batch_stride_b: the next row of x
             .u(n as u32) // batch_stride_d: the next row of the result
             .u(x_off as u32)
@@ -356,10 +372,10 @@ impl VulkanStorage {
             )?,
             None => inner.dispatch_with(
                 kernel,
-                &[block, rows, m as u32],
+                &[block, rows, if single { 1 } else { m as u32 }],
                 &[&self.buffer, &x.buffer, &out.buffer],
                 &push.0,
-                [gx, 1, gz],
+                [gx, if single { m as u32 } else { 1 }, gz],
             )?,
         }
         Ok(true)

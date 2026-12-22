@@ -25,6 +25,7 @@ pub struct QVulkanStorage {
     dtype: GgmlDType,
     device: VulkanDevice,
     data: Data,
+    pub(super) q8_single_rows: bool,
 }
 
 /// The dense dtype of a GGML float type.
@@ -69,6 +70,7 @@ impl QVulkanStorage {
             dtype,
             device: device.clone(),
             data,
+            q8_single_rows: false,
         })
     }
 
@@ -89,6 +91,7 @@ impl QVulkanStorage {
                 dtype,
                 device: device.clone(),
                 data: Data::Host(host),
+                q8_single_rows: false,
             })
         }
     }
@@ -325,7 +328,7 @@ impl QVulkanStorage {
             };
             return Ok(Some((out, out_shape.into())));
         }
-        Ok(s.qmatmul(self.dtype, (n, k), x, x_l)?
+        Ok(s.qmatmul(self.dtype, (n, k), x, x_l, self.q8_single_rows)?
             .map(|out| (out, out_shape.into())))
     }
 

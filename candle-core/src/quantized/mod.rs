@@ -1064,6 +1064,17 @@ fn check_shape(shape: &Shape, block_size: usize) -> Result<()> {
 }
 
 impl QTensor {
+    /// Use the single-vector Vulkan Q8_0 kernel for each row of small, unfused
+    /// products. This preserves decode rounding when verifying several tokens
+    /// before a sensitive operation such as activation quantization. Larger
+    /// tiled products, other formats and other devices are unchanged.
+    pub fn with_vulkan_q8_single_rows(mut self) -> Self {
+        if let QStorage::Vulkan(storage) = &mut self.storage {
+            storage.q8_single_rows = true;
+        }
+        self
+    }
+
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
         let shape = shape.into();
         check_shape(&shape, storage.block_size())?;

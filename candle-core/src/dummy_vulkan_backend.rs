@@ -333,6 +333,7 @@ impl VulkanStorage {
         _: (usize, usize),
         _: &Self,
         _: &Layout,
+        _: bool,
     ) -> Result<Option<Self>> {
         Err(Error::NotCompiledWithVulkanSupport)
     }
