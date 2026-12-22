@@ -1,0 +1,78 @@
+#version 450
+// Dense IQ3 and IQ2_S, single-token, full workgroups. Same lane assignments
+// and FMA order as the corresponding ggml matrix-vector kernels.
+#include "mul_mat_vec_base.glsl"
+#include "iq_sign.glsl"
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef DATA_A_IQ3_S
+const uint TPB = 8;
+#else
+const uint TPB = 16;
+#endif
+const uint GROUPS = 32 / TPB;
+void main() {
+    const uint first = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid % TPB;
+    const uint ib32 = lane / (TPB / 8);
+    const uint col = lane * GROUPS;
+    const uint blocks = p.ncols / 256;
+    init_iq_shmem(gl_WorkGroupSize);
+    if (first >= p.stride_d) return;
+    float sums[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        sums[0][n] = 0.0;
+    }
+    for (uint i = tid / TPB; i < blocks; i += gl_WorkGroupSize.x / TPB) {
+        // Read the input only once for all weight rows.
+        vec4 x[GROUPS * 2];
+        [[unroll]] for (uint j = 0; j < GROUPS * 2; ++j) {
+            x[j] = data_b_v4[p.b_off / 4 + i * 64 + col * 2 + j];
+        }
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint ib = (first + n) * blocks + i;
+            const float d = float(data_a[ib].d);
+#ifdef DATA_A_IQ3_XXS
+            const uint word = pack32(u16vec2(data_a_packed16[ib].qs[32 + 2 * ib32], data_a_packed16[ib].qs[33 + 2 * ib32]));
+            const float db = d * 0.5 * (0.5 + (word >> 28));
+#elif defined(DATA_A_IQ3_S)
+            const uint scale = (data_a[ib].scales[ib32 / 2] >> (4 * (ib32 & 1))) & 15;
+            const float db = d * (1 + 2 * scale);
+            const uint qh = data_a[ib].qh[ib32];
+#else
+            const uint scale = (data_a[ib].scales[ib32] >> (4 * (lane & 1))) & 15;
+            const float db = d * (0.5 + scale) * 0.25;
+            const uint qh = data_a[ib].qh[ib32];
+            const uint q16 = data_a_packed16[ib].qs[lane];
+            const uint s16 = data_a_packed16[ib].qs[16 + lane];
+#endif
+            [[unroll]] for (uint j = 0; j < GROUPS; ++j) {
+#ifdef DATA_A_IQ3_XXS
+                const uint qs = data_a_packed16[ib].qs[col + j];
+                const uint sign7 = bitfieldExtract(word, 7 * int((col + j) & 3), 7);
+                const uint signs = sign7 | (uint(bitCount(sign7)) << 7);
+                const uvec2 grid = uvec2(iq3xxs_grid[qs & 255], iq3xxs_grid[qs >> 8]);
+#elif defined(DATA_A_IQ3_S)
+                const uint qs = data_a_packed16[ib].qs[col + j];
+                const uint signs = data_a[ib].signs[col + j];
+                const uint high = qh >> (2 * j);
+                const uvec2 grid = uvec2(iq3s_grid[(qs & 255) | ((high & 1) << 8)], iq3s_grid[(qs >> 8) | ((high & 2) << 7)]);
+#else
+                const uint qs = ((q16 >> (j * 8)) & 255) | (((qh >> (2 * ((col + j) & 3))) & 3) << 8);
+                const uint signs = s16 >> (j * 8);
+                const uvec2 grid = iq2s_grid[qs];
+#endif
+                const vec4 lo = signed_grid(grid.x, signs);
+                const vec4 hi = signed_grid(grid.y, signs >> 4);
+                const vec4 a = x[2*j];
+                const vec4 b = x[2*j+1];
+                const float sum =
+                    fma(a.x, lo.x, fma(a.y, lo.y, fma(a.z, lo.z, fma(a.w, lo.w,
+                    fma(b.x, hi.x, fma(b.y, hi.y, fma(b.z, hi.z, fma(b.w, hi.w, 0.0))))))));
+                sums[0][n] = fma(db, sum, sums[0][n]);
+            }
+        }
+    }
+    reduce_result(sums, 0, first, NUM_ROWS, tid);
+}

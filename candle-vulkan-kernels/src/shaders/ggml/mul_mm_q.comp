@@ -50,7 +50,7 @@ layout(constant_id = 10) const uint WARP = 32;
 // The wide IQ3 expert tile also spans two 32-value scale groups.
 #if defined(PAIR_K) || defined(WIDE_IQ3)
 #define BK 64
-#elif defined(DEEP_Q8_0)
+#elif defined(DEEP_Q8_0) || defined(VERIFY_LOW_BIT)
 // Four consecutive Q8_0 blocks share one pair of workgroup barriers.
 #define BK 128
 #else
@@ -538,7 +538,8 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
     store_a(r, k_pair + 1, vec2((sign &   4) != 0 ? -v.z : v.z,
                                         (sign &   8) != 0 ? -v.w : v.w));
 #elif defined(DATA_A_IQ4_XS)
-    const uint k_pair = c * LOAD_VEC_A / 4;
+    // The nibbles address two halves of each 32-value group, even on wider K tiles.
+    const uint k_pair = (c / 4) * 16 + (c % 4) * 2;
     const uint ib = idx / 32;
     const uint ib32 = (idx % 32) / 4;
     const uint iq = 4 * ib32 + (idx % 4);
@@ -570,6 +571,10 @@ void load_a(const uint r, const uint c, const uint row, const uint block) {
 
 #ifdef PREFETCH_PAIR_K
 #include "q4_k_prefetch.glsl"
+#elif defined(PREFETCH_LOW_BIT) && (defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K))
+#include "q23_prefetch.glsl"
+#elif defined(PREFETCH_LOW_BIT)
+#include "iq_prefetch.glsl"
 #endif
 
 #if defined(COOPMAT)
@@ -587,7 +592,7 @@ bool active_column(uint col) {
 
 void load_tiles(uint ir, uint ic, uint block) {
     const uint tid = gl_LocalInvocationID.x;
-#ifdef PREFETCH_PAIR_K
+#if defined(PREFETCH_PAIR_K) || defined(PREFETCH_LOW_BIT)
     stage_weights(ir, block);
 #else
     [[unroll]] for (uint i = 0; i < (BM * BK / LOAD_VEC_A + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
@@ -689,13 +694,13 @@ void main() {
         sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
     }
 
-#ifdef PREFETCH_PAIR_K
+#if defined(PREFETCH_PAIR_K) || defined(PREFETCH_LOW_BIT)
     fetch_weights(ir, 0);
 #endif
     for (uint block = 0; block < p.K; block += BK) {
         load_tiles(ir, ic, block);
         barrier();
-#ifdef PREFETCH_PAIR_K
+#if defined(PREFETCH_PAIR_K) || defined(PREFETCH_LOW_BIT)
         if (block + BK < p.K) fetch_weights(ir, block + BK);
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {

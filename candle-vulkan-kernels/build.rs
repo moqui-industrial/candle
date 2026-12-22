@@ -474,6 +474,20 @@ fn variants() -> Vec<Variant> {
                 .define("B_TYPEV4=vec4")
                 .define("D_TYPE=float")
         };
+        if matches!(t, "iq3_xxs" | "iq3_s" | "iq2_s") {
+            let source = "ggml/mul_mat_vec_iq_packed.comp";
+            for (name, reduce) in [
+                ("packed", "USE_SUBGROUP_ADD=1"),
+                ("single", "USE_SUBGROUP_ADD_NO_SHMEM=1"),
+            ] {
+                v.push(quant(format!("qmv_sg_{name}_{t}"), source).define(reduce));
+                v.push(
+                    quant(format!("qmv_sg_{name}_add_{t}"), source)
+                        .define(reduce)
+                        .define("FUSE_ADD"),
+                );
+            }
+        }
         v.push(quant(format!("qmv_{t}"), mv));
         v.push(quant(format!("qmv_sg_{t}"), mv).define("USE_SUBGROUP_ADD=1"));
         if t == "q4_k" {
@@ -516,6 +530,26 @@ fn variants() -> Vec<Variant> {
                     .define("FAST_STORE")
                     .requires("GL_KHR_cooperative_matrix"),
             );
+        }
+        let prefetch = matches!(
+            t,
+            "iq3_s" | "iq3_xxs" | "iq2_s" | "iq2_xs" | "iq2_xxs" | "q2_k" | "q3_k"
+        );
+        if prefetch || matches!(t, "q8_0" | "iq4_xs" | "iq1_m" | "iq1_s" | "q2_0" | "q6_k") {
+            let variant = |name| {
+                let mut shader = quant(format!("qmm_cm_{name}_{t}"), "ggml/mul_mm_q.comp")
+                    .define("COOPMAT")
+                    .define("FAST_STORE")
+                    .requires("GL_KHR_cooperative_matrix");
+                if prefetch {
+                    shader = shader.define("PREFETCH_LOW_BIT");
+                }
+                shader
+            };
+            if prefetch {
+                v.push(variant("prompt"));
+            }
+            v.push(variant("verify").define("VERIFY_LOW_BIT"));
         }
         if matches!(t, "q4_k" | "q5_k") {
             v.push(

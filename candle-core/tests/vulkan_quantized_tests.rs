@@ -172,6 +172,76 @@ fn products_agree_with_the_cpu() -> Result<()> {
     Ok(())
 }
 
+/// Complete tiles for low-bit prompts and 16-token draft verification, at a
+/// nonzero input offset. In particular, exercise both halves of every GGML
+/// block and cross a superblock boundary. Partial tiles use the guarded kernel.
+#[test]
+fn dense_low_bit_products() -> Result<()> {
+    use GgmlDType::*;
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let k = 4096;
+    for dtype in [
+        IQ3S, IQ3XXS, IQ2S, IQ2XS, IQ2XXS, Q2K, Q3K, IQ1M, IQ1S, IQ4XS, Q8_0, Q6K, Q2_0,
+    ] {
+        let prefetch = matches!(dtype, IQ3S | IQ3XXS | IQ2S | IQ2XS | IQ2XXS | Q2K | Q3K);
+        let n = if prefetch { 1280 } else { 512 };
+        let (cpu, gpu) = weights(dtype, &[n, k], 91, &device)?;
+        let mm = QMatMul::from_qtensor(gpu)?;
+        let input = pseudo_random(&[130, k], 92)?;
+        let x = input.to_device(&device)?;
+        let want = reference(&cpu, &input.narrow(0, 1, 129)?.contiguous()?)?;
+        for m in [1, 16, 17, 128, 129] {
+            let before = vulkan::fallback_counts();
+            let got = mm.forward(&x.narrow(0, 1, m)?)?;
+            let what = format!("{dtype:?} {m}x{k} by {n}");
+            no_fallbacks(&before, &what);
+            close(&want.narrow(0, 0, m)?, &got, 4e-3, &what)?;
+        }
+        if prefetch {
+            // 160 workgroups to cross the wide kernel's occupancy threshold.
+            // Reuse the CPU product, including rows on both sides of tile boundaries.
+            let wide = x.narrow(0, 1, 128)?.repeat((16, 1))?;
+            let before = vulkan::fallback_counts();
+            let got = mm.forward(&wide)?;
+            let what = format!("{dtype:?} wide prompt");
+            no_fallbacks(&before, &what);
+            close(&want.narrow(0, 0, 128)?.repeat((16, 1))?, &got, 4e-3, &what)?;
+        }
+    }
+    Ok(())
+}
+
+/// One and four subgroups, with a partial final workgroup for comparison.
+#[test]
+fn packed_iq_decode() -> Result<()> {
+    use GgmlDType::*;
+    let _serial = serial();
+    let device = vulkan_test_device()?;
+    let k = 4096;
+    let full = pseudo_random(&[2, k], 67)?;
+    let input = full.to_device(&device)?.narrow(0, 1, 1)?;
+    let x = full.narrow(0, 1, 1)?;
+    for dtype in [IQ3S, IQ3XXS, IQ2S] {
+        for n in [512, 513, 8320] {
+            let (cpu, gpu) = weights(dtype, &[n, k], 32, &device)?;
+            let mm = QMatMul::from_qtensor(gpu)?;
+            let want = reference(&cpu, &x)?;
+            let before = vulkan::fallback_counts();
+            let got = mm.forward(&input)?;
+            let what = format!("{dtype:?} single by {n}");
+            no_fallbacks(&before, &what);
+            close(&want, &got, 1e-4, &what)?;
+            let residual = pseudo_random(&[2, n], 68)?;
+            let other = residual.to_device(&device)?.narrow(0, 1, 1)?;
+            let sum = mm.forward_add(&input, &other)?;
+            no_fallbacks(&before, &what);
+            close(&(&want + residual.narrow(0, 1, 1)?)?, &sum, 1e-4, &what)?;
+        }
+    }
+    Ok(())
+}
+
 /// Full 64- and 128-row cooperative stores, the four trailing channels of
 /// Qwen4's narrow projection, and a partial prompt with nonzero input offset.
 #[test]

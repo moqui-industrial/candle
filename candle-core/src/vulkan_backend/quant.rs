@@ -309,6 +309,27 @@ impl VulkanStorage {
             kernel
         };
         let rows = mat_vec_rows(inner.info.vendor_id, dtype);
+        // Keep the existing reduction tree and the order of each lane's dot
+        // product. The packed kernels share input loads across eight outputs.
+        // Partial workgroups still use the original bounded loads.
+        let (kernel, rows) = if m == 1
+            && inner.info.vendor_id == 0x10de
+            && matches!(t, "iq3_s" | "iq3_xxs" | "iq2_s")
+            && k >= 4096
+            && n >= 512
+            && n.is_multiple_of(8)
+            && caps.subgroup_size == 32
+            && matches!(block, 32 | 128)
+            && block <= caps.max_subgroup_workgroup
+            && caps.subgroup_arithmetic
+        {
+            let form = if block == 32 { "single" } else { "packed" };
+            inner
+                .kernel(&format!("qmv_sg_{form}{fused}_{t}"))
+                .map_or((kernel, rows), |fast| (fast, 8))
+        } else {
+            (kernel, rows)
+        };
         let (gx, gz) = mat_vec_grid(n, rows, caps.max_groups_x as usize);
         let push = Push::default()
             .u(k as u32) // ncols
@@ -372,6 +393,61 @@ impl VulkanStorage {
             let kernel = inner.kernel(&format!("qmm_cm_{t}"))?;
             let regular = with_bk(coopmat_tile(shape, caps.subgroup_size, n, m, 1));
             let tile = dense_coopmat_tile(t, m, regular, |tile| usable(tile, true))?;
+            // Prefetch whole scale groups while multiplying the previous tile.
+            // Limit wide prompt tiles to grids that can fill the GPU. For draft
+            // verification use exactly 16 columns and spend shared memory on K.
+            let packed = matches!(
+                t,
+                "iq3_s" | "iq3_xxs" | "iq2_s" | "iq2_xs" | "iq2_xxs" | "q2_k" | "q3_k"
+            );
+            let verify = m == 16
+                && (packed || matches!(t, "q8_0" | "iq4_xs" | "iq1_m" | "iq1_s" | "q2_0" | "q6_k"));
+            let prompt = packed
+                && m.is_multiple_of(128)
+                && (m / 128) * (n / 128) >= caps.shader_cores as usize;
+            if inner.info.vendor_id == 0x10de
+                && tile.warp == 32
+                && shape == [16, 16, 16]
+                && k >= 4096
+                && n >= 256
+                && (verify || prompt)
+            {
+                let (form, fast) = if verify {
+                    (
+                        "verify",
+                        Tile {
+                            block: 128,
+                            bm: 64,
+                            bn: 16,
+                            bk: 128,
+                            wm: 16,
+                            wn: 16,
+                            ..tile
+                        },
+                    )
+                } else {
+                    (
+                        "prompt",
+                        Tile {
+                            block: 256,
+                            bm: 128,
+                            bn: 128,
+                            bk: 32,
+                            wm: 32,
+                            wn: 64,
+                            ..tile
+                        },
+                    )
+                };
+                if n.is_multiple_of(fast.bm as usize)
+                    && k.is_multiple_of(fast.bk as usize)
+                    && usable(&fast, true)
+                {
+                    if let Some(kernel) = inner.kernel(&format!("qmm_cm_{form}_{t}")) {
+                        return Some((kernel, fast));
+                    }
+                }
+            }
             if t == "q8_0"
                 && n >= 256
                 && m >= 128
