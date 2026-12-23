@@ -655,6 +655,122 @@ impl candle::CustomOp2 for SiluMul {
     }
 }
 
+/// Group norm of `x (n, c, ..)` in f32 over `groups` groups of its channels and every position, then `w` and `b` `(c,)`
+/// by channel, in three launches on CUDA. `Ok(None)` where it does not apply: another device or dtype.
+pub fn group_norm(
+    x: &Tensor,
+    groups: usize,
+    w: &Tensor,
+    b: &Tensor,
+    eps: f64,
+) -> Result<Option<Tensor>> {
+    let (&n, &c) = match x.dims() {
+        [n, c, ..] => (n, c),
+        _ => candle::bail!("group_norm: x {:?} has no channels", x.shape()),
+    };
+    if groups == 0 || c % groups != 0 || w.dims() != [c] || b.dims() != [c] {
+        candle::bail!(
+            "group_norm: x {:?}, w {:?} and b {:?} in {groups} groups",
+            x.shape(),
+            w.shape(),
+            b.shape()
+        )
+    }
+    let rows = n * c;
+    let f32s = [x, w, b].iter().all(|t| t.dtype() == DType::F32);
+    // a row of blocks for each channel, which a launch has at most 65535 of
+    if !x.device().is_cuda() || !f32s || x.elem_count() == 0 || rows > 65535 {
+        return Ok(None);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        // GN_CHUNK and GN_THREADS in fused.cu
+        const CHUNK: usize = 65536;
+        const THREADS: usize = 256;
+        let (x, w, b) = (x.contiguous()?, w.contiguous()?, b.contiguous()?);
+        let (xs, xl) = x.storage_and_layout();
+        let (ws, wl) = w.storage_and_layout();
+        let (bs, bl) = b.storage_and_layout();
+        let candle::Storage::Cuda(on) = &*xs else {
+            candle::bail!("group_norm: x is not on the GPU")
+        };
+        let dev = on.device.clone();
+        let (xv, wv, bv) = (
+            gpu::held(&xs, xl, "group_norm")?,
+            gpu::held(&ws, wl, "group_norm")?,
+            gpu::held(&bs, bl, "group_norm")?,
+        );
+        let total = n * groups;
+        let len = x.elem_count() / total;
+        let rest = x.elem_count() / rows;
+        let chunks = len.div_ceil(CHUNK);
+        // SAFETY: the kernels write every element of the three.
+        let (part, stats, out) = unsafe {
+            (
+                dev.alloc::<f32>(2 * total * chunks)?,
+                dev.alloc::<f32>(2 * total)?,
+                dev.alloc::<f32>(x.elem_count())?,
+            )
+        };
+        let grid = |x: usize, y: usize| LaunchConfig {
+            grid_dim: (x as u32, y as u32, 1),
+            block_dim: (THREADS as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (chunks_i, total_i) = (chunks as i32, total as i32);
+        let (per_i, c_i) = ((c / groups) as i32, c as i32);
+
+        let func = dev.get_or_load_func("group_norm_part_f32", &kernels::FUSED)?;
+        let mut l = func.builder();
+        l.arg(&xv);
+        l.arg(&part);
+        l.arg(&len);
+        l.arg(&chunks_i);
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { l.launch(grid(total * chunks, 1)) }.w()?;
+        drop(l);
+
+        let func = dev.get_or_load_func("group_norm_merge_f32", &kernels::FUSED)?;
+        let mut l = func.builder();
+        l.arg(&part);
+        l.arg(&stats);
+        l.arg(&len);
+        l.arg(&chunks_i);
+        l.arg(&total_i);
+        l.arg(&eps);
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { l.launch(grid(total.div_ceil(THREADS), 1)) }.w()?;
+        drop(l);
+
+        let func = dev.get_or_load_func("group_norm_apply_f32", &kernels::FUSED)?;
+        let mut l = func.builder();
+        l.arg(&xv);
+        l.arg(&stats);
+        l.arg(&wv);
+        l.arg(&bv);
+        l.arg(&out);
+        l.arg(&rest);
+        l.arg(&per_i);
+        l.arg(&c_i);
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { l.launch(grid(rest.div_ceil(THREADS * 16), rows)) }.w()?;
+        drop(l);
+        Ok(Some(Tensor::from_storage(
+            candle::Storage::Cuda(candle::CudaStorage::wrap_cuda_slice(out, dev)),
+            x.shape().clone(),
+            candle::op::BackpropOp::none(),
+            false,
+        )))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = eps;
+        Ok(None)
+    }
+}
+
 /// `silu(x * scale)` over the first `width` columns of each row of `x` `(rows, cols)`: `(rows, width)`.
 pub fn silu_scaled_prefix(x: &Tensor, width: usize, scale: f32) -> Result<Tensor> {
     let (rows, cols) = x.dims2()?;
@@ -1997,6 +2113,123 @@ const ATTENTION_MMA_FROM: usize = 16;
 #[cfg(feature = "cuda")]
 const ATTENTION_MMA_ROWS: usize = 64;
 
+/// Attention with f16 products and f32 sums, flash attention's way (no matrix of scores), on CUDA's tensor cores:
+/// `softmax(q k^T * scale) v` for `q (b, heads, T, d)` in f32 and `k` and `v (b, kv_heads, S, d)` in f32 or f16, query
+/// head `h` reading key/value head `h / (heads / kv_heads)` and query `i` seeing keys `j <= i + diagonal` (`S` or more
+/// for every key). f32 `(b, heads, T, d)`.
+///
+/// Keys, values and `q * scale * log2(e)` must be under f16's largest value (65504), which is not checked: a caller
+/// takes this for a model whose values are known to be. `Ok(None)` where it does not apply: another device or a GPU
+/// before sm_80, heads not of 64, 128 or 256, values of another width than the keys, or more than 64 query heads to a
+/// key/value head or a number of them that does not divide 64.
+pub fn sdpa_half(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    diagonal: usize,
+) -> Result<Option<Tensor>> {
+    let (b, heads, t, d) = q.dims4()?;
+    let (kb, hk, s, kd) = k.dims4()?;
+    if kb != b || kd != d || hk == 0 || heads % hk != 0 || v.dims4()?.2 != s || v.dims4()?.1 != hk {
+        candle::bail!(
+            "sdpa_half: q {:?}, k {:?} and v {:?} do not fit",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        )
+    }
+    let applies = q.device().is_cuda()
+        && q.dtype() == DType::F32
+        && matches!(d, 64 | 128 | 256)
+        && v.dim(3)? == d
+        && 64usize.is_multiple_of(heads / hk)
+        && b * t * s > 0;
+    if !applies {
+        return Ok(None);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        use candle::cuda_backend::cudarc::driver::sys::CUfunction_attribute;
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        use candle::Storage;
+        let q = q.contiguous()?;
+        let k = k.to_dtype(DType::F16)?.contiguous()?;
+        let v = v.to_dtype(DType::F16)?.contiguous()?;
+        let (qs, ql) = q.storage_and_layout();
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
+            candle::bail!("sdpa_half: q, k and v are on different devices")
+        };
+        let dev = qs.device.clone();
+        // the kernel copies keys and values in pieces of 16 bytes, from addresses aligned to them
+        let aligned = kl.start_offset().is_multiple_of(8) && vl.start_offset().is_multiple_of(8);
+        if !aligned || !tensor_cores(&dev) {
+            return Ok(None);
+        }
+        let n = b * hk * s * d;
+        let qv = gpu::view(qs, ql, "sdpa_half")?;
+        let kv = ks.as_cuda_slice::<half::f16>()?;
+        let kv = kv.slice(kl.start_offset()..kl.start_offset() + n);
+        let vv = vs.as_cuda_slice::<half::f16>()?;
+        let vv = vv.slice(vl.start_offset()..vl.start_offset() + n);
+        // SAFETY: the kernel writes every element.
+        let out = unsafe { dev.alloc::<f32>(b * heads * t * d)? };
+        let smem = (ATTENTION_MMA_ROWS * (d + 8) + 4 * 16 * (d + 8)) * 2;
+        let func = dev.get_or_load_func(&format!("sdpa_half_d{d}"), &kernels::FUSED)?;
+        func.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            smem as i32,
+        )
+        .w()?;
+        // a batch's rows as more heads; a diagonal past the last key as its own
+        let (t_i, h_i, hk_i) = (t as i32, (b * heads) as i32, (b * hk) as i32);
+        let (s_i, diagonal_i) = (s as i32, diagonal.min(s) as i32);
+        let mut launch = func.builder();
+        launch.arg(&qv);
+        launch.arg(&kv);
+        launch.arg(&vv);
+        launch.arg(&out);
+        launch.arg(&t_i);
+        launch.arg(&h_i);
+        launch.arg(&hk_i);
+        launch.arg(&s_i);
+        launch.arg(&diagonal_i);
+        launch.arg(&scale);
+        let tokens = ATTENTION_MMA_ROWS / (heads / hk);
+        let cfg = LaunchConfig {
+            grid_dim: (t.div_ceil(tokens) as u32, (b * hk) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: smem as u32,
+        };
+        // SAFETY: ffi; sizes from the checked shapes and the buffers above.
+        unsafe { launch.launch(cfg) }.w()?;
+        drop(launch);
+        Ok(Some(Tensor::from_storage(
+            Storage::Cuda(candle::CudaStorage::wrap_cuda_slice(out, dev)),
+            (b, heads, t, d),
+            candle::op::BackpropOp::none(),
+            false,
+        )))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (scale, diagonal, t);
+        Ok(None)
+    }
+}
+
+/// Whether the GPU has the tensor cores the attention kernels use (sm_80 and up).
+#[cfg(feature = "cuda")]
+fn tensor_cores(dev: &candle::CudaDevice) -> bool {
+    use candle::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+    let ctx = dev.cuda_stream().context().clone();
+    ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .is_ok_and(|major| major >= 8)
+}
+
 /// Causal attention of `q` `(T, heads, head_dim)` over `cache` `(2, kv_heads, cap, head_dim)`, whose first `pos0 + T`
 /// positions are filled: token `t` sees positions up to `pos0 + t`, and query head `h` reads key and value head
 /// `h / (heads / kv_heads)`. Scores are scaled by `scale`; each head's output is multiplied by sigmoid of its gate, the
@@ -2460,13 +2693,7 @@ impl candle::CustomOp3 for AttentionGated {
         let tensor_cores = (self.sel.is_none() || ATTENTION_MMA_ROWS / group <= 8)
             && t >= ATTENTION_MMA_FROM
             && ATTENTION_MMA_ROWS.is_multiple_of(group)
-            && {
-                use candle::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
-                let ctx = dev.cuda_stream().context().clone();
-                ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-                    .map(|major| major >= 8)
-                    .unwrap_or(false)
-            };
+            && tensor_cores(&dev);
         let (q, qg) = (
             gpu::view(s1, l1, "attention_gated")?,
             gpu::view(s3, l3, "attention_gated")?,

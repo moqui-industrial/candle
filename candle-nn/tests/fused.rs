@@ -912,3 +912,127 @@ fn e4m3_casts(gpu: &Device) -> Result<()> {
     assert_eq!(got, [448.0, -448.0, 448.0]);
     Ok(())
 }
+
+/// The tensor cores' plain attention against the CPU's product and softmax: batches, grouped-query heads, other lengths
+/// of queries and keys, every key seen and a diagonal, and views; then the cases it leaves to others.
+#[cfg(feature = "cuda")]
+#[test]
+fn sdpa_half_cuda() -> Result<()> {
+    use candle_nn::fused::sdpa_half;
+    let dev = Device::new_cuda(0)?;
+    let cpu = Device::Cpu;
+    for (b, h, hk, t, s, d, diagonal) in [
+        (1, 30, 30, 130, 130, 128, usize::MAX), // Z-Image's heads, every key
+        (2, 4, 4, 65, 40, 64, 40),              // a batch, more queries than keys
+        (1, 32, 8, 33, 50, 128, 17),            // grouped heads, a prompt after 17 positions
+        (3, 4, 2, 5, 90, 256, 0),               // causal from the first key
+        (1, 2, 2, 1, 1, 64, 0),
+    ] {
+        let q = Tensor::randn(0f32, 1., (b, h, t, d), &cpu)?;
+        // one position more at each end, so that the keys are a view
+        let k = Tensor::randn(0f32, 1., (b, hk, s + 2, d), &cpu)?;
+        let v = Tensor::randn(0f32, 3., (b, hk, s + 2, d), &cpu)?;
+        let scale = 1. / (d as f64).sqrt();
+        let part = |x: &Tensor| x.narrow(2, 1, s);
+        let repeat = |x: Tensor| -> Result<Tensor> {
+            let g = h / hk;
+            x.unsqueeze(2)?
+                .broadcast_as((b, hk, g, s, d))?
+                .contiguous()?
+                .reshape((b, h, s, d))
+        };
+        let hidden: Vec<f32> = (0..t * s)
+            .map(|i| {
+                if i % s > (i / s).saturating_add(diagonal) {
+                    f32::NEG_INFINITY
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let hidden = Tensor::from_vec(hidden, (t, s), &cpu)?;
+        let scores = (q.matmul(&repeat(part(&k)?)?.t()?.contiguous()?)? * scale)?;
+        let probs = candle_nn::ops::softmax_last_dim(&scores.broadcast_add(&hidden)?)?;
+        let want = probs.matmul(&repeat(part(&v)?)?)?;
+        let (qg, kg, vg) = (q.to_device(&dev)?, k.to_device(&dev)?, v.to_device(&dev)?);
+        let got = sdpa_half(&qg, &part(&kg)?, &part(&vg)?, scale as f32, diagonal)?
+            .expect("the kernel applies")
+            .to_device(&cpu)?;
+        assert_eq!(got.dims(), want.dims());
+        let worst = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            worst < 0.01,
+            "b {b} h {h}/{hk} t {t} s {s} d {d} diagonal {diagonal}: off by {worst}"
+        );
+    }
+    let x = Tensor::zeros((1, 2, 3, 32), DType::F32, &dev)?;
+    assert!(sdpa_half(&x, &x, &x, 1., 3)?.is_none(), "heads of 32");
+    let x = Tensor::zeros((1, 2, 3, 64), DType::F32, &cpu)?;
+    assert!(sdpa_half(&x, &x, &x, 1., 3)?.is_none(), "on the CPU");
+    Ok(())
+}
+
+/// The fused group norm against the plain operations on the CPU: groups of one block and of many, a batch, no positions,
+/// a mean far above the deviation, and a view.
+#[cfg(feature = "cuda")]
+#[test]
+fn group_norm_cuda() -> Result<()> {
+    use candle_nn::fused::group_norm;
+    let dev = Device::new_cuda(0)?;
+    let cpu = Device::Cpu;
+    for (dims, groups, mean) in [
+        (vec![1usize, 64, 300, 301], 32, 0f32),
+        (vec![2, 8, 5], 2, 1.),
+        (vec![3, 12], 4, 0.),
+        (vec![2, 32, 256, 128], 1, 1000.),
+        (vec![1, 4, 65536], 4, -3.),
+    ] {
+        let c = dims[1];
+        let mut wider = dims.clone();
+        wider[1] += 2;
+        let x = Tensor::randn(mean, 1.5, wider, &cpu)?;
+        let w = Tensor::randn(1f32, 0.3, c, &cpu)?;
+        let b = Tensor::randn(0f32, 0.3, c, &cpu)?;
+        let part = |x: &Tensor| x.narrow(1, 1, c);
+        // in f64, so that the reference is the exact one
+        let g = part(&x)?
+            .to_dtype(DType::F64)?
+            .contiguous()?
+            .reshape((dims[0], groups, ()))?;
+        let centered = g.broadcast_sub(&g.mean_keepdim(2)?)?;
+        let deviation = (centered.sqr()?.mean_keepdim(2)? + 1e-6)?.sqrt()?;
+        let mut across = vec![1; dims.len()];
+        across[1] = c;
+        let affine = |t: &Tensor| t.to_dtype(DType::F64)?.reshape(across.as_slice());
+        let want = centered
+            .broadcast_div(&deviation)?
+            .reshape(dims.as_slice())?
+            .broadcast_mul(&affine(&w)?)?
+            .broadcast_add(&affine(&b)?)?;
+        let got = group_norm(
+            &part(&x.to_device(&dev)?)?,
+            groups,
+            &w.to_device(&dev)?,
+            &b.to_device(&dev)?,
+            1e-6,
+        )?
+        .expect("the kernel applies")
+        .to_device(&cpu)?
+        .to_dtype(DType::F64)?;
+        assert_eq!(got.dims(), want.dims());
+        let worst = (&got - &want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f64>()?;
+        // a value of 1000 has a last place of 6e-5
+        assert!(
+            worst < 2e-4,
+            "{dims:?} in {groups}, mean {mean}: off by {worst}"
+        );
+    }
+    let x = Tensor::zeros((1, 4, 3), DType::F32, &cpu)?;
+    let w = Tensor::zeros(4, DType::F32, &cpu)?;
+    assert!(group_norm(&x, 2, &w, &w, 1e-6)?.is_none(), "on the CPU");
+    Ok(())
+}

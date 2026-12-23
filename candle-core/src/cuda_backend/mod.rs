@@ -345,7 +345,13 @@ impl Map1 for Im2Col {
         let (h_out, w_out) = self.hw_out(dims[2], dims[3]);
         let (h_first, h_out) = self.rows.unwrap_or((0, h_out));
         let dst_el = dims[0] * h_out * w_out * dims[1] * self.h_k * self.w_k;
-        let cfg = launch_config_for_num_elems(dst_el)?;
+        // a block for each output position
+        let blocks = dims[0] * h_out * w_out;
+        let cfg = launch_config_for_num_elems(blocks)?.map(|_| LaunchConfig {
+            grid_dim: (blocks as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        });
         let func = dev.get_or_load_func(&kernel_name::<T>("im2col"), &kernels::CONV)?;
         let Some(cfg) = cfg else {
             return Ok(unsafe { dev.alloc::<T>(0)? });
@@ -355,7 +361,6 @@ impl Map1 for Im2Col {
         // SAFETY: Set later by running the kernel.
         let dst = unsafe { dev.alloc::<T>(dst_el)? };
         let mut builder = func.builder();
-        barg!(builder, dst_el);
         barg!(builder, h_out);
         barg!(builder, w_out);
         barg!(builder, self.h_k);

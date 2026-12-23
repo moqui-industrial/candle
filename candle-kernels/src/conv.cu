@@ -143,7 +143,6 @@ __device__ void col2im1d(
 
 template <typename T>
 __device__ void im2col(
-    const size_t dst_numel,
     const size_t h_out,
     const size_t w_out,
     const size_t h_k,
@@ -156,53 +155,44 @@ __device__ void im2col(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
   // dst: (b_size, h_out, w_out, c_in, h_k, w_k), the h_out output rows from h_first
   // src: (b_size, c_in, h_in, w_in)
-  if (dst_i >= dst_numel) {
-    return;
-  }
+  // A block lays out the column of one output position, its threads side by side along it: a warp's writes are of
+  // whole lines, which counts for more than where it reads. Indices step in 32 bits, with no division by the sizes but
+  // of the block's own index.
   const size_t *src_dims = info;
   const size_t *src_s = info + 4;
-  const size_t c_in = src_dims[1];
-  const size_t h_in = src_dims[2];
-  const size_t w_in = src_dims[3];
+  const uint32_t c_in = src_dims[1];
+  const int64_t h_in = src_dims[2];
+  const int64_t w_in = src_dims[3];
+  const uint32_t window = h_k * w_k;
 
-  const size_t dst_s4 = w_k;
-  const size_t dst_s3 = h_k * dst_s4;
-  const size_t dst_s2 = c_in * dst_s3;
-  const size_t dst_s1 = w_out * dst_s2;
-  const size_t dst_s0 = h_out * dst_s1;
+  const uint32_t row = blockIdx.x / (uint32_t)w_out;
+  const uint32_t w_idx = blockIdx.x - row * (uint32_t)w_out;
+  const uint32_t b_idx = row / (uint32_t)h_out;
+  const uint32_t h_idx = row - b_idx * (uint32_t)h_out;
+  const int64_t top = (int64_t)((h_first + h_idx) * stride) - (int64_t)padding;
+  const int64_t left = (int64_t)(w_idx * stride) - (int64_t)padding;
+  const T *from = src + b_idx * src_s[0];
+  T *out = dst + (size_t)blockIdx.x * c_in * window;
 
-  size_t tmp_dst_i = dst_i;
-  const size_t b_idx = tmp_dst_i / dst_s0;
-  tmp_dst_i -= b_idx * dst_s0;
-  const size_t h_idx = tmp_dst_i / dst_s1;
-  tmp_dst_i -= h_idx * dst_s1;
-  const size_t w_idx = tmp_dst_i / dst_s2;
-  tmp_dst_i -= w_idx * dst_s2;
-  const size_t c_idx = tmp_dst_i / dst_s3;
-  tmp_dst_i -= c_idx * dst_s3;
-  const size_t h_k_idx = tmp_dst_i / dst_s4;
-  tmp_dst_i -= h_k_idx * dst_s4;
-  const size_t w_k_idx = tmp_dst_i;
-  size_t src_h_idx = (h_first + h_idx) * stride + h_k_idx * dilation;
-  size_t src_w_idx = w_idx * stride + w_k_idx * dilation;
-  if (src_h_idx < padding || src_h_idx >= h_in + padding) {
-    dst[dst_i] = static_cast<T>(0);
-  }
-  else if (src_w_idx < padding || src_w_idx >= w_in + padding) {
-    dst[dst_i] = static_cast<T>(0);
-  }
-  else {
-    src_h_idx -= padding;
-    src_w_idx -= padding;
-    const size_t src_i =
-      b_idx * src_s[0]
-      + c_idx * src_s[1]
-      + src_h_idx * src_s[2]
-      + src_w_idx * src_s[3];
-    dst[dst_i] = src[src_i];
+  const uint32_t c_step = blockDim.x / window;
+  const uint32_t k_step = blockDim.x % window;
+  uint32_t c_idx = threadIdx.x / window;
+  uint32_t k_idx = threadIdx.x % window;
+  for (size_t i = threadIdx.x; c_idx < c_in; i += blockDim.x) {
+    const uint32_t h_k_idx = k_idx / (uint32_t)w_k;
+    const uint32_t w_k_idx = k_idx - h_k_idx * (uint32_t)w_k;
+    const int64_t y = top + (int64_t)(h_k_idx * dilation);
+    const int64_t x = left + (int64_t)(w_k_idx * dilation);
+    const bool in = y >= 0 && y < h_in && x >= 0 && x < w_in;
+    out[i] = in ? from[c_idx * src_s[1] + y * src_s[2] + x * src_s[3]] : static_cast<T>(0);
+    c_idx += c_step;
+    k_idx += k_step;
+    if (k_idx >= window) {
+      k_idx -= window;
+      ++c_idx;
+    }
   }
 }
 
@@ -696,7 +686,6 @@ extern "C" __global__ void FN_NAME(  \
 
 #define IM2COL_OP(TYPENAME, FN_NAME) \
 extern "C" __global__ void FN_NAME(  \
-    const size_t dst_numel, \
     const size_t h_out, \
     const size_t w_out, \
     const size_t h_k, \
@@ -709,7 +698,7 @@ extern "C" __global__ void FN_NAME(  \
     const TYPENAME *src, \
     TYPENAME *dst \
 ) {  \
-  im2col<TYPENAME>(dst_numel, h_out, w_out, h_k, w_k, stride, padding, dilation, h_first, info, src, dst); \
+  im2col<TYPENAME>(h_out, w_out, h_k, w_k, stride, padding, dilation, h_first, info, src, dst); \
 } \
 
 #define CONVT1D_OP(TYPENAME, TYPEACC, FN_NAME) \

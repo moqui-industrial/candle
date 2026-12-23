@@ -154,6 +154,89 @@ extern "C" __global__ void silu_mul_f32(const float *g, const float *u, float *o
     }
 }
 
+// Group norm of x (G groups in all, len values each), in three launches. The first takes GN_CHUNK values a block, read
+// twice: part[2b] is the mean of block b's and part[2b + 1] the sum of their squared distances from it, so that no
+// large mean cancels in the variance.
+#define GN_CHUNK 65536
+#define GN_THREADS 256
+__device__ float gn_block_sum(float *smem, float mine) {
+    smem[threadIdx.x] = mine;
+    for (int n = GN_THREADS / 2; n > 0; n >>= 1) {
+        __syncthreads();
+        if (threadIdx.x < n) {
+            smem[threadIdx.x] += smem[threadIdx.x + n];
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+extern "C" __global__ void group_norm_part_f32(const float *x, float *part, size_t len, int chunks) {
+    __shared__ float smem[GN_THREADS];
+    const size_t s = blockIdx.x % chunks;
+    const size_t at = (blockIdx.x / chunks) * len + s * GN_CHUNK;
+    const size_t left = len - s * GN_CHUNK;
+    const int n = left < GN_CHUNK ? (int)left : GN_CHUNK;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += GN_THREADS) {
+        sum += x[at + i];
+    }
+    const float mean = gn_block_sum(smem, sum) / n;
+    __syncthreads();
+    sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += GN_THREADS) {
+        const float d = x[at + i] - mean;
+        sum += d * d;
+    }
+    sum = gn_block_sum(smem, sum);
+    if (threadIdx.x == 0) {
+        part[2 * (size_t)blockIdx.x] = mean;
+        part[2 * (size_t)blockIdx.x + 1] = sum;
+    }
+}
+
+// Each group's blocks put together: stats[2g] its mean, stats[2g + 1] one over its deviation. A thread a group.
+extern "C" __global__ void group_norm_merge_f32(const float *part, float *stats, size_t len, int chunks, int groups,
+                                                double eps) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= groups) {
+        return;
+    }
+    const float *p = part + 2 * (size_t)g * chunks;
+    const double last = (double)(len - (size_t)(chunks - 1) * GN_CHUNK);
+    double mean = 0.;
+    for (int s = 0; s < chunks; ++s) {
+        mean += p[2 * s] * (s + 1 < chunks ? (double)GN_CHUNK : last);
+    }
+    mean /= (double)len;
+    double sum = 0.;
+    for (int s = 0; s < chunks; ++s) {
+        const double d = p[2 * s] - mean;
+        sum += p[2 * s + 1] + d * d * (s + 1 < chunks ? (double)GN_CHUNK : last);
+    }
+    stats[2 * g] = (float)mean;
+    stats[2 * g + 1] = (float)(1. / sqrt(sum / (double)len + eps));
+}
+
+// out = (x - mean) / deviation * w[c] + b[c]: x is (rows, rest), a row a channel of one of the batch, `per` channels to
+// a group and C to an image. Blocks (run of GN_THREADS * 16 positions, row).
+extern "C" __global__ void group_norm_apply_f32(const float *x, const float *stats, const float *w, const float *b,
+                                                float *out, size_t rest, int per, int C) {
+    const int row = blockIdx.y;
+    const float mean = stats[2 * (row / per)];
+    const float scale = stats[2 * (row / per) + 1] * w[row % C];
+    const float shift = b[row % C];
+    const size_t from = (size_t)blockIdx.x * GN_THREADS * 16 + threadIdx.x;
+    const float *xr = x + row * rest;
+    float *o = out + row * rest;
+    for (int k = 0; k < 16; ++k) {
+        const size_t i = from + k * GN_THREADS;
+        if (i < rest) {
+            o[i] = (xr[i] - mean) * scale + shift;
+        }
+    }
+}
+
 // out[r][i] = silu(x[r][i] * scale) for the first `width` of each row of x (rows, stride).
 extern "C" __global__ void silu_scaled_prefix_f32(const float *x, float *out, int rows, int stride, int width,
                                                   float scale) {
@@ -503,6 +586,9 @@ ATTN_KERNEL(8)
 // by ldmatrix.trans as the output product's. Each warp keeps its rows' scores, running maxima and sums and outputs in
 // registers, in the layouts of mma.m16n8k16. Dynamic shared memory: attn_mma_smem(D) bytes. Rows past the last token
 // are computed (on that token's keys) and not written.
+//
+// Not GATED it is plain attention (sdpa_half): queries and outputs lie as (H, T, D), a batch's rows as more heads, and
+// token t sees the first min(pos0 + t + 1, S) keys (gated, S is not less than pos0 + T).
 constexpr int ATTN_ROWS = 64;
 constexpr int ATTN_BK = 16;
 
@@ -580,9 +666,9 @@ __device__ __forceinline__ void attn_ldmatrix_t(uint32_t r[4], const __half *row
 #endif
 }
 
-template <int D>
-__device__ void attention_gated_mma(const float *q, const __half *kv, const float *qg, float *out, int T, int H, int Hk,
-                                    int cap, int pos0, float scale) {
+template <int D, bool GATED>
+__device__ void attention_mma(const float *q, const __half *all_keys, const __half *all_values, const float *qg,
+                              float *out, int T, int H, int Hk, int cap, int S, int pos0, float scale) {
     constexpr int QS = D + 8;        // row stride of the queries, keys and values in shared memory (halves)
     constexpr int NT = ATTN_BK / 8;  // score tiles of 8 positions a warp
     constexpr int DT = D / 8;        // output tiles of 8 dims
@@ -602,9 +688,11 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
     const int g = lane / 4;          // the fragment's row (and row + 8)
     const int tig = lane % 4;        // its column pair
     const int last = min(t0 + TQ, T) - 1;
-    const int keys_end = pos0 + last + 1;  // the block's rows see no position past this
-    const __half *keys = kv + (size_t)hk * cap * D;
-    const __half *values = kv + ((size_t)Hk + hk) * cap * D;
+    const int keys_end = min(pos0 + last + 1, S);  // the block's rows see no position past this
+    const __half *keys = all_keys + (size_t)hk * cap * D;
+    const __half *values = all_values + (size_t)hk * cap * D;
+    // Where token t's row of head h starts, in the queries and the outputs.
+    auto row_at = [&](int t, int h) { return (GATED ? (size_t)t * H + h : (size_t)h * T + t) * D; };
 
     // A tile's copy: ATTN_BK positions' keys and values, D halves each (D / 8 pieces of 16 bytes).
     auto stage = [&](int kb, int buf) {
@@ -629,13 +717,13 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
         const int r = i / (D / 2);
         const int d = (i % (D / 2)) * 2;
         const int t = min(t0 + r / G, T - 1);
-        const float2 v = *reinterpret_cast<const float2 *>(q + ((size_t)t * H + hk * G + r % G) * D + d);
+        const float2 v = *reinterpret_cast<const float2 *>(q + row_at(t, hk * G + r % G) + d);
         *reinterpret_cast<__half2 *>(sq + r * QS + d) = __floats2half2_rn(v.x * qscale, v.y * qscale);
     }
 
     const int row0 = warp * 16 + g;  // the thread's two rows: row0 and row0 + 8
-    const int lim0 = pos0 + min(t0 + row0 / G, T - 1);
-    const int lim1 = pos0 + min(t0 + (row0 + 8) / G, T - 1);
+    const int lim0 = min(pos0 + min(t0 + row0 / G, T - 1), S - 1);
+    const int lim1 = min(pos0 + min(t0 + (row0 + 8) / G, T - 1), S - 1);
     float o[DT][4];
 #pragma unroll
     for (int i = 0; i < DT; ++i) {
@@ -752,15 +840,19 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
         }
         const int h = hk * G + r % G;
         const float inv = 1.f / (half ? l1 : l0);
-        const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
-        float *dst = out + ((size_t)t * H + h) * D;
+        const float *gate = GATED ? qg + ((size_t)t * H + h) * 2 * D + D : nullptr;
+        float *dst = out + row_at(t, h);
 #pragma unroll
         for (int i = 0; i < DT; ++i) {
             const int d = i * 8 + 2 * tig;
-            const float2 gv = *reinterpret_cast<const float2 *>(gate + d);
             float2 v;
-            v.x = o[i][half * 2] * inv / (1.f + expf(-gv.x));
-            v.y = o[i][half * 2 + 1] * inv / (1.f + expf(-gv.y));
+            v.x = o[i][half * 2] * inv;
+            v.y = o[i][half * 2 + 1] * inv;
+            if (GATED) {
+                const float2 gv = *reinterpret_cast<const float2 *>(gate + d);
+                v.x = v.x / (1.f + expf(-gv.x));
+                v.y = v.y / (1.f + expf(-gv.y));
+            }
             *reinterpret_cast<float2 *>(dst + d) = v;
         }
     }
@@ -777,7 +869,12 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
     extern "C" __global__ void __launch_bounds__(128) attention_gated_mma_f16_d##D(                                    \
         const float *q, const __half *kv, const float *qg, float *out, int T, int H, int Hk, int cap, int pos0,        \
         float scale) {                                                                                                 \
-        attention_gated_mma<D>(q, kv, qg, out, T, H, Hk, cap, pos0, scale);                                            \
+        attention_mma<D, true>(q, kv, kv + (size_t)Hk * cap * D, qg, out, T, H, Hk, cap, pos0 + T, pos0, scale);       \
+    }                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(128) sdpa_half_d##D(                                                  \
+        const float *q, const __half *k, const __half *v, float *out, int T, int H, int Hk, int S, int diagonal,       \
+        float scale) {                                                                                                 \
+        attention_mma<D, false>(q, k, v, nullptr, out, T, H, Hk, S, S, diagonal, scale);                               \
     }
 
 ATTN_MMA_KERNEL(64)
