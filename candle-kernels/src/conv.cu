@@ -151,12 +151,13 @@ __device__ void im2col(
     const size_t stride,
     const size_t padding,
     const size_t dilation,
+    const size_t h_first,
     const size_t *info,
     const T *src,
     T *dst
 ) {
   const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
-  // dst: (b_size, h_out, w_out, c_in, h_k, w_k)
+  // dst: (b_size, h_out, w_out, c_in, h_k, w_k), the h_out output rows from h_first
   // src: (b_size, c_in, h_in, w_in)
   if (dst_i >= dst_numel) {
     return;
@@ -185,7 +186,7 @@ __device__ void im2col(
   const size_t h_k_idx = tmp_dst_i / dst_s4;
   tmp_dst_i -= h_k_idx * dst_s4;
   const size_t w_k_idx = tmp_dst_i;
-  size_t src_h_idx = h_idx * stride + h_k_idx * dilation;
+  size_t src_h_idx = (h_first + h_idx) * stride + h_k_idx * dilation;
   size_t src_w_idx = w_idx * stride + w_k_idx * dilation;
   if (src_h_idx < padding || src_h_idx >= h_in + padding) {
     dst[dst_i] = static_cast<T>(0);
@@ -703,11 +704,12 @@ extern "C" __global__ void FN_NAME(  \
     const size_t stride, \
     const size_t padding, \
     const size_t dilation, \
+    const size_t h_first, \
     const size_t *info, \
     const TYPENAME *src, \
     TYPENAME *dst \
 ) {  \
-  im2col<TYPENAME>(dst_numel, h_out, w_out, h_k, w_k, stride, padding, dilation, info, src, dst); \
+  im2col<TYPENAME>(dst_numel, h_out, w_out, h_k, w_k, stride, padding, dilation, h_first, info, src, dst); \
 } \
 
 #define CONVT1D_OP(TYPENAME, TYPEACC, FN_NAME) \

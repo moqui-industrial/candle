@@ -996,6 +996,71 @@ fn conv2d_grad_noncontiguous_kernel(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+/// An input whose columns pass what the CUDA backend lays out at once goes in blocks of output rows: the same result as
+/// the CPU's, for a batch, a stride, a dilation, an input that is a view and a kernel that is not contiguous.
+#[cfg(feature = "cuda")]
+#[test]
+fn conv2d_blocks_gpu() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let cpu = &Device::Cpu;
+    let check = |x: &Tensor, w: &Tensor, padding, stride, dilation| -> Result<()> {
+        let on = |d: &Device| -> Result<Tensor> {
+            let w = w.to_device(d)?;
+            Ok(x.to_device(d)?.conv2d(&w, padding, stride, dilation, 1)?)
+        };
+        let (a, b) = (on(cpu)?, on(&dev)?.to_device(cpu)?);
+        assert_eq!(a.dims(), b.dims());
+        let diff = (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(diff < 1e-3, "{:?} {:?}: {diff}", x.dims(), w.dims());
+        Ok(())
+    };
+    let w = Tensor::randn(0f32, 0.1, (5, 32, 3, 3), cpu)?;
+    // 604 MB of columns each, or for the stride of 2 a quarter of a larger input's
+    check(
+        &Tensor::randn(0f32, 1.0, (2, 32, 512, 512), cpu)?,
+        &w,
+        1,
+        1,
+        1,
+    )?;
+    check(
+        &Tensor::randn(0f32, 1.0, (1, 32, 1023, 1025), cpu)?,
+        &w,
+        1,
+        2,
+        1,
+    )?;
+    check(
+        &Tensor::randn(0f32, 1.0, (1, 32, 700, 731), cpu)?,
+        &w,
+        2,
+        1,
+        2,
+    )?;
+    // on the device as views: the input a part of a larger tensor, the kernel transposed
+    let x = Tensor::randn(0f32, 1.0, (2, 40, 500, 520), &dev)?.narrow(1, 4, 32)?;
+    let w = Tensor::randn(0f32, 0.1, (32, 5, 3, 3), &dev)?.transpose(0, 1)?;
+    let gpu = x.conv2d(&w, 1, 1, 1, 1)?.to_device(cpu)?;
+    let host = x.to_device(cpu)?.conv2d(&w.to_device(cpu)?, 1, 1, 1, 1)?;
+    let diff = (host - gpu)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "views: {diff}");
+    // and small enough to go at once
+    let x = x.narrow(2, 0, 20)?.narrow(3, 0, 20)?;
+    let gpu = x.conv2d(&w, 1, 1, 1, 1)?.to_device(cpu)?;
+    let host = x.to_device(cpu)?.conv2d(&w.to_device(cpu)?, 1, 1, 1, 1)?;
+    let diff = (host - gpu)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "views at once: {diff}");
+    Ok(())
+}
+
 test_device!(conv1d, conv1d_cpu, conv1d_gpu, conv1d_metal);
 test_device!(
     conv1d_non_contiguous_kernel,

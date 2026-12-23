@@ -307,6 +307,12 @@ impl Map1 for Im2Col1D {
     }
 }
 
+/// The most bytes of columns `conv2d` lays out at once. An input's columns are `k_h * k_w` times its size (9 GiB for 256
+/// channels of 1024 by 1024 in f32 and a 3 by 3 kernel, as an image decoder's last stage has), so a larger one goes in
+/// blocks of output rows.
+#[allow(unused)]
+const IM2COL_MAX_BYTES: usize = 256 << 20;
+
 #[allow(unused)]
 struct Im2Col {
     h_k: usize,
@@ -314,6 +320,8 @@ struct Im2Col {
     stride: usize,
     dilation: usize,
     padding: usize,
+    /// The output rows laid out, `(first, count)`: all of them when `None`.
+    rows: Option<(usize, usize)>,
 }
 
 impl Im2Col {
@@ -335,6 +343,7 @@ impl Map1 for Im2Col {
         let shape = layout.shape();
         let dims = shape.dims();
         let (h_out, w_out) = self.hw_out(dims[2], dims[3]);
+        let (h_first, h_out) = self.rows.unwrap_or((0, h_out));
         let dst_el = dims[0] * h_out * w_out * dims[1] * self.h_k * self.w_k;
         let cfg = launch_config_for_num_elems(dst_el)?;
         let func = dev.get_or_load_func(&kernel_name::<T>("im2col"), &kernels::CONV)?;
@@ -354,6 +363,7 @@ impl Map1 for Im2Col {
         barg!(builder, self.stride);
         barg!(builder, self.padding);
         barg!(builder, self.dilation);
+        barg!(builder, h_first);
         ds.builder_arg(&mut builder);
         builder.arg(src);
         builder.arg(&dst);
@@ -1458,6 +1468,64 @@ cuda_dtype!(f64, F64);
 cuda_dtype!(float8::F8E4M3, F8E4M3);
 
 impl CudaStorage {
+    /// `conv2d` of an input whose columns pass [`IM2COL_MAX_BYTES`]: for each image, a block of output rows' columns at a
+    /// time, the kernel multiplied by them, so that the product is the output's own layout, and copied into its place.
+    #[cfg(not(feature = "cudnn"))]
+    fn conv2d_blocks(
+        &self,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConv2D,
+    ) -> Result<Self> {
+        let device = self.device().clone();
+        let (h_out, w_out) = (params.out_h(), params.out_w());
+        let (b, n) = (params.b_size, params.c_out);
+        let k = params.k_h * params.k_w * params.c_in;
+        let m = h_out * w_out;
+        let copied;
+        let (kernel, kernel_l) = if kernel_l.is_contiguous() {
+            let l = Layout::contiguous_with_offset((n, k), kernel_l.start_offset());
+            (kernel, l)
+        } else {
+            // SAFETY: every element is written by the copy.
+            let mut c = unsafe { device.alloc_uninit(kernel_l.shape(), kernel.dtype())? };
+            kernel.copy_strided_src(&mut c, 0, kernel_l)?;
+            copied = c;
+            (&copied, Layout::contiguous((n, k)))
+        };
+        // SAFETY: the blocks below cover every image, channel and output row.
+        let mut out = unsafe {
+            device.alloc_uninit(&crate::Shape::from((b, n, h_out, w_out)), self.dtype())?
+        };
+        let row_bytes = w_out * k * self.dtype().size_in_bytes();
+        let step = (IM2COL_MAX_BYTES / row_bytes.max(1)).clamp(1, h_out.max(1));
+        for image in 0..b {
+            let image_l = l.narrow(0, image, 1)?;
+            for first in (0..h_out).step_by(step) {
+                let rows = step.min(h_out - first);
+                let col = Im2Col {
+                    h_k: params.k_h,
+                    w_k: params.k_w,
+                    stride: params.stride,
+                    dilation: params.dilation,
+                    padding: params.padding,
+                    rows: Some((first, rows)),
+                }
+                .map(&self.slice, &device, &image_l)?;
+                let col = Self {
+                    slice: col,
+                    device: device.clone(),
+                };
+                let cols = rows * w_out;
+                let col_l = Layout::contiguous((cols, k)).transpose(0, 1)?;
+                let part = kernel.matmul(&col, (1, n, cols, k), &kernel_l, &col_l)?;
+                part.copy2d(&mut out, n, cols, cols, m, 0, image * n * m + first * w_out)?;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn wrap_cuda_slice<T: CudaDType>(slice: CudaSlice<T>, device: CudaDevice) -> CudaStorage {
         T::wrap_cuda_slice(slice, device)
     }
@@ -2096,9 +2164,8 @@ impl BackendStorage for CudaStorage {
                     .alloc_uninit(kernel_l.shape(), kernel.dtype())?
             };
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l =
-                Layout::contiguous_with_offset((n, k), kernel_l.start_offset()).transpose(0, 1)?;
-            col.matmul(kernel, (1, b * m, n, k), &col_l, &kernel_l)?
+            let kernel_l = Layout::contiguous((n, k)).transpose(0, 1)?;
+            col.matmul(&kernel_c, (1, b * m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, l_out, n)).transpose(1, 2)?;
         let mut res_t = unsafe { self.device().alloc_uninit(res_l.shape(), res.dtype())? };
@@ -2252,12 +2319,24 @@ impl BackendStorage for CudaStorage {
             return Ok(Self { slice, device });
         }
 
+        let col_bytes = params.b_size
+            * params.out_h()
+            * params.out_w()
+            * params.k_h
+            * params.k_w
+            * params.c_in
+            * self.dtype().size_in_bytes();
+        if col_bytes > IM2COL_MAX_BYTES {
+            return self.conv2d_blocks(l, kernel, kernel_l, params);
+        }
+
         let col = Im2Col {
             h_k: params.k_h,
             w_k: params.k_w,
             stride: params.stride,
             dilation: params.dilation,
             padding: params.padding,
+            rows: None,
         }
         .map(&self.slice, &device, l)?;
         let col = Self { slice: col, device };
