@@ -1058,6 +1058,63 @@ fn conv2d_blocks_gpu() -> Result<()> {
         .max(0)?
         .to_scalar::<f32>()?;
     assert!(diff < 1e-3, "views at once: {diff}");
+    // short columns, of which a block of threads lays out several: 1, 9 and 1023 values, and 1025 that go alone
+    for (c_in, k, padding, stride, dilation) in [
+        (1, 1, 0, 1, 1),
+        (1, 3, 1, 2, 2),
+        (93, 1, 0, 1, 1),
+        (341, 1, 0, 3, 1),
+        (1025, 1, 0, 1, 1),
+    ] {
+        check(
+            &Tensor::randn(0f32, 1.0, (3, c_in, 37, 41), cpu)?,
+            &Tensor::randn(0f32, 0.1, (2, c_in, k, k), cpu)?,
+            padding,
+            stride,
+            dilation,
+        )?;
+    }
+    let x = Tensor::randn(0f32, 1.0, (2, 24, 60, 61), cpu)?;
+    let w = Tensor::randn(0f32, 0.1, (24, 1, 3, 3), cpu)?;
+    let gpu = x
+        .to_device(&dev)?
+        .conv2d(&w.to_device(&dev)?, 1, 1, 1, 24)?;
+    let diff = (x.conv2d(&w, 1, 1, 1, 24)? - gpu.to_device(cpu)?)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "a group a channel: {diff}");
+    Ok(())
+}
+
+/// An output of more than 2^32 values, whose places no longer fit 32 bits: 9 GB of the GPU's memory.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "takes 9 GB of GPU memory"]
+fn conv2d_past_u32_gpu() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    // enough channels for the columns to go in blocks
+    let (c_in, c_out, side) = (40usize, 1040usize, 2048usize);
+    let x = Tensor::ones((1, c_in, side, side), candle_core::DType::F16, &dev)?;
+    let of: Vec<f32> = (0..c_out * c_in)
+        .map(|i| (i / c_in + 1) as f32 / c_in as f32)
+        .collect();
+    let w = Tensor::from_vec(of, (c_out, c_in, 1, 1), &dev)?.to_dtype(candle_core::DType::F16)?;
+    let y = x.conv2d(&w, 0, 1, 1, 1)?;
+    for c in [0, 1, 15, 1023, 1024, 1039] {
+        let y = y
+            .narrow(1, c, 1)?
+            .contiguous()?
+            .to_dtype(candle_core::DType::F32)?;
+        let y = y.flatten_all()?;
+        let (low, high) = (y.min(0)?.to_scalar::<f32>()?, y.max(0)?.to_scalar::<f32>()?);
+        let want = (c + 1) as f32;
+        assert!(
+            (low - want).abs() <= 1. && (high - want).abs() <= 1.,
+            "{c}: {low} to {high}"
+        );
+    }
     Ok(())
 }
 

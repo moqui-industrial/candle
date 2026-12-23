@@ -156,7 +156,8 @@ extern "C" __global__ void silu_mul_f32(const float *g, const float *u, float *o
 
 // Group norm of x (G groups in all, len values each), in three launches. The first takes GN_CHUNK values a block, read
 // twice: part[2b] is the mean of block b's and part[2b + 1] the sum of their squared distances from it, so that no
-// large mean cancels in the variance.
+// large mean cancels in the variance. The second reading also corrects the first's mean, whose sum of raw values
+// rounds.
 #define GN_CHUNK 65536
 #define GN_THREADS 256
 __device__ float gn_block_sum(float *smem, float mine) {
@@ -184,14 +185,18 @@ extern "C" __global__ void group_norm_part_f32(const float *x, float *part, size
     const float mean = gn_block_sum(smem, sum) / n;
     __syncthreads();
     sum = 0.f;
+    float off = 0.f;
     for (int i = threadIdx.x; i < n; i += GN_THREADS) {
         const float d = x[at + i] - mean;
         sum += d * d;
+        off += d;
     }
     sum = gn_block_sum(smem, sum);
+    __syncthreads();
+    off = gn_block_sum(smem, off) / n;
     if (threadIdx.x == 0) {
-        part[2 * (size_t)blockIdx.x] = mean;
-        part[2 * (size_t)blockIdx.x + 1] = sum;
+        part[2 * (size_t)blockIdx.x] = mean + off;
+        part[2 * (size_t)blockIdx.x + 1] = fmaxf(sum - n * off * off, 0.f);
     }
 }
 

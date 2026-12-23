@@ -967,6 +967,27 @@ fn sdpa_half_cuda() -> Result<()> {
     }
     let x = Tensor::zeros((1, 2, 3, 32), DType::F32, &dev)?;
     assert!(sdpa_half(&x, &x, &x, 1., 3)?.is_none(), "heads of 32");
+    // views that start at an odd value, which the kernel cannot read in place
+    let odd = |dtype| -> Result<Tensor> {
+        let x = Tensor::randn(0f32, 1., 129, &dev)?.to_dtype(dtype)?;
+        x.narrow(0, 1, 128)?.reshape((1, 1, 2, 64))
+    };
+    let (q, k, v) = (odd(DType::F32)?, odd(DType::F16)?, odd(DType::F16)?);
+    let copy = |x: &Tensor| x.to_device(&cpu)?.to_device(&dev);
+    let got = sdpa_half(&q, &k, &v, 0.125, 2)?.expect("the kernel applies");
+    let want = sdpa_half(&copy(&q)?, &copy(&k)?, &copy(&v)?, 0.125, 2)?.expect("and on copies");
+    let off = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert_eq!(off, 0., "odd offsets");
+    let x = Tensor::zeros((2, 2, 4, 64), DType::F32, &dev)?;
+    assert!(
+        sdpa_half(&x, &x, &x.narrow(0, 0, 1)?, 1., 4).is_err(),
+        "values of one of the batch"
+    );
+    let x = Tensor::zeros((65536, 1, 1, 64), DType::F32, &dev)?;
+    assert!(
+        sdpa_half(&x, &x, &x, 1., 1)?.is_none(),
+        "more heads than a launch has rows"
+    );
     let x = Tensor::zeros((1, 2, 3, 64), DType::F32, &cpu)?;
     assert!(sdpa_half(&x, &x, &x, 1., 3)?.is_none(), "on the CPU");
     Ok(())
@@ -1031,6 +1052,16 @@ fn group_norm_cuda() -> Result<()> {
             "{dims:?} in {groups}, mean {mean}: off by {worst}"
         );
     }
+    // values that differ by far less than their mean: 1000 and 1000.0625 by turns are -1 and 1
+    let x: Vec<f32> = (0..40_000).map(|i| 1000. + (i % 2) as f32 / 16.).collect();
+    let x = Tensor::from_vec(x, (1, 1, 40_000), &dev)?;
+    let one = Tensor::ones(1, DType::F32, &dev)?;
+    let y = group_norm(&x, 1, &one, &one.zeros_like()?, 0.)?.expect("the kernel applies");
+    let y = (y.abs()?.flatten_all()? - 1.)?
+        .abs()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(y < 2e-3, "a mean far over the deviation: off by {y}");
     let x = Tensor::zeros((1, 4, 3), DType::F32, &cpu)?;
     let w = Tensor::zeros(4, DType::F32, &cpu)?;
     assert!(group_norm(&x, 2, &w, &w, 1e-6)?.is_none(), "on the CPU");

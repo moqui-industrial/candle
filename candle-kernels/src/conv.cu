@@ -151,21 +151,49 @@ __device__ void im2col(
     const size_t padding,
     const size_t dilation,
     const size_t h_first,
+    const size_t each,
     const size_t *info,
     const T *src,
     T *dst
 ) {
   // dst: (b_size, h_out, w_out, c_in, h_k, w_k), the h_out output rows from h_first
   // src: (b_size, c_in, h_in, w_in)
-  // A block lays out the column of one output position, its threads side by side along it: a warp's writes are of
-  // whole lines, which counts for more than where it reads. Indices step in 32 bits, with no division by the sizes but
-  // of the block's own index.
+  // A block lays out the column of one output position, or of `each` in turn where columns are short, its threads side
+  // by side along it: a warp's writes are of whole lines, which counts for more than where it reads. A long column's
+  // indices step in 32 bits, with no division by the sizes but of the block's own index.
   const size_t *src_dims = info;
   const size_t *src_s = info + 4;
   const uint32_t c_in = src_dims[1];
   const int64_t h_in = src_dims[2];
   const int64_t w_in = src_dims[3];
   const uint32_t window = h_k * w_k;
+
+  if (each > 1) {
+    // Short columns: a block takes `each` positions, one after another, so that its threads all have work.
+    const uint32_t column = c_in * window;
+    const size_t positions = src_dims[0] * h_out * w_out;
+    const size_t first = (size_t)blockIdx.x * each;
+    for (uint32_t i = threadIdx.x; i < each * column; i += blockDim.x) {
+      const uint32_t nth = i / column;
+      const uint32_t in_column = i - nth * column;
+      if (first + nth >= positions) {
+        return;
+      }
+      const uint32_t at = first + nth;
+      const uint32_t row = at / (uint32_t)w_out;
+      const uint32_t b_idx = row / (uint32_t)h_out;
+      const uint32_t c_idx = in_column / window;
+      const uint32_t k_idx = in_column - c_idx * window;
+      const uint32_t h_k_idx = k_idx / (uint32_t)w_k;
+      const uint32_t w_k_idx = k_idx - h_k_idx * (uint32_t)w_k;
+      const int64_t y = (int64_t)((h_first + row - b_idx * (uint32_t)h_out) * stride + h_k_idx * dilation) - (int64_t)padding;
+      const int64_t x = (int64_t)((at - row * (uint32_t)w_out) * stride + w_k_idx * dilation) - (int64_t)padding;
+      const bool in = y >= 0 && y < h_in && x >= 0 && x < w_in;
+      dst[first * column + i] =
+          in ? src[b_idx * src_s[0] + c_idx * src_s[1] + y * src_s[2] + x * src_s[3]] : static_cast<T>(0);
+    }
+    return;
+  }
 
   const uint32_t row = blockIdx.x / (uint32_t)w_out;
   const uint32_t w_idx = blockIdx.x - row * (uint32_t)w_out;
@@ -694,11 +722,12 @@ extern "C" __global__ void FN_NAME(  \
     const size_t padding, \
     const size_t dilation, \
     const size_t h_first, \
+    const size_t each, \
     const size_t *info, \
     const TYPENAME *src, \
     TYPENAME *dst \
 ) {  \
-  im2col<TYPENAME>(h_out, w_out, h_k, w_k, stride, padding, dilation, h_first, info, src, dst); \
+  im2col<TYPENAME>(h_out, w_out, h_k, w_k, stride, padding, dilation, h_first, each, info, src, dst); \
 } \
 
 #define CONVT1D_OP(TYPENAME, TYPEACC, FN_NAME) \

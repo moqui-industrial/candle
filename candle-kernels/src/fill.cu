@@ -22,7 +22,7 @@ __device__ void copy2d(const T *src, T *dst, uint32_t d1, uint32_t d2, uint32_t 
   }
   uint32_t idx1 = idx / d2;
   uint32_t idx2 = idx - d2 * idx1;
-  dst[idx1 * dst_s + idx2] = src[idx1 * src_s + idx2];
+  dst[(size_t)idx1 * dst_s + idx2] = src[(size_t)idx1 * src_s + idx2];
 }
 
 #define COPY2D_OP(TYPENAME, FNNAME) \

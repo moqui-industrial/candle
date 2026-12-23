@@ -2120,8 +2120,9 @@ const ATTENTION_MMA_ROWS: usize = 64;
 ///
 /// Keys, values and `q * scale * log2(e)` must be under f16's largest value (65504), which is not checked: a caller
 /// takes this for a model whose values are known to be. `Ok(None)` where it does not apply: another device or a GPU
-/// before sm_80, heads not of 64, 128 or 256, values of another width than the keys, or more than 64 query heads to a
-/// key/value head or a number of them that does not divide 64.
+/// before sm_80, heads not of 64, 128 or 256, values of another width than the keys, more than 65535 key/value heads in
+/// the whole batch, or more than 64 query heads to a key/value head or a number of them that does not divide 64. For
+/// inference: the result carries no gradient.
 pub fn sdpa_half(
     q: &Tensor,
     k: &Tensor,
@@ -2131,7 +2132,8 @@ pub fn sdpa_half(
 ) -> Result<Option<Tensor>> {
     let (b, heads, t, d) = q.dims4()?;
     let (kb, hk, s, kd) = k.dims4()?;
-    if kb != b || kd != d || hk == 0 || heads % hk != 0 || v.dims4()?.2 != s || v.dims4()?.1 != hk {
+    let (vb, vh, vs, vd) = v.dims4()?;
+    if (kb, kd) != (b, d) || hk == 0 || heads % hk != 0 || (vb, vh, vs) != (b, hk, s) {
         candle::bail!(
             "sdpa_half: q {:?}, k {:?} and v {:?} do not fit",
             q.shape(),
@@ -2142,7 +2144,8 @@ pub fn sdpa_half(
     let applies = q.device().is_cuda()
         && q.dtype() == DType::F32
         && matches!(d, 64 | 128 | 256)
-        && v.dim(3)? == d
+        && vd == d
+        && b * hk <= 65535 // a launch's most in y
         && 64usize.is_multiple_of(heads / hk)
         && b * t * s > 0;
     if !applies {
@@ -2154,9 +2157,22 @@ pub fn sdpa_half(
         use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle::cuda_backend::{kernels, WrapErr};
         use candle::Storage;
-        let q = q.contiguous()?;
-        let k = k.to_dtype(DType::F16)?.contiguous()?;
-        let v = v.to_dtype(DType::F16)?.contiguous()?;
+        if !matches!(q.device(), candle::Device::Cuda(dev) if tensor_cores(dev)) {
+            return Ok(None);
+        }
+        // the kernel reads in pieces of 8 and 16 bytes, from addresses aligned to them
+        let aligned = |x: Tensor, to: usize| -> Result<Tensor> {
+            let x = x.contiguous()?;
+            let at = x.layout().start_offset();
+            if at.is_multiple_of(to) {
+                Ok(x)
+            } else {
+                x.force_contiguous()
+            }
+        };
+        let q = aligned(q.clone(), 2)?;
+        let k = aligned(k.to_dtype(DType::F16)?, 8)?;
+        let v = aligned(v.to_dtype(DType::F16)?, 8)?;
         let (qs, ql) = q.storage_and_layout();
         let (ks, kl) = k.storage_and_layout();
         let (vs, vl) = v.storage_and_layout();
@@ -2164,11 +2180,6 @@ pub fn sdpa_half(
             candle::bail!("sdpa_half: q, k and v are on different devices")
         };
         let dev = qs.device.clone();
-        // the kernel copies keys and values in pieces of 16 bytes, from addresses aligned to them
-        let aligned = kl.start_offset().is_multiple_of(8) && vl.start_offset().is_multiple_of(8);
-        if !aligned || !tensor_cores(&dev) {
-            return Ok(None);
-        }
         let n = b * hk * s * d;
         let qv = gpu::view(qs, ql, "sdpa_half")?;
         let kv = ks.as_cuda_slice::<half::f16>()?;

@@ -313,6 +313,10 @@ impl Map1 for Im2Col1D {
 #[allow(unused)]
 const IM2COL_MAX_BYTES: usize = 256 << 20;
 
+/// The values one block of threads lays out for `conv2d` where an output position's column has fewer.
+#[allow(unused)]
+const IM2COL_BLOCK_VALUES: usize = 1024;
+
 #[allow(unused)]
 struct Im2Col {
     h_k: usize,
@@ -345,8 +349,14 @@ impl Map1 for Im2Col {
         let (h_out, w_out) = self.hw_out(dims[2], dims[3]);
         let (h_first, h_out) = self.rows.unwrap_or((0, h_out));
         let dst_el = dims[0] * h_out * w_out * dims[1] * self.h_k * self.w_k;
-        // a block for each output position
-        let blocks = dims[0] * h_out * w_out;
+        // a block for each output position, or for several where a column is short
+        let column = dims[1] * self.h_k * self.w_k;
+        let each = (IM2COL_BLOCK_VALUES / column.max(1)).clamp(1, IM2COL_BLOCK_VALUES);
+        let blocks = if column == 0 {
+            0
+        } else {
+            (dims[0] * h_out * w_out).div_ceil(each)
+        };
         let cfg = launch_config_for_num_elems(blocks)?.map(|_| LaunchConfig {
             grid_dim: (blocks as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -369,6 +379,7 @@ impl Map1 for Im2Col {
         barg!(builder, self.padding);
         barg!(builder, self.dilation);
         barg!(builder, h_first);
+        barg!(builder, each);
         ds.builder_arg(&mut builder);
         builder.arg(src);
         builder.arg(&dst);
