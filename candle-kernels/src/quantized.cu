@@ -4658,6 +4658,7 @@ extern "C" __global__ void
  * @param all_inputs Pointer to the beginning of the input tensor [batch * topk, k].
  * @param indices Pointer to the expert indices for each task [batch * topk].
  * @param all_outputs Pointer to the beginning of the output tensor [batch * topk, n].
+ * @param experts The number of experts: an index past them gives a row of zeros.
  * @param n The number of output features (rows in the weight matrix).
  * @param k The number of input features (columns in the weight matrix).
  * @param total_tasks The total number of tasks to process, typically batch_size * topk.
@@ -4672,6 +4673,7 @@ __device__ void indexed_moe_forward(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4696,6 +4698,13 @@ __device__ void indexed_moe_forward(
 
     // The expert to use is found in the `indices` array at the flattened `task_id`.
     const unsigned int expert_id = indices[task_id];
+    // The indices are the device's own, so they are checked here: one that names no expert gives a row of zeros.
+    if (expert_id >= (unsigned int) experts) {
+        if (threadIdx.x == 0 && threadIdx.y == 0 && blockIdx.x < (unsigned int) n) {
+            all_outputs[(size_t) task_id * n + blockIdx.x] = 0.0f;
+        }
+        return;
+    }
 
     // Calculate strides
     const size_t weight_block_size = sizeof(block_q_t);
@@ -4759,6 +4768,7 @@ extern "C" __global__ void indexed_moe_forward_q2k_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4766,7 +4776,7 @@ extern "C" __global__ void indexed_moe_forward_q2k_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }
 
 extern "C" __global__ void indexed_moe_forward_q3k_q8_1(
@@ -4774,6 +4784,7 @@ extern "C" __global__ void indexed_moe_forward_q3k_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4781,7 +4792,7 @@ extern "C" __global__ void indexed_moe_forward_q3k_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }
 
 extern "C" __global__ void indexed_moe_forward_q4k_q8_1(
@@ -4789,6 +4800,7 @@ extern "C" __global__ void indexed_moe_forward_q4k_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4796,7 +4808,7 @@ extern "C" __global__ void indexed_moe_forward_q4k_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }
 
 extern "C" __global__ void indexed_moe_forward_q5k_q8_1(
@@ -4804,6 +4816,7 @@ extern "C" __global__ void indexed_moe_forward_q5k_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4811,7 +4824,7 @@ extern "C" __global__ void indexed_moe_forward_q5k_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }
 
 extern "C" __global__ void indexed_moe_forward_q6k_q8_1(
@@ -4819,6 +4832,7 @@ extern "C" __global__ void indexed_moe_forward_q6k_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4826,7 +4840,7 @@ extern "C" __global__ void indexed_moe_forward_q6k_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }
 
 extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
@@ -4834,6 +4848,7 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
     const void * __restrict__ all_inputs,
     const unsigned int * __restrict__ indices,
     float * __restrict__ all_outputs,
+    const int experts,
     const int n,
     const int k,
     const int batch,
@@ -4841,5 +4856,5 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
     const int k_padded,
     const int input_dim1) {
     indexed_moe_forward<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>
-        (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+        (all_weights, all_inputs, indices, all_outputs, experts, n, k, batch, topk, k_padded, input_dim1);     
 }

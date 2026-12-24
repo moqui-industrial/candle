@@ -1752,7 +1752,8 @@ impl QTensor {
     /// Applies weights `[experts, n, k]` to inputs `[tokens, slots, k]`, returning `[tokens, topk, n]`.
     /// Ids have shape `[tokens, topk]`; slots is one or topk.
     /// The caller applies routing weights and reduces across selected experts.
-    /// Metal requires contiguous F32 inputs, U32 ids, and k divisible by 32; invalid ids produce zero rows.
+    /// Metal requires contiguous F32 inputs, U32 ids, and k divisible by 32.
+    /// An id that names no expert gives a row of zeros on a GPU; the CPU refuses it.
     /// The CPU computes it in f32 from any input dtype.
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         // The CUDA kernels read their inputs' storage from its start: a view (an offset, or strides) gets a buffer of

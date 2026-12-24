@@ -59,6 +59,7 @@ struct IqKernels {
         i32,
         i32,
         i32,
+        i32,
         *mut std::ffi::c_void,
     ),
     dequantize_f32: unsafe extern "C" fn(
@@ -628,12 +629,14 @@ fn indexed_moe_forward_fused_q8_1_input(
     idx_shape: &crate::Shape, //[batch, topk]
     dev: &CudaDevice,
 ) -> Result<(CudaStorage, crate::Shape)> {
-    let (_, n, k) = w_shape.dims3()?;
-    let batch = in_shape.dims()[0];
-    let input_dim1 = in_shape.dims()[1];
-
-    let topk = idx_shape.dims()[1];
-    assert!(batch == idx_shape.dims()[0], "batch dim not match!");
+    let (experts, n, k) = w_shape.dims3()?;
+    let (batch, input_dim1, input_k) = in_shape.dims3()?;
+    let (ids_batch, topk) = idx_shape.dims2()?;
+    if input_k != k || ids_batch != batch || (input_dim1 != 1 && input_dim1 != topk) {
+        crate::bail!(
+            "indexed_moe_forward: input {in_shape:?} and ids {idx_shape:?} do not fit weights {w_shape:?}"
+        )
+    }
 
     // Quantize input into q8_1.
     let total_rows = batch * input_dim1;
@@ -664,6 +667,7 @@ fn indexed_moe_forward_fused_q8_1_input(
                 input_quant.device_ptr(&stream).0 as *const std::ffi::c_void,
                 ids.device_ptr(&stream).0 as *const u32,
                 out.device_ptr(&stream).0 as *mut f32,
+                experts as i32,
                 n as i32,
                 k as i32,
                 batch as i32,
@@ -707,6 +711,7 @@ fn indexed_moe_forward_fused_q8_1_input(
 
     barg!(
         builder,
+        experts as i32,
         n as i32,
         k as i32,
         batch as i32,

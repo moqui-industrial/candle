@@ -3133,6 +3133,19 @@ fn qsa_norm_rope_cpu(
     y
 }
 
+/// The norm `norm` and the frequencies `inv_freq` of a rotation are those of keys of `dim` values: the kernels read a
+/// norm's value for each of a key's and turn its first `2 * inv_freq.len()`.
+fn qsa_fits(what: &str, dim: usize, norm: &Tensor, inv_freq: &Tensor) -> Result<()> {
+    if norm.dims1()? != dim || inv_freq.dims1()? > dim / 2 {
+        candle::bail!(
+            "{what}: a norm {:?} and frequencies {:?} for keys of {dim}",
+            norm.shape(),
+            inv_freq.shape()
+        )
+    }
+    Ok(())
+}
+
 /// The QSA blocks `rows` `(R, dim)` completes, into `blocks` `(n, dim)` in place: block `b0 + i` is the mean of rows
 /// `i * block .. (i + 1) * block`, RMS-normalized with `k_norm` `(dim,)` and its first `2 * inv_freq.len()` values
 /// rotated to position `(b0 + i) * block`, for the `complete` blocks the rows hold.
@@ -3156,6 +3169,7 @@ pub fn qsa_pool(
             blocks.shape()
         )
     }
+    qsa_fits("qsa_pool", dim, k_norm, inv_freq)?;
     if complete == 0 {
         return Ok(());
     }
@@ -3368,6 +3382,7 @@ pub fn qsa_query(
     if width != heads * dim {
         candle::bail!("qsa_query: q {:?} is not {heads} heads of {dim}", q.shape())
     }
+    qsa_fits("qsa_query", dim, q_norm, inv_freq)?;
     let out = q.contiguous()?.apply_op1_no_bwd(&QsaQuery {
         heads,
         dim,

@@ -133,11 +133,13 @@ static void iq_mmvq_launch(const void * vx, const void * vy, void * dst, int nco
 // ---------------------------------------------------------------------------------------------------------------------
 // The indexed product over stacked experts `(experts, n, k)`: for each (token, choice) `task`, the chosen expert's `n`
 // rows against the token's Q8_1 row (`input_dim1` 1) or the choice's own (`input_dim1` topk). Grid (n, batch, topk).
+// The ids are the device's own, so they are checked here: one that names no expert gives a row of zeros.
 
 template <ggml_type type>
 static __global__ void iq_indexed_moe_kernel(const void * __restrict__ all_weights, const void * __restrict__ all_inputs,
                                              const unsigned int * __restrict__ indices, float * __restrict__ all_outputs,
-                                             const int n, const int k, const int k_padded, const int input_dim1) {
+                                             const int experts, const int n, const int k, const int k_padded,
+                                             const int input_dim1) {
     using t = iq_mmvq<type>;
     constexpr int nwarps = 4;
     const int batch = blockIdx.y;
@@ -148,6 +150,12 @@ static __global__ void iq_indexed_moe_kernel(const void * __restrict__ all_weigh
         return;
     }
     const unsigned int expert = indices[task];
+    if (expert >= (unsigned int) experts) {
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+            all_outputs[(size_t) task * n + row] = 0.0f;
+        }
+        return;
+    }
     const int blocks_per_row_x = k / t::qk;
     const size_t expert_bytes = (size_t) n * blocks_per_row_x * t::bytes;
     const char * w = (const char *) all_weights + expert * expert_bytes;
@@ -337,12 +345,12 @@ static __global__ void deq_iq4_nl_kernel(const void * __restrict__ vx, dst_t * _
         iq_mmvq_launch<TYPE, float>(vx, vy, dst, ncols_x, nrows_x, stride_col_y, stride_col_dst, b_size, stream);     \
     }                                                                                                                  \
     extern "C" void launch_indexed_moe_##TAG##_q8_1(const void * weights, const void * inputs,                        \
-                                                    const unsigned int * ids, float * out, int n, int k, int batch,    \
-                                                    int topk, int k_padded, int input_dim1, void * stream) {           \
+                                                    const unsigned int * ids, float * out, int experts, int n, int k,  \
+                                                    int batch, int topk, int k_padded, int input_dim1, void * stream) { \
         const dim3 grid(n, batch, topk);                                                                               \
         const dim3 block(WARP_SIZE, 4, 1);                                                                             \
-        iq_indexed_moe_kernel<TYPE><<<grid, block, 0, (cudaStream_t) stream>>>(weights, inputs, ids, out, n, k,       \
-                                                                               k_padded, input_dim1);                  \
+        iq_indexed_moe_kernel<TYPE><<<grid, block, 0, (cudaStream_t) stream>>>(weights, inputs, ids, out, experts, n,  \
+                                                                               k, k_padded, input_dim1);               \
     }                                                                                                                  \
     extern "C" void launch_dequantize_##TAG##_f32(const void * vx, void * y, int64_t elems, void * stream) {          \
         launch_deq_##DEQ<float>(vx, (float *) y, elems, (cudaStream_t) stream);                                        \
