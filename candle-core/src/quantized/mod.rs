@@ -1373,6 +1373,13 @@ impl QTensor {
         self.storage.size_in_bytes()
     }
 
+    /// The bytes of the CPU's repack of this tensor: tiles built at its first multiply and kept
+    /// beside its blocks. 0 before then, and for a tensor multiplied from its blocks.
+    /// [`repack::repacked_size`] says beforehand what they will be.
+    pub fn repacked_size_in_bytes(&self) -> usize {
+        self.repacked_qs.size_in_bytes()
+    }
+
     pub fn data(&self) -> Result<Cow<'_, [u8]>> {
         self.storage.data()
     }

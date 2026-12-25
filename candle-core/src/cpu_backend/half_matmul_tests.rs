@@ -114,3 +114,29 @@ fn half_matmul_in_f32_narrowed_transposed_weight() {
         );
     }
 }
+
+/// A lhs widened once for several products gives each what `matmul` does, at an offset and
+/// for a dtype that is not widened.
+#[test]
+fn a_shared_lhs_multiplies_as_matmul() {
+    fn check<T: WithDType + std::fmt::Debug>() {
+        let of = |seed, len| -> Vec<T> {
+            let values = values(seed, len);
+            values.iter().map(|&x| T::from_f64(x as f64)).collect()
+        };
+        let (m, k, n) = (5, 700, 9);
+        let lhs = of(1, m * k + 3);
+        let lhs_l = Layout::contiguous_with_offset((m, k), 3);
+        let shared = SharedLhs::new(&lhs);
+        for seed in [2, 3] {
+            let rhs = of(seed, k * n);
+            let rhs_l = Layout::contiguous((k, n));
+            let got = shared.matmul((1, m, n, k), &lhs_l, &rhs, &rhs_l).unwrap();
+            let want = matmul((1, m, n, k), &lhs, &lhs_l, &rhs, &rhs_l).unwrap();
+            assert_eq!(got, want, "{:?}", T::DTYPE);
+        }
+    }
+    check::<f16>();
+    check::<bf16>();
+    check::<f32>();
+}

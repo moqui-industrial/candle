@@ -33,6 +33,19 @@ pub(crate) enum PackedStorage {
     Q8_0x4(Vec<BlockQ8_0x4>),
 }
 
+#[cfg(target_arch = "aarch64")]
+impl PackedStorage {
+    fn size_in_bytes(&self) -> usize {
+        match self {
+            Self::Q4_0x4(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q4Kx8(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q5Kx8(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q6Kx8(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q8_0x4(tiles) => std::mem::size_of_val(tiles.as_slice()),
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) struct PackedCache {
     #[cfg(target_arch = "x86_64")]
@@ -77,6 +90,32 @@ impl PackedCache {
             #[cfg(target_arch = "aarch64")]
             q8_0x4: OnceLock::new(),
         }
+    }
+
+    /// The bytes of the tiles built so far.
+    pub(crate) fn size_in_bytes(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tiles = self.x86.get().map_or(0, |tiles| tiles.size_in_bytes());
+            let amx = self.x86_amx.get();
+            tiles + amx.map_or(0, |tiles| std::mem::size_of_val(tiles.as_slice()))
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            [
+                &self.q4_0x4,
+                &self.q4kx8,
+                &self.q5kx8,
+                &self.q6kx8,
+                &self.q8_0x4,
+            ]
+            .into_iter()
+            .filter_map(|tiles| tiles.get())
+            .map(PackedStorage::size_in_bytes)
+            .sum()
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        0
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -215,6 +254,28 @@ pub(crate) struct BlockQ8Kx4 {
 
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(std::mem::size_of::<BlockQ8Kx4>() == 1168);
+
+/// The bytes of the tiles this CPU keeps beside a matrix of `n` outputs by `k` inputs in `dtype`
+/// once it was multiplied by a prompt and by single rows; 0 where it multiplies from the blocks.
+pub fn repacked_size(dtype: super::GgmlDType, n: usize, k: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::repack_x86::repacked_size(dtype, n, k)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // the tiles hold the blocks' own fields, interleaved
+        match PackedKind::select(dtype, (4, k, n)) {
+            Some(_) => n * k / dtype.block_size() * dtype.type_size(),
+            None => 0,
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = (dtype, n, k);
+        0
+    }
+}
 
 pub(crate) fn try_matmul_f32(
     storage: &dyn QuantizedType,

@@ -1682,6 +1682,40 @@ test_device!(
 
 // Repacked aarch64 kernels must agree with the dequantized reference across the m tiers
 // that select different paths: 1 (gemv), 4/512 (tiled), 3 (per-row gemv), 23 (tiled + gemv tail).
+/// The size said beforehand is that of the tiles built, for every dtype and for shapes that tile and do not.
+#[test]
+fn repacked_size_is_what_multiplying_builds() -> Result<()> {
+    use quantized::{GgmlDType as D, QMatMul, QTensor};
+    let dev = Device::Cpu;
+    let dtypes = [
+        D::Q4_0,
+        D::Q4K,
+        D::Q5K,
+        D::Q6K,
+        D::Q8_0,
+        D::Q3K,
+        D::Q2K,
+        D::Q8K,
+    ];
+    for dtype in dtypes {
+        for (n, k) in [(16, 256), (32, 512), (260, 256), (24, 256), (13, 512)] {
+            let weights = Tensor::randn(0f32, 1., (n, k), &dev)?;
+            let tensor = std::sync::Arc::new(QTensor::quantize(&weights, dtype)?);
+            assert_eq!(tensor.repacked_size_in_bytes(), 0);
+            let matmul = QMatMul::from_arc(tensor.clone())?;
+            for m in [40, 1] {
+                matmul.forward(&Tensor::randn(0f32, 1., (m, k), &dev)?)?;
+            }
+            assert_eq!(
+                tensor.repacked_size_in_bytes(),
+                quantized::repack::repacked_size(dtype, n, k),
+                "{dtype:?} {n}x{k}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn qmatmul_repack_matches_reference_across_m() -> Result<()> {
     let dev = Device::Cpu;

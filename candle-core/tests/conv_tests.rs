@@ -158,6 +158,41 @@ res = torch.nn.functional.conv_transpose2d(t, w_t, dilation=2)
 print(res.shape)
 print(res)
 */
+/// On the CPU a half-precision conv2d of several tiles, and one of 1x1, is the f32 one narrowed.
+#[test]
+fn conv2d_half_is_f32_narrowed_cpu() -> Result<()> {
+    use candle_core::DType;
+    let dev = Device::Cpu;
+    // multiples of 1/8, whose sums are exact in f32
+    let values = |shape: (usize, usize, usize, usize), step: i64| -> Result<Tensor> {
+        let len = (shape.0 * shape.1 * shape.2 * shape.3) as i64;
+        let eighths = Tensor::arange(0i64, len, &dev)?.to_vec1::<i64>()?;
+        let eighths: Vec<f32> = eighths
+            .iter()
+            .map(|i| ((i * step) % 33 - 16) as f32 / 8.)
+            .collect();
+        Ok(Tensor::from_vec(eighths, shape, &dev)?)
+    };
+    let input = values((2, 4, 40, 40), 7919)?;
+    for (size, padding) in [(3, 1), (1, 0)] {
+        let kernel = values((6, 4, size, size), 104729)?;
+        let want = input.conv2d(&kernel, padding, 1, 1, 1)?;
+        for dtype in [DType::F16, DType::BF16] {
+            let got = input
+                .to_dtype(dtype)?
+                .conv2d(&kernel.to_dtype(dtype)?, padding, 1, 1, 1)?;
+            let want = want.to_dtype(dtype)?.to_dtype(DType::F32)?;
+            let got = got.to_dtype(DType::F32)?;
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want.flatten_all()?.to_vec1::<f32>()?,
+                "{dtype:?} {size}x{size}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn conv2d(dev: &Device) -> Result<()> {
     let t = Tensor::new(
         &[

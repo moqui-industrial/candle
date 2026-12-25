@@ -4,7 +4,11 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::{
     conv::ParamsConv2D,
-    cpu_backend::{copy_strided_src_, half_matmul::matmul, Im2Col, Map1, Map2},
+    cpu_backend::{
+        copy_strided_src_,
+        half_matmul::{matmul, SharedLhs},
+        Im2Col, Map1, Map2,
+    },
     shape::dims4,
     Layout, Result, WithDType,
 };
@@ -86,6 +90,7 @@ fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
         Cow::Owned(k_reshaped)
     };
     let k_layout = Layout::contiguous((p.c_out, p.c_in));
+    let k_shared = SharedLhs::new(&k_reshaped);
 
     // Process each batch
     (0..p.b_size).into_par_iter().try_for_each(|b_idx| {
@@ -104,7 +109,7 @@ fn conv2d_1x1<T: WithDType + num_traits::Num + Copy + 'static>(
 
         // Perform matmul: [c_out, c_in] @ [c_in, spatial_size] -> [c_out, spatial_size]
         let bmnk = (1, p.c_out, spatial_size, p.c_in);
-        let result = matmul(bmnk, &k_reshaped, &k_layout, &inp_reshaped, &inp_layout)?;
+        let result = k_shared.matmul(bmnk, &k_layout, &inp_reshaped, &inp_layout)?;
 
         // Copy result to output
         let out_offset = b_idx * p.c_out * spatial_size;
@@ -174,6 +179,7 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
     }
     // k_layout: [c_out, k_size] with stride [k_size, 1]
     let k_layout = Layout::contiguous((p.c_out, k_size));
+    let k_shared = SharedLhs::new(&k_flat);
 
     // TILE_SIZE is number of output pixels (out_h * out_w) per tile.
     // Higher tile size can be faster due to better usage of gemm,
@@ -244,7 +250,7 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             let col_layout = Layout::contiguous((k_size, tile_size));
 
             // Perform matmul
-            let result = matmul(bmnk, &k_flat, &k_layout, &col_tile, &col_layout)?;
+            let result = k_shared.matmul(bmnk, &k_layout, &col_tile, &col_layout)?;
 
             // Copy results to output: result is [c_out, tile_size]
             for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {

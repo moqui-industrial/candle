@@ -42,6 +42,16 @@ pub(crate) enum PackedX86 {
     Q8_0(Vec<TileQ8_0>),
 }
 
+impl PackedX86 {
+    pub(crate) fn size_in_bytes(&self) -> usize {
+        match self {
+            Self::Q4K(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q6K(tiles) => std::mem::size_of_val(tiles.as_slice()),
+            Self::Q8_0(tiles) => std::mem::size_of_val(tiles.as_slice()),
+        }
+    }
+}
+
 pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> bool {
     use super::GgmlDType as D;
     let Some(lv) = level() else {
@@ -63,6 +73,27 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
         // Only the 512-bit kernel applies those scales so far. (Pure AVX2's maddubs also overflows on the +128 range.)
         D::Q8_0 => lv == X86Level::Avx512Vnni,
         _ => false,
+    }
+}
+
+/// `repack::repacked_size` on x86.
+pub(crate) fn repacked_size(dtype: super::GgmlDType, n: usize, k: usize) -> usize {
+    use super::GgmlDType as D;
+    use std::mem::size_of;
+    if !select(dtype, 2, n, k) {
+        return 0;
+    }
+    let tiles = n.div_ceil(TILE_N) * (k / QK_K);
+    match dtype {
+        D::Q4K => {
+            // a prompt's AMX tiles are kept beside those of single rows
+            let amx = n.is_multiple_of(TILE_N) && amx_available();
+            let amx = if amx { size_of::<TileQ4KAmx>() } else { 0 };
+            tiles * (size_of::<TileQ4K>() + amx)
+        }
+        D::Q6K => tiles * size_of::<TileQ6K>(),
+        D::Q8_0 => tiles * (QK_K / QK8_0) * size_of::<TileQ8_0>(),
+        _ => 0,
     }
 }
 

@@ -5,6 +5,7 @@
 use super::{Map2, MatMul};
 use crate::{DType, Layout, Result, WithDType};
 use half::{bf16, f16, slice::HalfFloatSliceExt};
+use std::mem::MaybeUninit;
 
 /// Whether an f16 matmul on the CPU is computed in f32, as a bf16 one always is, rather than by
 /// gemm's f16 kernel. The one switch for f16 matmuls on the CPU (the matmul op and the
@@ -75,6 +76,43 @@ fn cast_vec<H: Half, T: WithDType>(v: Vec<H>) -> Vec<T> {
     unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut T, v.len(), v.capacity()) }
 }
 
+/// A lhs that several matmuls share (a convolution's kernel, multiplied into each tile), widened
+/// once where `matmul` would widen it at every call.
+pub(super) enum SharedLhs<'a, T> {
+    Same(&'a [T]),
+    Wide(Vec<f32>),
+}
+
+impl<'a, T: WithDType> SharedLhs<'a, T> {
+    pub(super) fn new(lhs: &'a [T]) -> Self {
+        match T::DTYPE {
+            DType::F16 if F16_MATMUL_IN_F32 => Self::Wide(widen_par::<f16>(cast(lhs))),
+            DType::BF16 => Self::Wide(widen_par::<bf16>(cast(lhs))),
+            _ => Self::Same(lhs),
+        }
+    }
+
+    /// `matmul` with this lhs.
+    pub(super) fn matmul(
+        &self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs: &[T],
+        rhs_l: &Layout,
+    ) -> Result<Vec<T>> {
+        let lhs = match self {
+            Self::Same(lhs) => return MatMul(bmnk).f(lhs, lhs_l, rhs, rhs_l),
+            Self::Wide(lhs) => lhs,
+        };
+        let block = RHS_BLOCK_ELEMENTS;
+        if T::DTYPE == DType::BF16 {
+            wide_by_blocks::<bf16>(bmnk, lhs, lhs_l, cast(rhs), rhs_l, block).map(cast_vec)
+        } else {
+            wide_by_blocks::<f16>(bmnk, lhs, lhs_l, cast(rhs), rhs_l, block).map(cast_vec)
+        }
+    }
+}
+
 /// The matmul of half-precision operands in f32. The lhs (the activations) is widened whole;
 /// the rhs a block of at most `RHS_BLOCK_ELEMENTS` at a time, a block of its columns (the
 /// output's), each multiplied into its columns of the output.
@@ -96,12 +134,28 @@ fn in_f32_blocks<H: Half>(
     rhs_l: &Layout,
     block_elements: usize,
 ) -> Result<Vec<H>> {
+    let (b, m, n, _) = bmnk;
+    if b * m * n == 0 {
+        return Ok(Vec::new());
+    }
+    let (lhs32, lhs32_l) = widen_touched(lhs, lhs_l);
+    wide_by_blocks(bmnk, &lhs32, &lhs32_l, rhs, rhs_l, block_elements)
+}
+
+/// The matmul of a lhs already in f32 with a half-precision rhs, widened a block at a time.
+fn wide_by_blocks<H: Half>(
+    bmnk: (usize, usize, usize, usize),
+    lhs32: &[f32],
+    lhs32_l: &Layout,
+    rhs: &[H],
+    rhs_l: &Layout,
+    block_elements: usize,
+) -> Result<Vec<H>> {
     let (b, m, n, k) = bmnk;
     let mut out = vec![H::default(); b * m * n];
     if out.is_empty() {
         return Ok(out);
     }
-    let (lhs32, lhs32_l) = widen_touched(lhs, lhs_l);
 
     let dims = rhs_l.dims();
     let strides = rhs_l.stride();
@@ -120,7 +174,7 @@ fn in_f32_blocks<H: Half>(
     for n0 in (0..n).step_by(block) {
         let w = block.min(n - n0);
         let blk_l = gather(rhs, rhs_l, copies, broadcast, n0, w, &mut buf);
-        let res = MatMul((b, m, w, k)).f(&lhs32, &lhs32_l, &buf, &blk_l)?;
+        let res = MatMul((b, m, w, k)).f(lhs32, lhs32_l, &buf, &blk_l)?;
         for (row, res) in res.chunks_exact(w).enumerate() {
             H::narrow(res, &mut out[row * n + n0..row * n + n0 + w]);
         }
@@ -167,31 +221,31 @@ fn gather<H: Half>(
     let len = copies * per_copy;
     buf.clear();
     buf.reserve(len);
-    let buf_ptr = buf.as_mut_ptr() as usize;
+    let buf_ptr = buf.spare_capacity_mut().as_mut_ptr() as usize;
     // one unit is a run of the source (a column, or a row of the block) or, with neither
     // contiguous, a row of the block element by element
     let (runs_per_copy, run_len) = if col_runs { (w, k) } else { (k, w) };
     let units = copies * runs_per_copy;
     let run = |range: std::ops::Range<usize>| {
-        let buf_ptr = buf_ptr as *mut f32;
+        let buf_ptr = buf_ptr as *mut MaybeUninit<f32>;
         for unit in range {
             let (copy, r) = (unit / runs_per_copy, unit % runs_per_copy);
             let base = batch_offset(copy);
-            // SAFETY: each unit writes its own run_len elements of buf's capacity
+            // SAFETY: each unit has its own run_len elements of buf's spare capacity
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(buf_ptr.add(copy * per_copy + r * run_len), run_len)
             };
             if col_runs {
                 let src = base + (n0 + r) * cs;
-                H::widen(&rhs[src..src + k], dst);
+                widen_into(&rhs[src..src + k], dst);
             } else if row_runs {
                 let src = base + r * rs + n0;
-                H::widen(&rhs[src..src + w], dst);
+                widen_into(&rhs[src..src + w], dst);
             } else {
                 for (j, d) in dst.iter_mut().enumerate() {
                     let mut one = [0f32];
                     H::widen(&rhs[base + r * rs + (n0 + j) * cs..][..1], &mut one);
-                    *d = one[0];
+                    d.write(one[0]);
                 }
             }
         }
@@ -248,18 +302,33 @@ fn widen_touched<H: Half>(src: &[H], layout: &Layout) -> (Vec<f32>, Layout) {
     (widen_par(&src[start..end]), new_l)
 }
 
+/// `src` widened into memory not written yet, through a buffer that is: `Half::widen` takes
+/// initialized floats.
+fn widen_into<H: Half>(src: &[H], dst: &mut [MaybeUninit<f32>]) {
+    assert_eq!(src.len(), dst.len());
+    let mut buf = [0f32; 512];
+    for (src, dst) in src.chunks(buf.len()).zip(dst.chunks_mut(buf.len())) {
+        let wide = &mut buf[..src.len()];
+        H::widen(src, wide);
+        for (d, &w) in dst.iter_mut().zip(wide.iter()) {
+            d.write(w);
+        }
+    }
+}
+
 /// `src` widened in chunks across the pool.
 fn widen_par<H: Half>(src: &[H]) -> Vec<f32> {
     let len = src.len();
     let mut out: Vec<f32> = Vec::with_capacity(len);
-    let out_ptr = out.as_mut_ptr() as usize;
+    let out_ptr = out.spare_capacity_mut().as_mut_ptr() as usize;
     let run = |range: std::ops::Range<usize>| {
         for unit in range {
             let (lo, hi) = (unit * WIDEN_CHUNK, len.min((unit + 1) * WIDEN_CHUNK));
-            // SAFETY: the units are disjoint ranges of `out`'s capacity
-            let dst =
-                unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(lo), hi - lo) };
-            H::widen(&src[lo..hi], dst);
+            // SAFETY: the units are disjoint ranges of `out`'s spare capacity
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut MaybeUninit<f32>).add(lo), hi - lo)
+            };
+            widen_into(&src[lo..hi], dst);
         }
     };
     let units = len.div_ceil(WIDEN_CHUNK);
