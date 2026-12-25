@@ -2,8 +2,8 @@
 //! files (no quantizer: one searches the grids with an importance matrix, which is llama.cpp's work).
 //!
 //! A super-block is 256 values. Each 4 or 8 of them are a row of a codebook (`iq_grid_tables`), with a sign each, and
-//! each 16 or 32 have an odd multiple of the super-block's scale. So one form serves them all: [`Grid::expand`] gives a
-//! block's values as signed integers, a multiplier for each 16, and the scale they all take. The products and the order
+//! each 16 or 32 have an odd multiple of the super-block's scale. So one form serves them all: [`Grid::rows`] gives a
+//! block's values as integers, their signs, a multiplier for each 16, and the scale they all take. The products and the order
 //! of ggml's reference C (`dequantize_row_iq*`, `ggml_vec_dot_iq*_q8_K_generic`) differ from it only by exact steps.
 use super::iq_grid_tables::*;
 use super::k_quants::{BlockQ8K, GgmlType, QK_K};
@@ -65,43 +65,70 @@ fn even_signs(bits: usize) -> usize {
     bits | ((bits.count_ones() as usize & 1) << 7)
 }
 
-/// A block's values and their multipliers.
-struct Expanded {
-    values: [i8; QK_K],
+/// A block's values, their signs and their multipliers.
+pub(super) struct GridRows {
+    pub(super) values: [i8; QK_K],
+    /// A bit a value, set where it is to be negated.
+    pub(super) signs: [u8; QK_K / 8],
     /// Odd, 1 to 31, one for each [`GROUP`] values.
-    scales: [u8; QK_K / GROUP],
+    pub(super) scales: [u8; QK_K / GROUP],
 }
 
-impl Expanded {
-    /// Writes 8 values at `at`: a row of 8 under its signs.
+impl GridRows {
+    pub(super) const ZERO: Self = Self {
+        values: [0; QK_K],
+        signs: [0; QK_K / 8],
+        scales: [0; QK_K / GROUP],
+    };
+
+    /// Writes 8 values at `8 * i`: a row of 8 and its signs.
     #[inline(always)]
-    fn put8(&mut self, at: usize, row: &[i8; 8], signs: usize) {
-        for ((y, v), s) in self.values[at..at + 8]
-            .iter_mut()
-            .zip(row)
-            .zip(&SIGNS[signs & 255])
-        {
-            *y = v * s;
-        }
+    fn put8(&mut self, i: usize, row: &[i8; 8], signs: usize) {
+        self.values[8 * i..8 * i + 8].copy_from_slice(row);
+        self.signs[i] = signs as u8;
     }
 
-    /// Writes 8 values at `at`: two rows of 4 under their signs.
+    /// Writes 8 values at `8 * i`: two rows of 4 and their signs.
     #[inline(always)]
-    fn put4x2(&mut self, at: usize, a: &[i8; 4], b: &[i8; 4], signs: usize) {
-        let row = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
-        self.put8(at, &row, signs);
+    fn put4x2(&mut self, i: usize, a: &[i8; 4], b: &[i8; 4], signs: usize) {
+        self.values[8 * i..8 * i + 4].copy_from_slice(a);
+        self.values[8 * i + 4..8 * i + 8].copy_from_slice(b);
+        self.signs[i] = signs as u8;
     }
 }
 
 /// A grid quantization's super-block.
 trait Grid: Sized + Clone + Send + Sync {
     const KIND: GgmlDType;
-    /// Unpacks the block into `out` and returns its scale: value `i` is `scale * out.scales[i / 16] * out.values[i]`.
-    fn expand(&self, out: &mut Expanded) -> f32;
+    /// Reads the block into `out` and returns its scale: value `i` is `scale * out.scales[i / 16] * out.values[i]`,
+    /// negated where its sign bit is set.
+    fn rows(&self, out: &mut GridRows) -> f32;
+
+    /// [`Self::rows`] with the signs in the values.
+    #[inline(always)]
+    fn expand(&self, out: &mut GridRows) -> f32 {
+        let d = self.rows(out);
+        for (values, &signs) in out.values.as_chunks_mut::<8>().0.iter_mut().zip(&out.signs) {
+            for (v, s) in values.iter_mut().zip(&SIGNS[signs as usize]) {
+                *v *= s;
+            }
+        }
+        d
+    }
 
     /// The dot product of whole blocks by the CPU's vector instructions, where this CPU has them for the type.
-    fn vec_dot_simd(_xs: &[Self], _ys: &[BlockQ8K]) -> Option<f32> {
-        None
+    fn vec_dot_simd(xs: &[Self], ys: &[BlockQ8K]) -> Option<f32> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ys = &ys[..xs.len()];
+            // SAFETY: a grid type, and a block of it for each of the activations'.
+            Some(unsafe { super::moe_rows::vec_dot(Self::KIND, xs.as_ptr() as *const u8, ys) })
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (xs, ys);
+            None
+        }
     }
 }
 
@@ -109,17 +136,13 @@ trait Grid: Sized + Clone + Send + Sync {
 #[path = "iq_grid_avx2.rs"]
 mod avx2;
 
-/// [`Grid::vec_dot_simd`] by an AVX2 kernel of [`avx2`], on a CPU that has AVX2 and FMA.
+/// [`Grid::vec_dot_simd`] by an AVX2 kernel of [`avx2`], on an x86-64 CPU that has AVX2 and FMA.
 macro_rules! avx2_dot {
     ($kernel:ident) => {
+        #[cfg(target_arch = "x86_64")]
         fn vec_dot_simd(xs: &[Self], ys: &[BlockQ8K]) -> Option<f32> {
-            #[cfg(target_arch = "x86_64")]
-            if avx2::available() {
-                // SAFETY: the CPU has the instructions the kernel is compiled for.
-                return Some(unsafe { avx2::$kernel(xs, ys) });
-            }
-            let _ = (xs, ys);
-            None
+            // SAFETY: the CPU has the instructions the kernel is compiled for.
+            avx2::available().then(|| unsafe { avx2::$kernel(xs, ys) })
         }
     };
 }
@@ -140,13 +163,13 @@ impl Grid for BlockIQ3s {
 
     const KIND: GgmlDType = GgmlDType::IQ3S;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
         for i in 0..QK_K / 8 {
             let ib = i / 4;
             let high = (self.qh[ib] as usize) >> (2 * (i % 4));
             let a = self.qs[2 * i] as usize | (high & 1) << 8;
             let b = self.qs[2 * i + 1] as usize | (high >> 1 & 1) << 8;
-            out.put4x2(8 * i, &GRID_3S[a], &GRID_3S[b], self.signs[i] as usize);
+            out.put4x2(i, &GRID_3S[a], &GRID_3S[b], self.signs[i] as usize);
         }
         for (g, scale) in out.scales.iter_mut().enumerate() {
             *scale = 2 * (self.scales[g / 4] >> (4 * (g / 2 % 2)) & 0xf) + 1;
@@ -170,13 +193,13 @@ impl Grid for BlockIQ3xxs {
 
     const KIND: GgmlDType = GgmlDType::IQ3XXS;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
         for (ib, aux) in self.scales_signs.as_chunks::<4>().0.iter().enumerate() {
             let aux = u32::from_le_bytes(*aux);
             for l in 0..4 {
                 let q = 8 * ib + 2 * l;
                 out.put4x2(
-                    32 * ib + 8 * l,
+                    4 * ib + l,
                     &GRID_3XXS[self.qs[q] as usize],
                     &GRID_3XXS[self.qs[q + 1] as usize],
                     even_signs((aux >> (7 * l)) as usize),
@@ -206,11 +229,11 @@ impl Grid for BlockIQ2s {
 
     const KIND: GgmlDType = GgmlDType::IQ2S;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
         for i in 0..QK_K / 8 {
             let high = (self.qh[i / 4] as usize) >> (2 * (i % 4)) & 3;
             let row = &GRID_2S[self.qs[i] as usize | high << 8];
-            out.put8(8 * i, row, self.signs[i] as usize);
+            out.put8(i, row, self.signs[i] as usize);
         }
         for (g, scale) in out.scales.iter_mut().enumerate() {
             *scale = 2 * (self.scales[g / 2] >> (4 * (g % 2)) & 0xf) + 1;
@@ -234,10 +257,10 @@ impl Grid for BlockIQ2xs {
 
     const KIND: GgmlDType = GgmlDType::IQ2XS;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
         for (i, &q) in self.qs.iter().enumerate() {
             let q = u16::from_le(q) as usize;
-            out.put8(8 * i, &GRID_2XS[q & 511], even_signs(q >> 9));
+            out.put8(i, &GRID_2XS[q & 511], even_signs(q >> 9));
         }
         for (g, scale) in out.scales.iter_mut().enumerate() {
             *scale = 2 * (self.scales[g / 2] >> (4 * (g % 2)) & 0xf) + 1;
@@ -261,12 +284,12 @@ impl Grid for BlockIQ2xxs {
 
     const KIND: GgmlDType = GgmlDType::IQ2XXS;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
         for (ib, q) in self.qs.iter().enumerate() {
             let aux = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
             for l in 0..4 {
                 let signs = even_signs((aux >> (7 * l)) as usize);
-                out.put8(32 * ib + 8 * l, &GRID_2XXS[q[l] as usize], signs);
+                out.put8(4 * ib + l, &GRID_2XXS[q[l] as usize], signs);
             }
             let scale = 2 * (aux >> 28) as u8 + 1;
             out.scales[2 * ib] = scale;
@@ -290,7 +313,8 @@ const _: () = assert!(std::mem::size_of::<BlockIQ1m>() == 56);
 impl Grid for BlockIQ1m {
     const KIND: GgmlDType = GgmlDType::IQ1M;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
+        out.signs.fill(0);
         let mut d = 0u16;
         for (i, &s) in self.scales.iter().enumerate() {
             let s = u16::from_le(s);
@@ -311,6 +335,39 @@ impl Grid for BlockIQ1m {
     }
 }
 
+/// Whether `dtype` is one of these types.
+pub(super) fn is_grid(dtype: GgmlDType) -> bool {
+    matches!(
+        dtype,
+        GgmlDType::IQ3S
+            | GgmlDType::IQ3XXS
+            | GgmlDType::IQ2S
+            | GgmlDType::IQ2XS
+            | GgmlDType::IQ2XXS
+            | GgmlDType::IQ1M
+            | GgmlDType::IQ1S
+    )
+}
+
+/// [`Grid::rows`] of block `b` of the row at `row`, blocks of `dtype`.
+///
+/// # Safety
+/// `dtype` [`is_grid`], and `row` points to more than `b` readable blocks of it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+pub(super) unsafe fn read(dtype: GgmlDType, row: *const u8, b: usize, out: &mut GridRows) -> f32 {
+    match dtype {
+        GgmlDType::IQ3S => (*(row as *const BlockIQ3s).add(b)).rows(out),
+        GgmlDType::IQ3XXS => (*(row as *const BlockIQ3xxs).add(b)).rows(out),
+        GgmlDType::IQ2S => (*(row as *const BlockIQ2s).add(b)).rows(out),
+        GgmlDType::IQ2XS => (*(row as *const BlockIQ2xs).add(b)).rows(out),
+        GgmlDType::IQ2XXS => (*(row as *const BlockIQ2xxs).add(b)).rows(out),
+        GgmlDType::IQ1M => (*(row as *const BlockIQ1m).add(b)).rows(out),
+        GgmlDType::IQ1S => (*(row as *const BlockIQ1s).add(b)).rows(out),
+        _ => unreachable!("is_grid() gates dtypes"),
+    }
+}
+
 impl<T: Grid> GgmlType for T {
     const DTYPE: GgmlDType = T::KIND;
     const BLCK_SIZE: usize = QK_K;
@@ -318,10 +375,7 @@ impl<T: Grid> GgmlType for T {
 
     fn to_float(xs: &[Self], ys: &mut [f32]) {
         debug_assert_eq!(ys.len(), xs.len() * QK_K, "{:?}: size mismatch", T::KIND);
-        let mut e = Expanded {
-            values: [0; QK_K],
-            scales: [0; QK_K / GROUP],
-        };
+        let mut e = GridRows::ZERO;
         for (x, ys) in xs.iter().zip(ys.as_chunks_mut::<QK_K>().0) {
             let d = x.expand(&mut e);
             for ((ys, values), &scale) in ys
@@ -359,10 +413,7 @@ impl<T: Grid> GgmlType for T {
             "{:?}: {n} is not divisible by {QK_K}",
             T::KIND
         );
-        let mut e = Expanded {
-            values: [0; QK_K],
-            scales: [0; QK_K / GROUP],
-        };
+        let mut e = GridRows::ZERO;
         let mut sumf = 0f32;
         for (x, y) in xs.iter().zip(ys).take(n / QK_K) {
             let d = x.expand(&mut e) * y.d;
@@ -427,7 +478,8 @@ impl BlockIQ1s {
 impl Grid for BlockIQ1s {
     const KIND: GgmlDType = GgmlDType::IQ1S;
 
-    fn expand(&self, out: &mut Expanded) -> f32 {
+    fn rows(&self, out: &mut GridRows) -> f32 {
+        out.signs.fill(0);
         for (i, &h) in self.qh.iter().enumerate() {
             let h = u16::from_le(h);
             out.scales[2 * i..2 * i + 2].fill(2 * ((h >> 12) & 7) as u8 + 1);

@@ -2432,16 +2432,24 @@ fn indexed_moe_forward_cpu() -> Result<()> {
 }
 
 /// The fused CPU SwiGLU mixture of experts gives the step-by-step indexed matmuls' result, for a decode step's few
-/// tokens and for a prompt's many (gate and up in one expert-major pass).
+/// tokens and for a prompt's many (gate and up in one expert-major pass), whatever mix of types the three have.
 #[test]
 fn moe_swiglu_cpu() -> Result<()> {
+    use GgmlDType::{IQ4XS, Q4K, Q5K, Q6K};
     for batch in [3, 7] {
-        moe_swiglu_cpu_of(batch)?;
+        for dtypes in [
+            [Q4K, Q4K, Q5K],
+            [IQ4XS, IQ4XS, IQ4XS],
+            [Q4K, IQ4XS, Q6K],
+            [Q6K, Q5K, IQ4XS],
+        ] {
+            moe_swiglu_cpu_of(batch, dtypes)?;
+        }
     }
     Ok(())
 }
 
-fn moe_swiglu_cpu_of(batch: usize) -> Result<()> {
+fn moe_swiglu_cpu_of(batch: usize, [gate, up, down]: [GgmlDType; 3]) -> Result<()> {
     let dev = &Device::Cpu;
     let (experts, width, n, k, topk) = (5, 256, 256, 512, 2);
     let stacked =
@@ -2451,9 +2459,9 @@ fn moe_swiglu_cpu_of(batch: usize) -> Result<()> {
             let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;
             quantized::QTensor::new(storage, (e, rows, cols))
         };
-    let gate = stacked(experts, width, k, GgmlDType::Q4K)?;
-    let up = stacked(experts, width, k, GgmlDType::Q4K)?;
-    let down = stacked(experts, n, width, GgmlDType::Q5K)?;
+    let gate = stacked(experts, width, k, gate)?;
+    let up = stacked(experts, width, k, up)?;
+    let down = stacked(experts, n, width, down)?;
     let x = Tensor::randn(0f32, 1.0, (batch, k), dev)?;
     let ids: Vec<u32> = (0..batch * topk)
         .map(|i| (i * 3 % experts) as u32)

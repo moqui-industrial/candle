@@ -233,7 +233,7 @@ impl GgmlType for BlockIQ4nl {
 
 impl BlockIQ4xs {
     /// The 6-bit scale of block `ib` (0..8), as stored: the level multiplier is `scale - 32`.
-    fn scale(&self, ib: usize) -> i32 {
+    pub(super) fn scale(&self, ib: usize) -> i32 {
         let lo = (self.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf;
         let hi = ((self.scales_h >> (2 * ib)) & 3) as u8;
         (lo | (hi << 4)) as i32
@@ -287,6 +287,13 @@ impl GgmlType for BlockIQ4xs {
             // SAFETY: the CPU has the instructions the kernel is compiled for.
             return unsafe { avx2::iq4xs(&xs[..blocks], &ys[..blocks]) };
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (xs, ys) = (&xs[..n / QK_K], &ys[..n / QK_K]);
+            // SAFETY: a block of the type for each of the activations'.
+            return unsafe { super::moe_rows::vec_dot(Self::DTYPE, xs.as_ptr() as *const u8, ys) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         Self::vec_dot_unopt(n, xs, ys)
     }
 

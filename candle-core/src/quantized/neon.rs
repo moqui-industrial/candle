@@ -71,7 +71,7 @@ pub(crate) unsafe fn sdot_neon(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> in
 /// Accumulating SDOT: acc += dot4(a, b) for each lane.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn sdot_acc<const HW: bool>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+pub(crate) unsafe fn sdot_acc<const HW: bool>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     if HW {
         sdot_hw(acc, a, b)
     } else {

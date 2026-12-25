@@ -31,8 +31,8 @@ use mxfp4::BlockMXFP4;
 pub mod metal;
 #[cfg(feature = "metal")]
 pub use metal::MoeGroups;
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod moe_x86;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod moe_rows;
 #[cfg(target_arch = "x86_64")]
 mod quantize_x86;
 pub mod repack;
@@ -866,12 +866,12 @@ where
         if let Some(&e) = ids.iter().find(|&&e| e as usize >= n_experts) {
             crate::bail!("indexed matmul: expert {e} of {n_experts}")
         }
-        // K-quants on AVX-512, for a prompt: each expert's row unpacked once and dotted with all its tokens.
-        #[cfg(target_arch = "x86_64")]
-        if batch >= EXPERT_MAJOR_FROM && moe_x86::supported(T::DTYPE) {
+        // For a prompt, where this CPU has the kernels: each expert's row unpacked once and dotted with all its tokens.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if batch >= EXPERT_MAJOR_FROM && moe_rows::supported(T::DTYPE) {
             // SAFETY: the dtype is supported, k whole blocks, and the sizes were checked above.
             unsafe {
-                moe_x86::indexed(
+                moe_rows::indexed(
                     T::DTYPE,
                     &mut [(blocks.as_ptr() as *const u8, dst)],
                     (n_experts, n, k),
@@ -1607,14 +1607,14 @@ impl QTensor {
     }
 
     /// Whether [`Self::moe_swiglu_cpu`] has its expert-major kernel for a prompt's tokens with experts of these dtypes
-    /// on this CPU (K-quants, gate's and up's alike, on x86 with AVX-512 VNNI). Without it a prompt's tokens go
-    /// through the vec-dot kernels, an expert's rows read for each.
+    /// on this CPU: the K-quants and the i-quants on x86 with AVX-512 VNNI, the i-quants on arm64, in any mix. Without
+    /// it a prompt's tokens go through the vec-dot kernels, an expert's rows read for each.
     pub fn moe_swiglu_cpu_prompt_kernel(gate: GgmlDType, up: GgmlDType, down: GgmlDType) -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            gate == up && moe_x86::supported(gate) && moe_x86::supported(down)
+            [gate, up, down].into_iter().all(moe_rows::supported)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = (gate, up, down);
             false
@@ -1669,18 +1669,16 @@ impl QTensor {
             .to_dtype(crate::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        // A prompt with K-quants on AVX-512: the whole mixture by moe_x86, with no buffer of every (token, choice)'s
-        // output.
-        #[cfg(target_arch = "x86_64")]
+        // A prompt where this CPU has the kernels: the whole mixture by moe_rows, with no buffer of every (token,
+        // choice)'s output.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let block = |q: &QTensor| q.dtype().block_size();
             let size = |q: &QTensor, rows: usize, cols: usize| {
                 rows * cols / block(q) * q.dtype().type_size()
             };
             if batch >= EXPERT_MAJOR_FROM
-                && g.dtype() == u.dtype()
-                && moe_x86::supported(g.dtype())
-                && moe_x86::supported(dn.dtype())
+                && Self::moe_swiglu_cpu_prompt_kernel(g.dtype(), u.dtype(), dn.dtype())
                 && k.is_multiple_of(k_quants::QK_K)
                 && width.is_multiple_of(k_quants::QK_K)
                 && g.storage_size_in_bytes() == size(gate, experts * width, k)
@@ -1691,14 +1689,14 @@ impl QTensor {
                     crate::bail!("moe_swiglu_cpu: expert {e} of {experts}")
                 }
                 let mut out = vec![0f32; batch * n];
-                let wts = |q: &dyn QuantizedType| moe_x86::Weights {
+                let wts = |q: &dyn QuantizedType| moe_rows::Weights {
                     w: q.as_ptr(),
                     dtype: q.dtype(),
                 };
-                // SAFETY: the dtypes are supported, gate's and up's alike, k and width whole superblocks, and the
-                // weights' sizes and the ids were checked above.
+                // SAFETY: the dtypes are supported, k and width whole superblocks, and the weights' sizes and the ids
+                // were checked above.
                 unsafe {
-                    moe_x86::moe_swiglu(
+                    moe_rows::moe_swiglu(
                         [wts(g.as_ref()), wts(u.as_ref()), wts(dn.as_ref())],
                         (experts, width, n, k),
                         &lhs,
